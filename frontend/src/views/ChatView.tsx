@@ -81,7 +81,11 @@ export function ChatView({
     canSend,
     modelChoice: choice,
     guideClient: guide.client,
-    onGuideConflict: guide.invalidate,
+    onGuideConflict() {
+      // Another tab may have changed either binding. Refresh both before retry.
+      if (hasModelSettings) models.refresh()
+      guide.invalidate()
+    },
     onGuideReview: review.receive,
     onModelError: setFault,
     onRejected() {
@@ -94,7 +98,6 @@ export function ChatView({
       if (conversationId === null) {
         submittedId.current = created.id
         drafts.assignConversation(created.id)
-        guide.assignConversation(created.id)
       }
       onConversationCreated?.(created)
     },
@@ -105,10 +108,11 @@ export function ChatView({
   useEffect(() => {
     if (wasStreaming.current && !isStreaming) {
       submitted.current = undefined
-      if (conversationId && (isOwnerRuntime() || choice?.revision === 'initial')) models.refresh()
+      if (conversationId && hasModelSettings && (isOwnerRuntime() || choice?.revision === 'initial')) models.refresh()
+      if (conversationId && !hasModelSettings && guide.client?.choice.revision === 'initial') guide.refresh()
     }
     wasStreaming.current = isStreaming
-  }, [isStreaming, conversationId, choice?.revision])
+  }, [isStreaming, conversationId, hasModelSettings, choice?.revision, guide.client?.choice.revision])
 
   // The sidebar stays mounted on other pages. Refresh server counts when
   // a review arrives or resolves, including during background recovery.
@@ -214,20 +218,20 @@ export function ChatView({
                 <TimelineEntry key={msg.id} message={msg} />
               ))}
 
-              <ChatGuideReview state={review} data={guide.data} canShare={!!guide.client} canApprove={canApprove} busy={isStreaming || guide.saving} />
+              <ChatGuideReview key={review.event && 'review_id' in review.event ? review.event.review_id : null} state={review} data={guide.data} canApprove={canApprove} busy={isStreaming} />
               <div ref={bottomRef} />
             </div>
           </div>
 
           <div className="review-workspace__composer">
-            {guide.unavailable && <div role="status" className="model-controls__warning">
+            {canSend && guide.unavailable && <div role="status" className="model-controls__warning">
               {t('guide.offline')} <button className="model-link" type="button" onClick={guide.refresh}>{t('model.refresh')}</button>
             </div>}
             {guide.conflict && <div role="alert" className="model-controls__warning">
               {t('guide.conflict')} <button className="model-link" type="button" onClick={guide.dismissConflict}>{t('nav.close')}</button>
             </div>}
-            {!hasModelSettings && <BuiltinGuideControl guide={guide} busy={isStreaming} />}
-            {hasModelSettings && <ModelControls key={conversationId} guide={guide} settings={models.settings} conversationId={conversationId}
+            {!hasModelSettings && <BuiltinGuideControl guide={guide} />}
+            {hasModelSettings && <ModelControls key={conversationId} settings={models.settings} conversationId={conversationId}
               error={fault || models.error} attachments={enableChatAttachments} busy={isStreaming || review.working}
               onManage={onManageModels} onRefresh={() => {
                 setFault('')
@@ -241,6 +245,7 @@ export function ChatView({
               mode={inputMode}
               onSend={(text, files) => {
                 review.clear()
+                guide.dismissConflict()
                 submittedId.current = conversationId
                 if (choice || guide.client) submitted.current = drafts.read(conversationId)
                 sendMessage(text, files)
@@ -251,7 +256,7 @@ export function ChatView({
               onPrepare={triggerCacheWarmup}
               pendingProposalCount={pendingProposalCount}
               pendingProposalActionType={pendingProposalActionType}
-              disabled={isStreaming || guide.saving || review.working || (!hasPendingProposal && guide.loading)
+              disabled={isStreaming || review.working || (!hasPendingProposal && guide.loading)
                 || (review.event?.status === 'pending' && !!guide.data?.csrf_token && !hasPendingProposal)
                 || Boolean(models.settings?.publication_pending) || (hasPendingProposal && !canApprove)}
               enableAttachments={enableChatAttachments}

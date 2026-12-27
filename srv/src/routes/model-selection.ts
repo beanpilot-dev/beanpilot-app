@@ -7,8 +7,8 @@ import { requireAuth } from "../middleware/auth.js";
 import { rateLimit } from "../middleware/rate-limit.js";
 import { choiceInput, modelScope, selectionState, selectModel } from "../services/model-policy.js";
 import { ModelError, modelStatus } from "../services/personal-vault.js";
-import { guidePanel, preferences, updateGuideConsent } from "../services/guide-consent.js";
-import { decideGuide, reviewDecision } from "../services/guide-reviews.js";
+import { guidePanel, ownerDocument } from "../services/guide-context.js";
+import { decideGuide, reviewDecision, editDocument, documentEdit } from "../services/guide-reviews.js";
 
 const conversation = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/);
 const switchBody = choiceInput.extend({ conversation_id: conversation, confirm: z.literal(true) });
@@ -37,9 +37,12 @@ export default async function modelSelectionRoutes(app: FastifyInstance) {
     const panel = await guidePanel(request.user!.id, getOrCreateRequestId(request, reply), query.conversation_id);
     return { ...panel, csrf_token: browserCsrfToken(request, reply) };
   });
-  app.post("/models/guide", { bodyLimit: 1024, preHandler: rateLimit("auth") }, async (request, reply) => {
-    await updateGuideConsent(request.user!.id, getOrCreateRequestId(request, reply), preferences.parse(request.body));
-    return { ok: true };
+  app.get("/models/guide/document", { preHandler: rateLimit("authenticatedUser") }, async (request, reply) => {
+    const doc = await ownerDocument(request.user!.id, getOrCreateRequestId(request, reply));
+    return { ...doc, csrf_token: browserCsrfToken(request, reply) };
+  });
+  app.post("/models/guide/document", { bodyLimit: 4096, preHandler: rateLimit("authenticatedUser") }, async (request, reply) => {
+    return editDocument(request.user!.id, getOrCreateRequestId(request, reply), documentEdit.parse(request.body));
   });
   app.post("/models/guide/review", { bodyLimit: 1024, preHandler: rateLimit("authenticatedUser") }, async (request, reply) => {
     return decideGuide(request.user!.id, getOrCreateRequestId(request, reply), reviewDecision.parse(request.body));

@@ -154,11 +154,9 @@ try {
   const oauthPreview = await guideProposal(issuer);
   const oauthRevoked = await guideProposal(issuer);
   const sessionId = (await auth.api.getSession({ headers }))!.session.id;
-  await pool.query("INSERT INTO ledger_guide_consents VALUES ('workspace',$1,'binding','model','digest')", [owner.userId]);
   const decision = await service.approve({ ownerUserId: owner.userId, proposalId: oauthPreview.proposal.id,
     idempotencyKey: 'fixture-decision-id', requestId: 'fixture-request', sessionId });
   assert.equal(decision.operation.status, 'succeeded');
-  assert.equal((await pool.query('SELECT 1 FROM ledger_guide_consents')).rowCount, 0);
   const guideRows = await pool.query("SELECT * FROM mcp_proposals WHERE action_type='guide_change'");
   assert.equal(guideRows.rowCount, 3);
   assert(guideRows.rows.every(row => row.encrypted_payload === null && row.payload_storage === 'memory'));

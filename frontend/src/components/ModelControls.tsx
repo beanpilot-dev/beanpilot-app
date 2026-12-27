@@ -1,5 +1,3 @@
-import { GuideChoices, GuideIndicator } from './GuideScope'
-import type { LedgerGuide } from '../hooks/useLedgerGuide'
 import { ChevronDown, Cloud, KeyRound, Settings2, ShieldCheck } from 'lucide-react'
 import { useState } from 'react'
 import { changeModel, type ModelChoice, type ModelSettings } from '../api/models'
@@ -9,7 +7,6 @@ import { Dialog } from './Dialog'
 import { ModelDisclosure, sourceName } from './ModelDisclosure'
 
 interface Props {
-  guide?: LedgerGuide
   conversationId: string | null
   settings: ModelSettings | null
   error?: string
@@ -21,10 +18,9 @@ interface Props {
 
 type Panel = { view: 'pick' } | { view: 'scope' | 'switch'; choice: ModelChoice }
 
-function ModelDialog({ guide, panel, settings, conversationId, attachments, busy, onRefresh, onManage, onSwitch, onClose }:
+function ModelDialog({ panel, settings, conversationId, attachments, busy, onRefresh, onManage, onSwitch, onClose }:
   Props & { panel: Panel; settings: ModelSettings; onSwitch: (choice: ModelChoice) => void; onClose: () => void }) {
   const mutation = useModelMutation()
-  const showGuide = panel.view === 'scope' && !!guide?.data && guide.data.state !== 'unsupported'
   const select = (choice: ModelChoice) => {
     if (!conversationId || busy || !choice.available) return
     void mutation.run(async signal => {
@@ -34,7 +30,7 @@ function ModelDialog({ guide, panel, settings, conversationId, attachments, busy
     }, () => { onClose(); onRefresh() })
   }
 
-  return <Dialog labelledBy="model-picker-title" busy={mutation.busy || guide?.saving} onClose={onClose}>
+  return <Dialog labelledBy="model-picker-title" busy={mutation.busy} onClose={onClose}>
     <h2 id="model-picker-title">{panel.view === 'pick' ? t('model.conversation')
       : panel.view === 'switch' ? t('model.switchTitle') : t('model.turnScope')}</h2>
     {panel.view === 'pick' ? <>
@@ -52,19 +48,18 @@ function ModelDialog({ guide, panel, settings, conversationId, attachments, busy
     </> : <>
       <strong>{panel.choice.model} · {sourceName(panel.choice)}</strong>
       <ModelDisclosure target={panel.choice} attachments={attachments} personal={panel.choice.source === 'personal'} />
-      {showGuide && guide && <GuideChoices key={guide.data?.digest} guide={guide} busy={busy} onClose={onClose} />}
       {panel.view === 'switch' && <p>{t('model.switchImpact')}</p>}
     </>}
     {mutation.error && <p role="alert" className="model-error">{mutation.error}</p>}
-    {!showGuide && <div className="ui-dialog__actions">
-      <button type="button" className="workspace-button" disabled={mutation.busy || guide?.saving} onClick={onClose}>
+    <div className="ui-dialog__actions">
+      <button type="button" className="workspace-button" disabled={mutation.busy} onClick={onClose}>
         {panel.view === 'switch' ? t('conversation.cancel') : t('nav.close')}
       </button>
       {panel.view === 'switch' && <button type="button" className="workspace-button workspace-button--primary"
         data-model-action="confirm" disabled={busy || mutation.busy} onClick={() => select(panel.choice)}>
         {t('model.confirmSwitch')}
       </button>}
-    </div>}
+    </div>
   </Dialog>
 }
 
@@ -88,7 +83,7 @@ export function ModelControls(props: Props) {
       </button>
       {current && <button type="button" className="model-link" data-model-action="scope"
         aria-haspopup="dialog" onClick={() => setPanel({ view: 'scope', choice: current })}>
-        <ShieldCheck size={15} aria-hidden="true" /> {current.domain} · {t('model.turnScope')} <GuideIndicator guide={props.guide} />
+        <ShieldCheck size={15} aria-hidden="true" /> {current.domain} · {t('model.turnScope')}
       </button>}
     </div> : !error && <span role="status">{t('app.loading')}</span>}
     {panel && settings && <ModelDialog {...props} settings={settings} panel={panel}

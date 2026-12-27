@@ -114,8 +114,6 @@ async function mutate(scope: ModelScope, fn: (tx: PoolClient) => Promise<void>) 
       }
     }
     await fn(tx);
-    await tx.query("DELETE FROM ledger_guide_consents WHERE workspace_id=$1 AND user_id=$2",
-      [scope.workspaceId, scope.userId]);
     await tx.query("COMMIT");
   } catch (error) {
     await tx.query("ROLLBACK");

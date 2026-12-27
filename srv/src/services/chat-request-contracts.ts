@@ -1,5 +1,5 @@
 import type { chooseForChat, ChatSelection } from "./model-policy.js";
-import type { ChatGuide } from "./guide-consent.js";
+import type { ChatGuide } from "./guide-context.js";
 import type {
   AgentRunRecord,
   getActiveRun,

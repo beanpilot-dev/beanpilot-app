@@ -22,6 +22,7 @@ import { suggestGuide } from "./guide-reviews.js";
 
 export interface ChatStreamState {
   guidePending?: boolean;
+  guideSeen?: boolean;
   startedAt: number;
   firstTextMs: number | null;
   approvalReadyMs: number | null;
@@ -83,9 +84,11 @@ export async function* processChatChunk(
     return false;
   }
   if (chunk.type === "guide_suggestion") {
-    if (!input.guide || state.guidePending) throw new Error("Unexpected guide suggestion");
+    if (!input.guide || state.guideSeen) throw new Error("Unexpected guide suggestion");
     try {
-      const event = await suggestGuide(input.userId, input.requestId, contextId, input.guide, chunk.change);
+      state.guideSeen = true;
+      const event = await suggestGuide(input.userId, input.requestId, input.guide, chunk.change,
+        chunk.auto_save === true && !input.filePaths?.length && !state.pendingActionSummaries.length);
       state.guidePending = event.type === "guide_review";
       yield event;
       return false;

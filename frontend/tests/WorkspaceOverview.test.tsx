@@ -36,6 +36,19 @@ describe('workspace overview saved GitHub health', () => {
     return renderToStaticMarkup(<WorkspaceOverview status={saved} onStatusChange={vi.fn()} access={{ checking: true, disabled: false, refresh: vi.fn() }} />)
   }
 
+  it('keeps owner memory accessible in both deployments without MCP', () => {
+    const access = { disabled: true, checking: false, refresh: vi.fn() }
+    const hosted = renderToStaticMarkup(<WorkspaceOverview status={status(null)} onStatusChange={vi.fn()} access={access} />)
+    const standalone = renderToStaticMarkup(<WorkspaceOverview standalone access={{
+      ...access, check: { branch: 'main', status: 'ready', request_id: 'test' },
+    }} />)
+    for (const html of [hosted, standalone]) expect(html.match(/ledger-memory__toggle/g)).toHaveLength(1)
+    expect(renderStatus(status(null))).not.toContain('ledger-memory__toggle')
+    expect(renderToStaticMarkup(<WorkspaceOverview standalone access={{
+      ...access, check: { status: 'denied' },
+    }} />)).not.toContain('ledger-memory__toggle')
+  })
+
   it('shows the saved healthy state even after the backend freshness window expires', () => {
     const output = renderStatus(status('2020-01-01T00:00:00.000Z'))
     expect(output).toContain('workspace-github--healthy')

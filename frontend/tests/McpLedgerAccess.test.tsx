@@ -95,6 +95,13 @@ describe('one MCP workspace across deployment modes', () => {
     expect(invalid).not.toMatch(/GitHub|OAuth|pinned-source/)
   })
 
+  it('offers owner memory management even with a read-only MCP tool catalogue', () => {
+    const panel = renderToStaticMarkup(<McpConnectionsPanel standalone status={null} onBackToOverview={vi.fn()}
+      access={{ ledger, checking: false, disabled: false, refresh: vi.fn() }} />)
+    expect(panel.match(/ledger-memory__toggle/g)).toHaveLength(1)
+    expect(panel).not.toContain('guide-help')
+  })
+
   it('requires explicit confirmation to revoke a named connection', () => {
     const dialog = renderToStaticMarkup(<McpConnectionDialog mode="revoke" label="Mobile"
       busy={false} error={null} onLabel={vi.fn()} onClose={vi.fn()} restoreFocus={vi.fn()} onSubmit={vi.fn()} />)

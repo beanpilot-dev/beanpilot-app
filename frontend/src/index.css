@@ -2725,7 +2725,7 @@ body {
 .mcp-management--detailed { width: 100%; min-width: 0; margin: 0; }
 .mcp-management--detailed h1 { font-size: var(--font-size-xl); line-height: var(--line-height-tight); }
 .mcp-management__heading { display: flex; justify-content: space-between; align-items: flex-start; gap: var(--space-4); }
-.mcp-management__overview-link { color: var(--color-brand); font-size: var(--font-size-sm); text-decoration: none; }
+.mcp-management__overview-link { background: transparent; padding: 0; border: 0; cursor: pointer; color: var(--color-brand); font-size: var(--font-size-sm); text-decoration: none; }
 .mcp-management__create { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); padding: var(--space-4) 0 var(--space-5); border-bottom: 1px solid var(--color-border-subtle); }
 .mcp-management__create .workspace-button { flex: 0 0 auto; }
 .mcp-management__create-copy h3, .mcp-management__list-heading h3 { margin: 0; font-size: var(--font-size-md); font-weight: 650; }
@@ -3097,7 +3097,7 @@ body {
   .model-controls .model-link { font-size: var(--font-size-xs); }
 }
 
-/* Ledger memory belongs to the existing review surface and the send dialog. */
+/* Only external proposals and clear-all need a review card. */
 .guide-card, .guide-help {
   color: var(--color-text-primary);
   background: var(--color-surface-base);
@@ -3110,14 +3110,14 @@ body {
 }
 .guide-card { margin-block: var(--space-4); box-shadow: var(--shadow-card); }
 .timeline .guide-card, .timeline .guide-result { width: min(100%, 620px); margin-inline-end: auto; }
-.guide-card__heading, .guide-result, .guide-scope h3, .guide-help summary, .guide-badge {
+.guide-card__heading, .guide-result, .guide-help summary {
   display: flex;
   align-items: center;
   gap: var(--space-2);
 }
 .guide-card__heading strong { font-size: var(--font-size-md); }
-.guide-card__heading svg, .guide-scope h3 svg, .guide-result svg, .guide-help summary svg { color: var(--color-brand); }
-.guide-card__heading span, .guide-badge {
+.guide-card__heading svg, .guide-result svg, .guide-help summary svg { color: var(--color-brand); }
+.guide-card__heading span {
   margin-inline-start: auto;
   border-radius: var(--radius-chip);
   background: var(--color-brand-soft);
@@ -3127,7 +3127,7 @@ body {
 }
 .guide-card__changes { margin-block: var(--space-4); display: grid; gap: var(--space-1); }
 .guide-card__changes:empty { display: none; }
-.guide-card__changes > div, .guide-meta, .guide-check {
+.guide-card__changes > div, .guide-meta {
   display: grid;
   align-items: start;
   grid-template-columns: auto minmax(0, 1fr);
@@ -3143,9 +3143,9 @@ body {
   background: var(--color-diff-remove-bg);
   color: var(--color-diff-remove);
 }
-.guide-card__changes bdi, .guide-check small { display: block; color: var(--color-text-primary); }
+.guide-card__changes bdi { display: block; color: var(--color-text-primary); }
 .guide-card__changes bdi, .guide-diff pre { white-space: pre-wrap; overflow-wrap: anywhere; }
-.guide-meta, .guide-result, .guide-check small, .guide-help p {
+.guide-meta, .guide-result, .guide-help p {
   color: var(--color-text-secondary);
   font-size: var(--font-size-sm);
 }
@@ -3162,9 +3162,6 @@ body {
   overflow: auto;
   font-size: var(--font-size-sm);
 }
-.guide-check { border-top: 1px solid var(--color-border-subtle); padding-top: var(--space-3); }
-.guide-check input { margin-top: 4px; accent-color: var(--color-brand); }
-.guide-check small { font-size: var(--font-size-xs); }
 .guide-card__actions {
   display: flex;
   flex-wrap: wrap;
@@ -3179,23 +3176,57 @@ body {
 .guide-help p, .guide-help blockquote, .guide-help .mcp-access__credential { margin-top: var(--space-3); }
 .guide-help blockquote { border-inline-start: 2px solid var(--color-brand); padding-inline: var(--space-3); }
 .guide-help .mcp-access__credential code { white-space: pre-wrap; overflow-wrap: anywhere; }
-.guide-scope { border-top: 1px solid var(--color-border-subtle); padding-top: var(--space-4); }
-.guide-scope h3 { font-size: var(--font-size-md); }
-.guide-scope fieldset { border: 0; padding: 0; margin: var(--space-3) 0; min-width: 0; }
-.ui-dialog .guide-scope label {
+.guide-receipt { width: min(100%, 620px); margin-inline-end: auto; overflow-wrap: anywhere; }
+.guide-receipt .guide-result { padding-block: 0; gap: var(--space-4); }
+.guide-receipt .guide-card__changes { margin-block: var(--space-1); }
+.guide-summary, .ledger-memory__toggle {
   display: flex;
   align-items: center;
-  min-height: 38px;
-  border-radius: 10px;
-  padding: var(--space-2) var(--space-3);
+  gap: var(--space-2);
+  background: transparent;
   cursor: pointer;
+  border: none;
+  padding: 0;
+  min-height: var(--control-height-compact);
+  color: inherit;
+  font: inherit;
 }
-.guide-scope label:has(input:checked) { background: var(--color-brand-soft); }
-.ui-dialog .guide-scope input { width: 16px; height: 16px; flex-shrink: 0; accent-color: var(--color-brand); }
-.guide-scope .workspace-button { margin-top: var(--space-2); }
+.guide-summary:hover, .ledger-memory__toggle:hover { color: var(--color-brand-hover); }
+.guide-summary[aria-expanded=true] svg:last-child,
+.ledger-memory__toggle[aria-expanded=true] svg:last-child { transform: rotate(180deg); }
+.guide-receipt .guide-summary svg:last-child { color: inherit; }
+.ledger-memory { border-bottom: 1px solid var(--color-border-subtle); }
+.ledger-memory__toggle {
+  width: 100%;
+  padding-block: var(--space-4);
+  font-weight: 600;
+  font-size: var(--font-size-md);
+}
+.ledger-memory__toggle svg:first-child { color: var(--color-brand); }
+.ledger-memory__toggle svg:last-child { margin-inline-start: auto; }
+.ledger-memory__body { padding-bottom: var(--space-4); font-size: var(--font-size-sm); }
+.ledger-memory__body p { color: var(--color-text-secondary); line-height: var(--line-height-body); }
+.ledger-memory__body ul { margin-block: var(--space-3); padding: 0; }
+.ledger-memory__body li {
+  list-style: none;
+  display: flex;
+  gap: var(--space-3);
+  justify-content: space-between;
+  align-items: center;
+  padding: var(--space-2) var(--space-3);
+  overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--color-border-subtle);
+  background: var(--color-surface-container-low);
+  line-height: var(--line-height-body);
+}
+.ledger-memory__body li:first-child { border-radius: var(--radius-control) var(--radius-control) 0 0; }
+.ledger-memory__body li:last-child { border-bottom: 0; border-radius: 0 0 var(--radius-control) var(--radius-control); }
+.ledger-memory__body li:only-child { border-radius: var(--radius-control); }
+.ledger-memory__body li .model-link { color: var(--color-text-secondary); flex-shrink: 0; font-weight: 500; }
+.ledger-memory__body > .model-link:last-child, .ledger-memory__body li .model-link:hover { color: var(--color-danger); }
 @media (max-width: 640px) {
   .guide-card { padding: var(--space-4); }
   .guide-card__heading { flex-wrap: wrap; }
-  .guide-card .workspace-button, .ui-dialog .guide-scope label { min-height: 44px; }
+  .guide-card .workspace-button, .guide-receipt button, .ledger-memory button { min-height: 44px; }
   .guide-card__actions > button { flex: auto; }
 }

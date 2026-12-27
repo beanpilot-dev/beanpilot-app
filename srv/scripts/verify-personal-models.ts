@@ -76,8 +76,9 @@ try {
   });
   const targets = await Promise.all(providers.map(p => p.listen({ host: "127.0.0.1", port: 0 })));
   let runtimeVersion = 1;
+  let guideEnabled = false;
   globalThis.fetch = async (input, init) => {
-    if (String(input) === runtime + "/agent/v1/capabilities") return Response.json({ version: runtimeVersion, standalone: false, builtin_domain: "builtin.invalid" });
+    if (String(input) === runtime + "/agent/v1/capabilities") return Response.json({ version: runtimeVersion, standalone: false, builtin_domain: "builtin.invalid", ...(guideEnabled && { ledger_guide: 1 }) });
     const allowed = ["https://api.openai.com", "https://api.deepseek.com"];
     const index = allowed.findIndex(base => String(input) === base + "/v1/chat/completions");
     if (index === -1 || init?.redirect !== "manual") {
@@ -186,22 +187,9 @@ try {
   const mine = initial.choices.find(c => c.source === "personal")!;
   const builtin = initial.choices.find(c => c.source === "builtin")!;
   assert.equal(initial.selected?.id, builtin.id);
-  step = "ledger consent isolation and concurrent revocation";
-  const { startPermission, finishPermission, remembered } = await import("../src/services/guide-consent.js");
-  const rule = { binding: "a".repeat(64), model_id: mine.id, digest: "b".repeat(64) };
-  const shared = (owner = a, model = mine.id, digest = rule.digest) =>
-    remembered(owner, rule.binding, model, digest);
-  const delayed = await startPermission(a);
-  assert.equal((await post("a", "guide", { mode: "off" })).status, 200);
-  assert(!await finishPermission(a, delayed, rule));
-  assert(!await shared());
-  assert(await finishPermission(a, await startPermission(a), rule));
-  assert(await shared());
-  assert(!await shared(b) && !await shared(a, builtin.id) && !await shared(a, mine.id, "c".repeat(64)));
-  assert.equal((await post("a", "guide", { mode: "off" }, { cookie: "" })).status, 403);
-  assert.equal((await post("a", "guide", { mode: "off", text: "untrusted" })).status, 400);
-  assert(await shared());
-  step = "atomic selection";
+  assert(!initial.sends.includes("ledger_guide"));
+  guideEnabled = true;
+  assert((await selectionState(a)).response.sends.includes("ledger_guide"));
   const preference = { id: mine.id, revision: initial.revision };
   const racing = await Promise.all([post("a", "default", preference), post("a", "default", preference)]);
   assert.deepEqual(racing.map(r => r.status).sort(), [200, 409]);
@@ -220,9 +208,7 @@ try {
   await assert.rejects(chooseForChat("a", "bound", true, undefined), /conflict/);
   const paused = await caps();
   assert(paused.canReadConversations && !paused.canCreateConversation && paused.hasModelSettings);
-  assert(await shared());
   assert.equal((await post("a", "switch", change)).status, 200);
-  assert(!await shared());
   assert.equal((await post("a", "switch", change)).status, 409);
   assert.equal((await chooseForChat("a", "bound", true, undefined))?.source, "builtin");
   Object.assign(config, { personalModels: true });
@@ -303,7 +289,6 @@ try {
   status = 200;
 
   step = "atomic replacement";
-  assert(await finishPermission(a, await startPermission(a), rule));
   const attempts = await Promise.all([0,1].map(() => verified("a", { ...openai, key: keys[2] }, meta.version)));
   const results = await Promise.all(attempts.map(p => post("a", "save", p)));
   assert.deepEqual(results.map(r => r.status).sort(), [200,409]);
@@ -311,7 +296,6 @@ try {
   await assert.rejects(grantFor(0));
   const replacement = await personalMetadata(a);
   assert(replacement?.available && replacement.version !== meta.version);
-  assert(!await shared());
   assert.equal((await post("a", "remove", { version: meta.version })).status, 409);
   step = "rotation and removal";
   await chmod(file, 0o600);

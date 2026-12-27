@@ -1,3 +1,4 @@
+import { LedgerMemory } from './LedgerMemory'
 import { GuideHelp } from './GuideHelp'
 import { FormEvent, useCallback, useEffect, useRef, useState } from 'react'
 import { Check, Copy, KeyRound, Plus, RefreshCw, Trash2, Pencil, MoreHorizontal, Ban } from 'lucide-react'
@@ -223,6 +224,8 @@ export function McpConnectionsPanel({ status, standalone, access, onBackToOvervi
         </button>
       </div>
 
+      {detailed && githubReady && access.check?.status !== 'denied' &&
+        <LedgerMemory key={JSON.stringify([ledger?.binding, status?.repository?.id])} />}
       {detailed && ready && ledger.capabilities.tools.includes('prepare_guide_change') &&
         <GuideHelp branch={ledger.binding?.branch} />}
       <div className="mcp-management__list-heading">

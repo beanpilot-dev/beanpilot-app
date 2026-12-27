@@ -345,11 +345,6 @@ export async function completeOperation(input: {
          terminal_at = CASE WHEN $3 IN ('succeeded','failed') THEN NOW() ELSE terminal_at END,
          failure_code = $5, updated_at = NOW()
        FROM completed o WHERE p.id = o.proposal_id
-       RETURNING p.workspace_id, p.owner_user_id, p.action_type, p.state
-     ), revoke_consent AS (
-       DELETE FROM ledger_guide_consents c USING resolved p
-       WHERE p.action_type='guide_change' AND p.state='succeeded'
-         AND c.workspace_id=p.workspace_id AND c.user_id=p.owner_user_id
      ) SELECT * FROM completed`,
     [input.operationId, input.leaseId, input.state, input.receipt ?? null, input.failureCode ?? null],
   );

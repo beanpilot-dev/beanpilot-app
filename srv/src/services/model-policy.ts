@@ -108,6 +108,7 @@ export async function selectionState(scope: Scope, conversationId = "", forGuide
       selected: current ? describe(current, Boolean(active)) : null, revision,
       ...(scope.binding && await publicationPending(workspaceId) ? { publication_pending: true } : {}),
       sends: ["message", "history", "ledger_preflight", "tools", "title_first_message",
+        ...(capability?.ledger_guide === 1 ? ["ledger_guide"] : []),
         ...(config.enableChatAttachments && !scope.binding ? ["text_attachments"] : [])],
     },
   };
@@ -203,10 +204,6 @@ export async function selectModel(scope: Scope, conversation: string, choice: z.
         AND workspace_id=${scope.workspaceId} AND user_id=${scope.userId} AND binding_id=${scope.bindingId}
         AND version=${target.credential_version} FOR SHARE`);
       if (!cred.rowCount) throw new ModelError("model_conflict");
-    }
-    if (operation === "change") {
-      await tx.execute(sql`DELETE FROM ledger_guide_consents WHERE workspace_id=${scope.workspaceId}
-        AND user_id=${scope.userId} AND model_id<>${choice.id}`);
     }
     const revision = operation === "continue" && choice.revision !== "initial"
       ? choice.revision : await writeSelection(tx, scope, dest, target);

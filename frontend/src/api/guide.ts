@@ -1,3 +1,4 @@
+import type { ModelSelection } from './models'
 import { apiFetch, BASE } from './http'
 
 export interface GuideChange {
@@ -21,49 +22,26 @@ export function asGuideChange(value: unknown): GuideChange | undefined {
   if (action === 'remove' && text(before) && !after && !change.created) return change
 }
 
-export interface GuideState {
-  state: 'available' | 'absent' | 'rejected' | 'unsupported'
-  digest?: string
-  model_id?: string
-  domain?: string
-  model?: string
-  binding?: string
-  remembered: boolean
-  csrf_token: string
-}
+export type GuideState = { state: 'unsupported'; csrf_token: string }
+  | { state: 'available'; csrf_token: string; choice: ModelSelection; domain: string; model: string; binding: string }
 
-export type GuideMode = 'off' | 'session' | 'always'
-export interface GuideConsent {
-  digest: string
-  model_id: string
-  binding: string
-  mode: Exclude<GuideMode, 'off'>
-}
-export interface GuideClient {
-  csrf: string
-  consent?: GuideConsent
-}
-
-export interface GuideGrant {
-  csrf: string
-  consent: GuideConsent
-}
-
+export interface GuideClient { csrf: string; binding: string; choice: ModelSelection }
 export interface GuideReview {
   review_id: string
   guide: GuideChange
   diff?: string
 }
+export type GuideEvent = ({ status: 'pending' | 'applied' } & GuideReview)
+  | { status: 'unchanged' | 'unknown' | 'skipped' }
 export type GuideDecision = 'approve' | 'discard' | 'undo'
-export type GuideResult = { status: 'applied'; remembered?: boolean }
+export type GuideResult = { status: 'applied'; review_id?: string }
   | { status: 'discarded' | 'unknown' | 'unchanged' | 'stale' }
-  | ({ status: 'pending' } & GuideReview)
-
-export function grantFor(data: GuideState | null, mode: GuideMode): GuideGrant | undefined {
-  if (!data || mode === 'off' || data.state !== 'available') return
-  const { digest, binding, model_id, csrf_token: csrf, domain, model } = data
-  if (!digest || !binding || !model_id || !csrf || !domain || !model) return
-  return { csrf, consent: { digest, binding, model_id, mode } }
+export interface GuideDocument {
+  state: 'available' | 'absent'
+  binding: string
+  head_sha: string
+  csrf_token: string
+  text: string
 }
 
 // Concurrent model and ledger reads may have raced to issue the initial cookie.
@@ -81,38 +59,50 @@ async function request(path: string, signal: AbortSignal, post?: { csrf: string;
       body: JSON.stringify(post.body),
     }),
   })
-  if (path === '/review' && (response.status === 409 || response.status === 410)) return { status: 'stale' }
+  if (post && (response.status === 409 || response.status === 410)) return { status: 'stale' }
   if (!response.ok) throw new Error('guide_unavailable')
   return response.json()
 }
 
-export async function fetchGuide(id: string | null, signal: AbortSignal): Promise<GuideState> {
-  const data = await request(id ? '?conversation_id=' + encodeURIComponent(id) : '', signal)
-  if (!data?.csrf_token || !['available', 'absent', 'rejected', 'unsupported'].includes(data.state)
-    || typeof data.remembered !== 'boolean') throw new Error('guide_unavailable')
-  // Only consent metadata belongs here. Never forward a raw ledger document.
-  const { state, digest, model_id, domain, model, binding, remembered, csrf_token } = data
-  return { state, digest, model_id, domain, model, binding, remembered, csrf_token }
+export async function fetchGuide(conversationId: string | null, signal: AbortSignal): Promise<GuideState> {
+  const data = await request(conversationId ? '?conversation_id=' + encodeURIComponent(conversationId) : '', signal)
+  // The old consent API cannot safely authorize the new default.
+  if (!data?.csrf_token || data.version !== 2 ||
+      !['available', 'unsupported'].includes(data.state)) throw new Error('guide_unavailable')
+  const { state, domain, model, csrf_token, binding } = data
+  if (state === 'unsupported') return { state, csrf_token }
+  const { id, revision } = data.choice ?? {}
+  if (!id || !revision || typeof id !== 'string' || typeof revision !== 'string' ||
+      typeof binding !== 'string' || !/^[0-9a-f]{64}$/.test(binding) ||
+      typeof model !== 'string' || typeof domain !== 'string' || !model || !domain) throw new Error('guide_unavailable')
+  return { state, domain, model, csrf_token, binding, choice: { id, revision } }
 }
 
-export async function saveGuideConsent(id: string | null, data: GuideState, enabled: boolean, signal: AbortSignal) {
-  const next = enabled ? grantFor(data, 'always')?.consent : { mode: 'off' }
-  if (!next) throw new Error('guide_unavailable')
-  const result = await request('', signal, {
-    csrf: data.csrf_token, body: { conversation_id: id ?? undefined, ...next },
-  })
-  if (result?.ok !== true) throw new Error('guide_unavailable')
-}
-
-export async function decideGuide(csrf: string, reviewId: string, decision: GuideDecision, remember: boolean, signal: AbortSignal): Promise<GuideResult> {
-  const result = await request('/review', signal, {
-    csrf, body: { review_id: reviewId, decision, ...(decision === 'approve' && { remember }) },
-  })
-  if (result?.status === 'pending' && typeof result.review_id === 'string' && result.review_id) {
-    const guide = asGuideChange(result.guide)
-    if (guide) return { status: 'pending', review_id: result.review_id, guide, diff: typeof result.diff === 'string' ? result.diff : undefined }
+export async function fetchGuideDocument(signal: AbortSignal): Promise<GuideDocument> {
+  const data = await request('/document', signal)
+  if (!data?.csrf_token || !data.binding || !data.head_sha ||
+      !(data.state === 'absent' || (data.state === 'available' && typeof data.text === 'string'))) {
+    throw new Error('guide_unavailable')
   }
-  if (result?.status === 'applied') return { status: 'applied', remembered: result.remembered === true }
+  const { state, binding, head_sha, csrf_token } = data
+  return { state, binding, head_sha, csrf_token, text: state === 'available' ? data.text : '' }
+}
+
+async function mutate(path: string, csrf: string, body: object, signal: AbortSignal): Promise<GuideResult> {
+  const result = await request(path, signal, { csrf, body })
+  if (result?.status === 'applied') {
+    return { status: 'applied', review_id: typeof result.review_id === 'string' ? result.review_id : undefined }
+  }
   if (['discarded', 'unchanged', 'stale'].includes(result?.status)) return { status: result.status }
   return { status: 'unknown' }
+}
+
+export function forgetGuide(doc: GuideDocument, edit: { action: 'remove'; before: string } | { action: 'clear' }, signal: AbortSignal) {
+  return mutate('/document', doc.csrf_token, {
+    ...edit, binding: doc.binding, expected_head_sha: doc.head_sha,
+  }, signal)
+}
+
+export function decideGuide(csrf: string, reviewId: string, decision: GuideDecision, signal: AbortSignal) {
+  return mutate('/review', csrf, { review_id: reviewId, decision }, signal)
 }

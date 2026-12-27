@@ -1,3 +1,5 @@
+import { LedgerMemory } from './LedgerMemory'
+import { isGuest } from '../runtime'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ArrowRight, Check, ExternalLink, Github, RotateCw } from 'lucide-react'
 import { ApiResponseError } from '../api/http'
@@ -63,6 +65,9 @@ export function WorkspaceOverview(props: Props) {
           ? <OwnerBinding check={access.check ?? null} checking={access.checking} onRecheck={access.refresh} />
           : <GitHubBinding status={props.status} onStatusChange={props.onStatusChange} />}
 
+        {access.disabled && !isGuest() && access.check?.status !== 'denied' &&
+          (props.standalone ? access.check?.status === 'ready' : status?.workspace.integration_status === 'ready') &&
+          <LedgerMemory key={status?.repository?.id ?? (access.check?.status === 'ready' ? access.check.branch : null)} />}
         {!access.disabled && <McpConnectionsPanel standalone={props.standalone} access={access} status={status} />}
         {!props.standalone && <WorkspaceActivity />}
       </main>

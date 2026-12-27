@@ -22,7 +22,7 @@ interface GuideBinding {
   configRevision: string;
 }
 export interface OwnerGuideStatus extends GuideBinding {
-  guide?: GuideInfo;
+  guide?: GuideInfo & { text?: string };
   head_sha: string;
 }
 export interface OwnerGuidePreview extends GuideBinding {
@@ -89,19 +89,33 @@ const preflight = z.object({
   preflight: z.object({ status: z.literal("CLEAN") }), binding: z.unknown().optional(), guide: z.unknown().optional(),
 });
 
-export async function readGuideStatus(userId: string, requestId: string, target: Target, include = false) {
+const repairSnapshot = z.object({
+  status: z.literal("error"), branch: z.string(), head_sha: ledgerRevision,
+  preflight: z.object({ balance_errors_only: z.literal(true) }),
+});
+
+export async function readGuideStatus(userId: string, requestId: string, target: Target,
+  include = false, allowRepair = false): Promise<OwnerGuideStatus> {
   const { response, body } = await callRuntime(target, userId, requestId, "preflight", include ? { include_guide: true } : {});
+  if (allowRepair && target.hosted) {
+    // Let the existing restricted balance-repair workflow load the ledger.
+    // It must never receive preferences or a memory mutation tool.
+    const repair = repairSnapshot.safeParse(body);
+    if (repair.success && repair.data.branch === target.branch) {
+      return { ...identity(target), head_sha: repair.data.head_sha };
+    }
+  }
   const parsed = preflight.safeParse(body);
   if (!response.ok || !parsed.success || parsed.data.branch !== target.branch
     || (!target.hosted && !isDeepStrictEqual(parsed.data.binding, bindingOf(target)))) throw new GuideUnavailable();
   return { ...identity(target), head_sha: parsed.data.head_sha, guide: projectGuide(parsed.data.guide, include) };
 }
 
-export async function ownerGuideStatus(userId: string, requestId: string): Promise<OwnerGuideStatus | null> {
+export async function ownerGuideStatus(userId: string, requestId: string, include = false, allowRepair = false): Promise<OwnerGuideStatus | null> {
   try {
     const target = await ownerTarget(userId, requestId);
-    const status = await readGuideStatus(userId, requestId, target);
-    return status.guide && sameGuideTarget(target, await ownerTarget(userId, requestId)) ? status : null;
+    const status = await readGuideStatus(userId, requestId, target, include, allowRepair);
+    return (status.guide || allowRepair) && sameGuideTarget(target, await ownerTarget(userId, requestId)) ? status : null;
   } catch { return null; }
 }
 
@@ -123,7 +137,7 @@ const prepared = z.object({
   }),
 });
 
-export function projectGuidePreview(body: unknown, userId: string, target: Target, args: GuideChange): OwnerGuidePreview {
+export function projectGuidePreview(body: unknown, userId: string, target: Target, args: GuideChange, undoParent?: string): OwnerGuidePreview {
   const result = prepared.safeParse(body);
   if (!result.success) throw new GuideUnavailable();
   const { base_head_sha, head_sha, branch, action, review } = result.data;
@@ -139,34 +153,37 @@ export function projectGuidePreview(body: unknown, userId: string, target: Targe
   const { expected_head_sha: _, ...edit } = args;
   if (guide.action !== args.action || guide.before !== args.before || guide.after !== args.after
     || !isDeepStrictEqual(action.execution_spec.mutation_plan, {
-      kind: "guide_change", target_file: target_files[0], ...edit, old_digest: guide.old_digest, new_digest: guide.new_digest,
+      kind: "guide_change", target_file: target_files[0], ...edit,
+      ...(undoParent && { undo_parent_sha: undoParent }), old_digest: guide.old_digest, new_digest: guide.new_digest,
     })) throw new GuideUnavailable();
   const expiresAt = new Date(Math.min(Date.parse(action.expires_at), Date.now() + STANDALONE_TTL_MS));
   if (expiresAt.getTime() <= Date.now()) throw new GuideUnavailable();
   return { ...identity(target), guide, canonicalAction: action, exactReview: safe.data, baseHeadSha: head_sha, expiresAt };
 }
 
-export async function prepareGuide(userId: string, requestId: string, target: Target, args: GuideChange): Promise<OwnerGuidePreview | null> {
+export async function prepareGuide(userId: string, requestId: string, target: Target, args: GuideChange, undoParent?: string): Promise<OwnerGuidePreview | null> {
   const parsed = guideChangeSchema.safeParse(args);
   if (!parsed.success) throw new GuideUnavailable("INVALID_ARGUMENTS");
   const status = await readGuideStatus(userId, requestId, target);
   if (!status.guide || status.guide.state === "rejected") throw new GuideUnavailable();
   if (status.head_sha !== args.expected_head_sha) throw new GuideUnavailable("CONCURRENT_REVISION");
-  const { response, body, failureCode } = await callRuntime(target, userId, requestId, "prepare_guide_change", parsed.data);
+  const { response, body, failureCode } = await callRuntime(target, userId, requestId, "prepare_guide_change", {
+    ...parsed.data, ...(undoParent && { undo_parent_sha: undoParent }),
+  });
   const known = guideFailureCode.safeParse(failureCode);
   if (known.success) throw new GuideUnavailable(known.data);
   if (!response.ok) throw new GuideUnavailable();
   const unchanged = z.object({ status: z.literal("ok"), unchanged: z.literal(true), head_sha: ledgerRevision }).safeParse(body);
   if (unchanged.success && unchanged.data.head_sha === args.expected_head_sha) return null;
-  const preview = projectGuidePreview(body, userId, target, parsed.data);
+  const preview = projectGuidePreview(body, userId, target, parsed.data, undoParent);
   if (preview.guide.old_digest !== (status.guide.digest ?? null)) throw new GuideUnavailable();
   return preview;
 }
 
-export async function prepareOwnerGuide(userId: string, requestId: string, args: GuideChange): Promise<OwnerGuidePreview | null> {
+export async function prepareOwnerGuide(userId: string, requestId: string, args: GuideChange, undoParent?: string): Promise<OwnerGuidePreview | null> {
   try {
     const target = await ownerTarget(userId, requestId);
-    const preview = await prepareGuide(userId, requestId, target, args);
+    const preview = await prepareGuide(userId, requestId, target, args, undoParent);
     if (!sameGuideTarget(target, await ownerTarget(userId, requestId))) throw new GuideUnavailable();
     return preview;
   } catch (error) {

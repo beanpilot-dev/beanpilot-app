@@ -5,7 +5,7 @@ import { TEMP_CONVERSATION_NAME } from "../routes/chat-run.js";
 import { ChatAttachmentError, discardChatAttachments, readChatAttachments } from "./chat-attachments.js";
 import { logChatRequest } from "./chat-request-logging.js";
 import { modelTargetId, modelBindingId } from "./model-policy.js";
-import { guideConflict } from "./guide-consent.js";
+import { guideConflict } from "./guide-context.js";
 import type {
   ChatApplicationEvent,
   ChatRequestApplicationInput,

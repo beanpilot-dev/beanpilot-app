@@ -142,7 +142,7 @@ export interface ChatChunk {
   review_id?: string
   guide?: unknown
   diff?: string
-  type?: 'guide_review' | 'guide_unchanged' | 'error' | 'fatal' | 'history_snapshot' | 'conversation_created' | 'conversation_title_updated' | 'activity' | 'run_status' | 'processing_state' | 'approval_required' | 'awaiting_approval' | 'pending_action'
+  type?: 'guide_updated' | 'guide_unknown' | 'guide_skipped' | 'guide_review' | 'guide_unchanged' | 'error' | 'fatal' | 'history_snapshot' | 'conversation_created' | 'conversation_title_updated' | 'activity' | 'run_status' | 'processing_state' | 'approval_required' | 'awaiting_approval' | 'pending_action'
   messages?: PersistedHistoryMessage[]
   structured_messages?: StructuredConversationMessage[]
   agent_runs?: AgentRunSummary[]

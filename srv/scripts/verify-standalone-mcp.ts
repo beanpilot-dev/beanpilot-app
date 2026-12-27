@@ -73,7 +73,7 @@ try {
     ...canary,
   };
   let onQuery: (() => Promise<void>) | undefined;
-  let onPreflight: (() => Promise<void>) | undefined;
+  let onPreflight: ((includeGuide: boolean) => Promise<void>) | undefined;
   let reviewDiff = false;
   let guideEnabled = false;
   const privateRule = "guide-only-fixture";
@@ -109,7 +109,7 @@ try {
           version: 1, state: "available", digest: guideDigest, text: privateRule, ...canary,
         } }), preflight: { status: "CLEAN" }, capabilities, internal: "sensitive-fixture",
         ...(reviewDiff && input.operation === "preflight" && { review_diff: true }) };
-      if (input.operation === "preflight" && onPreflight) await onPreflight();
+      if (input.operation === "preflight" && onPreflight) await onPreflight(input.arguments?.include_guide === true);
       return Response.json(result);
     }
     if (input.operation === "prepare_guide_change") {
@@ -331,6 +331,8 @@ try {
   const init = await rpc(first.token, "initialize", { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "fixture", version: "1" } });
   assert.equal(init.statusCode, 200);
   assert(init.json().result.capabilities.tools);
+  assert.match(init.json().result.instructions, /ledger_status/);
+  assert.match(init.json().result.instructions, /approval/);
   const discover = async () => {
     const result = await rpc(first.token, "tools/list");
     assert.equal(result.statusCode, 200);
@@ -558,17 +560,34 @@ try {
     const rows = (await db.query(`SELECT * FROM ${table}`)).rows;
     assert(rows.length && !/sensitive-fixture|review-only|runtime_seal|canonical_action/.test(JSON.stringify(rows)));
   }
-  step = "guide capability, opt-in and revision checks";
+  step = "guide capability, default inclusion, opt-out and revision checks";
   outcome = "ok";
   const add = { action: "add", after: privateRule, expected_head_sha: head };
   assert.equal(await attempt("prepare_guide_change", add), null);
   assert.equal(await attempt("prepare_change_set", { ...proposalArgs, expected_head_sha: head }), null);
+  assert.equal((await attempt("ledger_status", {})).guide, undefined);
   guideEnabled = true;
   const withGuide = (await rpc(reviewed.token, "tools/list")).json().result.tools;
   assert(withGuide.some((tool: { name: string }) => tool.name === "prepare_guide_change"));
+  const statusTool = withGuide.find((tool: { name: string }) => tool.name === "ledger_status");
+  assert.equal(statusTool.inputSchema.properties.include_guide.default, true);
+  assert(!statusTool.inputSchema.required?.includes("include_guide"));
   assert((await get("/mcp/ledger")).json().capabilities.tools.includes("prepare_guide_change"));
-  assert.deepEqual((await attempt("ledger_status", {})).guide, { version: 1, state: "available", digest: guideDigest });
-  assert.equal((await attempt("ledger_status", { include_guide: true }, first.token)).guide.text, privateRule);
+  const metadata = { version: 1, state: "available", digest: guideDigest };
+  const expectedGuide = { ...metadata, text: privateRule };
+  assert.deepEqual((await attempt("ledger_status", {})).guide, expectedGuide);
+  assert.deepEqual((await attempt("ledger_status", {}, first.token)).guide, expectedGuide);
+  assert.deepEqual((await attempt("ledger_status", { include_guide: true }, first.token)).guide, expectedGuide);
+  assert.deepEqual((await attempt("ledger_status", { include_guide: false }, first.token)).guide, metadata);
+  assert.equal(await attempt("ledger_status", { include_guide: "false" }), null);
+  const temporary = await issue();
+  onPreflight = async includeGuide => {
+    if (includeGuide) await db.query("UPDATE mcp_developer_tokens SET revoked_at=NOW() WHERE id=$1", [temporary.id]);
+  };
+  const revoked = await rpc(temporary.token, "tools/call", { name: "ledger_status", arguments: {} });
+  onPreflight = undefined;
+  assert.equal(revoked.statusCode, 401);
+  assert(!revoked.body.includes(privateRule));
   assert.equal(await attempt("ledger_status", { include_guide: true, path: "other" }), null);
   assert.equal(await attempt("prepare_guide_change", add, first.token), null);
   for (const invalidAdd of [{ ...add, expected_head_sha: "b".repeat(40) }, { ...add, path: "other" }, { ...add, before: privateRule }]) {

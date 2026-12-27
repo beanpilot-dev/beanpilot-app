@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { streamChat } from '../src/api/chat'
+import { ModelError } from '../src/api/models'
 import type { ChatChunk, PendingActionResolutionResponse } from '../src/api/contracts/chat'
 import { confirmPendingAction, discardPendingAction } from '../src/api/pending-actions'
 import { useChat } from '../src/hooks/useChat'
@@ -50,16 +51,17 @@ beforeEach(() => {
 })
 
 describe('chat session callbacks', () => {
-  it('keeps ephemeral memory review contents out of the conversation cache', () => {
+  it.each(['guide_review', 'guide_updated'] as const)('keeps %s contents out of the conversation cache', type => {
     vi.mocked(loadMessages).mockReturnValue([])
     const onGuideReview = vi.fn()
     chatSession(true, { onGuideReview }).sendMessage('remember')
     const [request] = vi.mocked(streamChat).mock.calls
     const guide = { action: 'add', created: true, deleted: false, after: 'Hidden review text' }
-    request[4]({ type: 'guide_review', content: '', require_user_input: true, is_task_complete: false,
+    request[4]({ type, content: '', require_user_input: true, is_task_complete: false,
       review_id: 'pending', guide, diff: 'Hidden review diff' })
     request[6]()
-    expect(onGuideReview).toHaveBeenCalledWith('conversation', { review_id: 'pending', guide, diff: 'Hidden review diff' })
+    expect(onGuideReview).toHaveBeenCalledWith('conversation', {
+      status: type === 'guide_updated' ? 'applied' : 'pending', review_id: 'pending', guide, diff: 'Hidden review diff' })
     expect(JSON.stringify(vi.mocked(saveMessages).mock.calls)).not.toContain('Hidden review')
   })
 
@@ -73,6 +75,19 @@ describe('chat session callbacks', () => {
     request[6]()
     expect(onGuideConflict).toHaveBeenCalledOnce()
     expect(onRejected).toHaveBeenCalledOnce()
+  })
+
+  it.each(['model_guide_conflict', 'model_conflict'])('requests refreshed bindings on HTTP %s, without replay', (code) => {
+    vi.mocked(loadMessages).mockReturnValue([])
+    const onGuideConflict = vi.fn()
+    const onRejected = vi.fn()
+    const guideClient = { csrf: 'csrf', binding: 'e'.repeat(64), choice: { id: 'selection', revision: 'initial' } }
+    chatSession(true, { onGuideConflict, onRejected, guideClient }).sendMessage('remember')
+    const [request] = vi.mocked(streamChat).mock.calls
+    request[7](new ModelError(code), false)
+    expect(onGuideConflict).toHaveBeenCalledOnce()
+    expect(onRejected).toHaveBeenCalledOnce()
+    expect(streamChat).toHaveBeenCalledOnce()
   })
 
   it('allows explicit approval without sending a follow-up when only history is available', async () => {

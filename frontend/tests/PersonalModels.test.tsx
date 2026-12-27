@@ -147,6 +147,7 @@ describe('model settings', () => {
       expect(html).toContain('Title generation')
       expect(html).toContain('first message')
       expect(html).toContain('ledger accounts, balances, income, expenses and recent activity')
+      expect(html).toContain('saved bookkeeping preferences')
       expect(html).toContain('tool results')
       expect(html.includes('selected attachments')).toBe(attachments)
       expect(html).not.toMatch(/data-model-action="save"|csrf-fixture/)

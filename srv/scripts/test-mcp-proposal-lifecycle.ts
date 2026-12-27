@@ -205,7 +205,6 @@ function proposalInput(ownerUserId: string, suffix: string, expiresAt?: Date, re
 
 async function installSchema(pool: pg.Pool): Promise<void> {
   await pool.query(`CREATE TABLE "user" (id text PRIMARY KEY); INSERT INTO "user" (id) VALUES ('user-owner'), ('user-other');`);
-  await pool.query("CREATE TABLE ledger_guide_consents (workspace_id text, user_id text)");
   await pool.query(`CREATE TABLE workspace_activity (
     id UUID PRIMARY KEY, event_key TEXT NOT NULL UNIQUE, user_id TEXT NOT NULL, workspace_id TEXT NOT NULL,
     actor_id TEXT NOT NULL, event_type TEXT NOT NULL, outcome TEXT NOT NULL, request_id TEXT,

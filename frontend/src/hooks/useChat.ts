@@ -1,4 +1,4 @@
-import { asGuideChange, type GuideClient, type GuideReview } from '../api/guide'
+import { asGuideChange, type GuideClient, type GuideEvent } from '../api/guide'
 import type { Message } from './chat-state'
 export type { Message } from './chat-state'
 import { type SetStateAction, useCallback, useEffect, useRef, useState } from 'react'
@@ -33,7 +33,7 @@ interface UseChatOptions {
   canSend?: boolean
   modelChoice?: ModelSelection
   guideClient?: GuideClient
-  onGuideReview?: (id: string | null, review: GuideReview | 'unchanged' | 'unknown') => void
+  onGuideReview?: (id: string | null, event: GuideEvent) => void
   onGuideConflict?: () => void
   onModelError?: (message: string) => void
   onRejected?: () => void
@@ -192,11 +192,19 @@ export function useChat(conversationId: string | null, options: UseChatOptions =
       let recoveryRequestId: string | undefined = clientRequestId
       const buffer = createChatStreamBuffer((chunk) => {
         if (!ownsActiveStream()) return
-        // Guide previews have their own lifetime. They must never enter chat caches.
-        if (chunk.type === 'guide_review' || chunk.type === 'guide_unchanged') {
+        // Never put memory receipts, diffs or pending confirmations into chat caches.
+        if (chunk.type?.startsWith('guide_')) {
           const guide = asGuideChange(chunk.guide)
-          options.onGuideReview?.(activeConversationIdRef.current, chunk.type === 'guide_unchanged' ? 'unchanged'
-            : guide && chunk.review_id ? { review_id: chunk.review_id, guide, diff: typeof chunk.diff === 'string' ? chunk.diff : undefined } : 'unknown')
+          let event: GuideEvent = { status: 'unknown' }
+          if (chunk.type === 'guide_unchanged') event = { status: 'unchanged' }
+          if (chunk.type === 'guide_skipped') event = { status: 'skipped' }
+          if (guide && chunk.review_id && (chunk.type === 'guide_updated' || chunk.type === 'guide_review')) {
+            event = {
+              status: chunk.type === 'guide_updated' ? 'applied' : 'pending',
+              review_id: chunk.review_id, guide, diff: typeof chunk.diff === 'string' ? chunk.diff : undefined,
+            }
+          }
+          options.onGuideReview?.(activeConversationIdRef.current, event)
           return
         }
         if (chunk.type === 'conversation_created' && chunk.conversation) {
@@ -277,6 +285,8 @@ export function useChat(conversationId: string | null, options: UseChatOptions =
         buffer.flush()
       }
 
+      const needsBindingRefresh = (code?: string) => code?.toLowerCase() === 'model_guide_conflict' ||
+        (!!options.guideClient && code?.toLowerCase() === 'model_conflict')
       const ctrl = streamChat(
         text,
         activeConversationId,
@@ -286,7 +296,7 @@ export function useChat(conversationId: string | null, options: UseChatOptions =
         (chunk: ChatChunk) => {
           if (!ownsActiveStream()) return
           const code = chunk.code ?? 'UNKNOWN'
-          if (code.toLowerCase() === 'model_guide_conflict') {
+          if (needsBindingRefresh(code)) {
             options.onGuideConflict?.()
             options.onRejected?.()
             fail(modelError(code))
@@ -303,7 +313,7 @@ export function useChat(conversationId: string | null, options: UseChatOptions =
         endStream,
         (err, streamStarted) => {
           if (!ownsActiveStream()) return
-          if (err instanceof ModelError && err.code?.toLowerCase() === 'model_guide_conflict') {
+          if (err instanceof ModelError && needsBindingRefresh(err.code)) {
             options.onGuideConflict?.()
             options.onRejected?.()
           } else if (options.modelChoice || options.guideClient) {

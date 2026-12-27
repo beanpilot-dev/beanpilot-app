@@ -16,7 +16,7 @@ import { createChatStreamState, processChatChunk } from "./chat-stream-events.js
 import { checkStandaloneWorkspace } from "./standalone-runtime.js";
 import { resolveHostedMcpTarget } from "./mcp-connections.js";
 import { ModelError } from "./personal-vault.js";
-import { bindingFingerprint, guideConflict, remembered } from "./guide-consent.js";
+import { guideConflict } from "./guide-context.js";
 
 export async function* streamChatRequest(prepared: PreparedChatRequest, deps: ChatStreamDependencies): AsyncGenerator<ChatApplicationEvent> {
   const {
@@ -63,10 +63,6 @@ export async function* streamChatRequest(prepared: PreparedChatRequest, deps: Ch
         || current.ledger.sidecar_write_dir !== ledger.sidecar_write_dir
         || current.ledger.sidecar_main_path !== ledger.sidecar_main_path) guideConflict();
     }
-    if (guide?.persistent && (!selection || !guide.context.digest ||
-      !await remembered(selection, bindingFingerprint(guide.status), guide.recipient, guide.context.digest))) {
-      guideConflict();
-    }
     const titleUpdate = !providedContextId
       ? deps.generateTitle({
         logger: input.logger,
@@ -106,7 +102,7 @@ export async function* streamChatRequest(prepared: PreparedChatRequest, deps: Ch
       api_key: prepared.selection?.source === "personal" ? "" : deps.apiKey(),
       selection: prepared.selection,
       query: message,
-      ...(guide && { guide_context: guide.context }),
+      ...(guide?.context && { guide_context: guide.context }),
       conversation: {
         id: contextId,
         workflow_id: prepared.workflow.id,

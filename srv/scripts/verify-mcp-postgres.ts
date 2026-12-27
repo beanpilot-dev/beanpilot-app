@@ -75,12 +75,27 @@ try {
       legacySnapshots.set(table, (await fixturePool.query(`SELECT to_jsonb(row) AS snapshot FROM "${table}" AS row ORDER BY id`)).rows);
     }
     await assert.rejects(poolModule.verifyDatabaseSchema(), /Latest migration timestamp/);
+    // Pause on the last release with per-recipient preferences. An upgrade
+    // must discard grants without losing evidence of earlier publication.
+    journal.entries = entries.filter((entry: { idx: number }) => entry.idx <= 24);
+    await writeFile(journalPath, JSON.stringify(journal));
+    await migrate(drizzle(fixturePool), { migrationsFolder: migrationFolder });
+    await fixturePool.query(`INSERT INTO workspace_members (id,workspace_id,user_id,role)
+        VALUES ('legacy-member','legacy-workspace','legacy-user','owner');
+      INSERT INTO ledger_guide_consents (workspace_id,user_id,binding,model_id,digest)
+        VALUES ('legacy-workspace','legacy-user','binding','target','digest');
+      INSERT INTO guide_publications (id,workspace_id,user_id,binding,base_head_sha,outcome,commit_sha)
+        VALUES (gen_random_uuid(),'legacy-workspace','legacy-user','binding','before','succeeded','after')`);
+    await assert.rejects(poolModule.verifyDatabaseSchema(), /Latest migration timestamp/);
   }
   step = "migrate_database";
   await migrateDatabase();
   await poolModule.verifyDatabaseSchema();
   const migrationCount = (await fixturePool.query("SELECT COUNT(*)::int AS count FROM drizzle.__drizzle_migrations")).rows[0].count;
   assert.equal(migrationCount, entries.length);
+  assert.equal((await fixturePool.query("SELECT to_regclass('public.ledger_guide_consents') AS grants")).rows[0].grants, null);
+  const receipts = await fixturePool.query("SELECT outcome,commit_sha FROM guide_publications");
+  assert.deepEqual(receipts.rows, scenario === "upgrade" ? [{ outcome: "succeeded", commit_sha: "after" }] : []);
   assert.equal((await fixturePool.query("SELECT 1 FROM standalone_bindings")).rowCount, 0);
   await assert.rejects(fixturePool.query(
     "INSERT INTO workspaces (id,name,storage_kind) VALUES ('invalid','Fixture','unknown')",
