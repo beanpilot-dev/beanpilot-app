@@ -1,0 +1,78 @@
+# run.sh supplies a private env file and exactly one origin overlay.
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: beanpilot
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?}
+    command: [postgres, -c, log_statement=none, -c, log_min_error_statement=panic, -c, log_error_verbosity=terse]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    networks: [data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "beanpilot"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  agent:
+    build: ${CORE_BUILD_DIR:-/dev/null}
+    user: "${HOST_UID:?}:${HOST_GID:?}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp:mode=1777"]
+    networks: [runtime]
+    environment:
+      AGENT_MODE: standalone
+      LEDGER_RUNTIME_SECRET: ${LEDGER_RUNTIME_SECRET:?}
+      STANDALONE_SOURCE_ID: ${STANDALONE_SOURCE_ID:?}
+      STANDALONE_BRANCH: ${STANDALONE_BRANCH:?}
+      STANDALONE_ENTRY_PATH: ${STANDALONE_ENTRY_PATH:?}
+      STANDALONE_SIDECAR_WRITE_DIR: ${STANDALONE_SIDECAR_WRITE_DIR:?}
+    healthcheck:
+      test: ["CMD", "/app/.venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 3s
+      timeout: 4s
+      retries: 30
+
+  srv:
+    build: ../../srv
+    networks:
+      data: {}
+      runtime: {}
+      api:
+        aliases: [saas-app]
+    depends_on:
+      db: {condition: service_healthy}
+      agent: {condition: service_healthy}
+    environment:
+      BEANPILOT_STANDALONE: "1"
+      AGENT_CORE_URL: http://agent:8000
+      DATABASE_URL: postgresql://postgres:${DB_PASSWORD:?}@db:5432/beanpilot
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?}
+      LEDGER_RUNTIME_SECRET: ${LEDGER_RUNTIME_SECRET:?}
+      BETTER_AUTH_URL: ${PUBLIC_ORIGIN:?}
+      FRONTEND_URL: ${PUBLIC_ORIGIN:?}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:9000/health').then(r=>process.exit(r.ok?0:1))"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  ui:
+    build: ../../frontend
+    depends_on:
+      srv: {condition: service_healthy}
+    networks: [api, web]
+    environment:
+      BEANPILOT_APP_HOST: ${APP_HOST:?}
+    ports: ["127.0.0.1:${PORT:?}:80"]
+
+volumes:
+  pgdata:
+    name: ${COMPOSE_PROJECT_NAME:?}_pgdata${DB_SUFFIX:-}
+networks:
+  data: {internal: true}
+  runtime: {internal: true}
+  api: {internal: true}
+  web: {}

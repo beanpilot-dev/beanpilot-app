@@ -1,0 +1,8 @@
+**
+!package.json
+!package-lock.json
+!tsconfig.json
+!src/**/*.ts
+!src/email-templates/*.html
+!drizzle/*.sql
+!drizzle/meta/*.json

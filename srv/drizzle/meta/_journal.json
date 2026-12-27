@@ -1,0 +1,160 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1782054290954,
+      "tag": "0000_silky_firedrake",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1782054290955,
+      "tag": "0001_legacy_pool_compatibility",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1782132613436,
+      "tag": "0002_conversation_persistence",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1782220800000,
+      "tag": "0003_agent_activity_visibility",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1782691200000,
+      "tag": "0004_workflow_pending_actions",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1783123200000,
+      "tag": "0005_drop_one_active_constraint",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1783213200000,
+      "tag": "0006_tighten_workflow_protocol_mode",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1783299600000,
+      "tag": "0007_add_user_locale",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1783386000000,
+      "tag": "0008_add_invite_request_locale",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1783814400000,
+      "tag": "0009_usage_events",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1783904400000,
+      "tag": "0010_pending_action_applying_lease",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1783990800000,
+      "tag": "0011_mcp_connections_oauth",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1784077200000,
+      "tag": "0012_mcp_proposal_lifecycle",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1789271400000,
+      "tag": "0013_mcp_oauth_resource_reconciliation",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1789271400001,
+      "tag": "0014_github_live_health_check",
+      "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "7",
+      "when": 1789271400002,
+      "tag": "0015_workspace_activity",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "7",
+      "when": 1791867600000,
+      "tag": "0016_mcp_oauth_postgres_schema",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1797984000000,
+      "tag": "0017_structured_chat_cutover",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1798020000000,
+      "tag": "0018_workspace_storage_kind",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1798243200000,
+      "tag": "0019_standalone_workspace",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1798329600000,
+      "tag": "0020_standalone_mcp_connections",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1798416000000,
+      "tag": "0021_standalone_proposal_retention",
+      "breakpoints": true
+    }
+  ]
+}

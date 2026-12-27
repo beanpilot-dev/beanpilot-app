@@ -1,0 +1,7 @@
+{
+  "name": "chat-approval-browser-check",
+  "private": true,
+  "license": "GPL-3.0-only",
+  "type": "module",
+  "dependencies": { "playwright": "1.61.1" }
+}

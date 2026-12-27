@@ -1,0 +1,9 @@
+services:
+  agent:
+    environment:
+      STANDALONE_REPO_PATH: /ledger.git
+    volumes:
+      - type: bind
+        source: ${BEANPILOT_HOME:?}/ledger.git
+        target: /ledger.git
+        bind: {create_host_path: false}

@@ -1,0 +1,42 @@
+.owner-result { min-width: 0; width: 100%; }
+.owner-result h3 {
+  display: flex;
+  gap: var(--space-3);
+  align-items: center;
+  font-size: var(--font-size-md);
+  font-weight: 600;
+  margin-bottom: var(--space-3);
+}
+.owner-result p { font-size: var(--font-size-sm); color: var(--color-text-secondary); }
+.owner-result svg { flex-shrink: 0; }
+.owner-result--ready { color: var(--color-success); }
+.owner-result--attention { color: var(--color-warning); }
+.owner-result dl {
+  margin: var(--space-4) 0 0;
+  border-top: 1px solid var(--color-border-subtle);
+}
+.owner-result dl > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+  margin-top: var(--space-4);
+  font-size: var(--font-size-sm);
+}
+.owner-result dt { min-width: 112px; color: var(--color-text-secondary); }
+.owner-result dd {
+  margin: 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono, monospace);
+}
+.owner-command {
+  display: block;
+  padding: var(--space-4);
+  border-radius: var(--radius-control);
+  background: var(--color-surface-container);
+  margin: var(--space-4) 0;
+  overflow-wrap: anywhere;
+}

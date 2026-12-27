@@ -1,0 +1,46 @@
+name: Check application
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version: '22.21.1'
+          package-manager-cache: false
+      - name: Check frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+          npm test -- --maxWorkers=2
+          npm run verify:app-build
+          npm run verify:approval-copy
+          npm run verify:i18n-review-workspace
+          npm run verify:chat-timeline
+      - name: Check server
+        working-directory: srv
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+          npm run verify:redaction
+          npm run verify:onboarding-welcome
+          npm run verify:chat-attachment-transfer
+          npm run verify:mcp-postgres
+      - name: Check browser harness and installation scripts
+        run: |
+          npm ci --prefix srv/scripts/chat-e2e --ignore-scripts
+          bash -n examples/guest/run.sh
+          bash -n examples/standalone/run.sh

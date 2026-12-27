@@ -1,0 +1,1 @@
+ALTER TABLE invite_requests ADD COLUMN IF NOT EXISTS locale TEXT;

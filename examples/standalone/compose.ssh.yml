@@ -1,0 +1,30 @@
+services:
+  agent:
+    networks: [outbound]
+    environment:
+      STANDALONE_SSH_URL: ${STANDALONE_SSH_URL:?set the pinned SSH URL}
+      STANDALONE_SSH_HOST_KEY: /run/git/server.pub
+      STANDALONE_SSH_PUBLIC_KEY: /run/git/deploy.pub
+      STANDALONE_SSH_AGENT_SOCKET: /run/git/signing.sock
+    configs:
+      - source: passwd
+        target: /etc/passwd
+    volumes:
+      - &grant
+        type: bind
+        source: ${BEANPILOT_HOME:?}/ssh/server.pub
+        target: /run/git/server.pub
+        read_only: true
+        bind: {create_host_path: false}
+      - <<: *grant
+        source: ${BEANPILOT_HOME:?}/ssh/deploy.pub
+        target: /run/git/deploy.pub
+      - <<: *grant
+        source: ${BEANPILOT_HOME:?}/ssh/signing.sock
+        target: /run/git/signing.sock
+configs:
+  # OpenSSH needs a passwd entry for the signing socket owner's numeric UID.
+  passwd:
+    file: ${BEANPILOT_HOME:?}/passwd-${HOST_UID:?}-${HOST_GID:?}
+networks:
+  outbound: {}

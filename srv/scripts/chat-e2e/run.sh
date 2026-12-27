@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Run from a built SaaS checkout. Never source the development environment.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+srv="$(cd "$here/../.." && pwd)"
+base="${CHAT_PREVIEW_IMAGE:-ghcr.io/beanpilot-dev/beanpilot-agent-core@sha256:9cc7b119402589fdbc48e7750cc94f88e43f41f509d911880734e5dab59d84ab}"
+apply="${CHAT_APPLY_IMAGE:-$base}"
+fixture="$(mktemp -d)"
+cd "$fixture"
+containers=()
+cleanup() {
+  for id in "${containers[@]}"; do docker rm -f "$id" >/dev/null 2>&1 || true; done
+  rm -rf -- "$fixture"
+}
+trap cleanup EXIT
+umask 077
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+git init -q --initial-branch=main seed
+mkdir -p seed/data/agent_inc
+printf '%s\n' 'option "operating_currency" "USD"' 'include "agent_inc/main.beancount"' >seed/data/main.beancount
+printf '%s\n' '2020-01-01 open Assets:Demo USD' '2020-01-01 open Expenses:Demo USD' >seed/data/agent_inc/main.beancount
+git -C seed add data
+git -C seed -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm seed
+git clone -q --bare seed remote.git
+cp "$here/model.py" .
+ln -s "$srv/drizzle" drizzle
+
+password="$(node -p 'crypto.randomBytes(32).toString("hex")')"
+db="$(docker run -d -p 127.0.0.1::5432 -e POSTGRES_PASSWORD="$password" postgres:16)"
+containers+=("$db")
+database="postgresql://postgres:$password@$(docker port "$db" 5432/tcp)/postgres"
+start_agent() {
+  local image="$1" role="$2" id url
+  if ! docker image inspect "$image" >/dev/null 2>&1; then docker pull "$image" >/dev/null; fi
+  image="$(docker image inspect --format '{{.Id}}' "$image")"
+  printf '%s image %s\n' "$role" "$image"
+  id="$(docker run -d -p 127.0.0.1::8000 --user "$(id -u):$(id -g)" \
+    -e HOME=/tmp -e AGENT_MODE=local -e LOCAL_REPO_URL=/fixture.git \
+    -e OPENAI_BASE_URL=http://127.0.0.1:8765/v1 -e LANGFUSE_ENABLED=false \
+    -e WORKSPACE_READ_FRESHNESS_SECONDS=0 \
+    -v "$fixture/remote.git:/fixture.git:z" -v "$fixture/model.py:/model.py:ro,z" \
+    --entrypoint /bin/sh "$image" -ec '
+      /app/.venv/bin/python /model.py &
+      exec /app/.venv/bin/python -m agent_core.main --host 0.0.0.0 --port 8000')"
+  containers+=("$id")
+  url="http://$(docker port "$id" 8000/tcp)"
+  for attempt in {1..60}; do
+    if curl --silent --max-time 1 --fail "$url/health" >/dev/null; then
+      printf -v "$role" '%s' "$url"
+      return
+    fi
+    sleep 1
+  done
+  echo "Agent fixture unavailable" >&2
+  exit 1
+}
+start_agent "$base" PREVIEW_URL
+start_agent "$apply" APPLY_URL
+docker exec "$db" pg_isready -U postgres >/dev/null
+env -i PATH="$PATH" HOME="$HOME" DATABASE_URL="$database" OPENAI_API_KEY=synthetic \
+  BETTER_AUTH_SECRET="$(node -p 'crypto.randomBytes(32).toString("hex")')" \
+  CHAT_TEST_PROVIDER_STALL="${CHAT_TEST_PROVIDER_STALL:-0}" \
+  CHAT_TEST_PROVIDER_HEARTBEAT="${CHAT_TEST_PROVIDER_HEARTBEAT:-0}" \
+  LLM_MODEL=gpt-4o AGENT_CORE_URL="$PREVIEW_URL" APPLY_URL="$APPLY_URL" NODE_ENV=test \
+  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+  node --experimental-test-module-mocks "$here/replay.mjs"

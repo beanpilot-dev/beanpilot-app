@@ -1,0 +1,79 @@
+# Run through run.sh. No developer environment files or live credentials.
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: beanpilot_demo
+      POSTGRES_PASSWORD: ${TRIAL_DB:?use run.sh}
+    command: [postgres, -c, log_statement=none, -c, log_min_error_statement=panic, -c, log_error_verbosity=terse]
+    tmpfs: ["/var/lib/postgresql/data:size=384m"]
+    networks: [data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "beanpilot_demo"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  agent:
+    build: ${TRIAL_CORE:?use run.sh}
+    networks: [runtime]
+    tmpfs: ["/tmp:size=512m,mode=1777"]
+    configs:
+      - source: model
+        target: /fixture.py
+    environment:
+      AGENT_MODE: demo
+      GIT_ALLOW_PROTOCOL: file
+      LANGFUSE_ENABLED: "false"
+      OPENAI_BASE_URL: http://127.0.0.1:8765/v1
+    command:
+      - sh
+      - -ec
+      - |
+        /app/.venv/bin/python /fixture.py &
+        exec /app/.venv/bin/python -m agent_core.main --host 0.0.0.0 --port 8000
+    healthcheck:
+      test: ["CMD", "/app/.venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 3s
+      timeout: 4s
+      retries: 30
+  srv:
+    build: ../../srv
+    networks: [data, runtime, api]
+    depends_on:
+      db: {condition: service_healthy}
+      agent: {condition: service_healthy}
+    environment:
+      BEANPILOT_DEMO: "1"
+      BEANPILOT_DEMO_FIXTURE: "1"
+      DEMO_MODEL_KEY: synthetic
+      LLM_MODEL: gpt-4o
+      AGENT_CORE_URL: http://agent:8000
+      SHOW_CONTEXT_INSPECTOR: "true"
+      BETTER_AUTH_SECRET: ${TRIAL_AUTH:?use run.sh}
+      DATABASE_URL: postgresql://postgres:${TRIAL_DB:?use run.sh}@db:5432/beanpilot_demo
+      BETTER_AUTH_URL: http://127.0.0.1:${TRIAL_PORT:?use run.sh}
+      FRONTEND_URL: http://127.0.0.1:${TRIAL_PORT:?use run.sh}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:9000/health').then(r=>process.exit(r.ok?0:1))"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  ui:
+    build: ../../frontend
+    depends_on:
+      srv: {condition: service_healthy}
+    networks: [api, web]
+    configs:
+      - source: proxy
+        target: /etc/nginx/conf.d/default.conf
+    ports: ["127.0.0.1:${TRIAL_PORT:?use run.sh}:80"]
+configs:
+  model:
+    file: ../../srv/scripts/chat-e2e/model.py
+  proxy:
+    file: ./nginx.conf
+networks:
+  data: {internal: true}
+  runtime: {internal: true}
+  api: {internal: true}
+  web: {}

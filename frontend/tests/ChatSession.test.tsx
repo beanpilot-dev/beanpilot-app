@@ -1,0 +1,99 @@
+import { renderToStaticMarkup } from 'react-dom/server'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { streamChat } from '../src/api/chat'
+import type { ChatChunk, PendingActionResolutionResponse } from '../src/api/contracts/chat'
+import { confirmPendingAction, discardPendingAction } from '../src/api/pending-actions'
+import { useChat } from '../src/hooks/useChat'
+import { clearPendingRequest, loadMessages, saveMessages } from '../src/hooks/useChatCache'
+
+const hydrateFromServer = vi.hoisted(() => vi.fn().mockResolvedValue(undefined))
+vi.mock('../src/api/chat', () => ({ streamChat: vi.fn() }))
+vi.mock('../src/api/pending-actions', () => ({
+  confirmPendingAction: vi.fn(),
+  discardPendingAction: vi.fn(),
+}))
+vi.mock('../src/hooks/useChatHydration', () => ({
+  useChatHydration: () => ({ hydrateFromServer, invalidateHydration: vi.fn() }),
+}))
+vi.mock('../src/hooks/useChatCache', () => ({
+  loadMessages: vi.fn(),
+  saveMessages: vi.fn(),
+  savePendingRequest: vi.fn(),
+  clearPendingRequest: vi.fn(),
+}))
+
+// Capture the callbacks for a single render. Transport, cache and hydration are
+// the external effects under test; React state transitions are tested separately.
+function chatSession() {
+  let chat!: ReturnType<typeof useChat>
+  function Session() {
+    chat = useChat('conversation')
+    return null
+  }
+  renderToStaticMarkup(<Session />)
+  return chat
+}
+
+const receipt: PendingActionResolutionResponse = {
+  status: 'confirmed',
+  messages: [{ role: 'assistant', content: 'Complete' }],
+  continuation: { continue_after_approval: true, next_intent_summary: '  Next step  ' },
+}
+
+beforeEach(() => {
+  vi.clearAllMocks()
+  vi.mocked(streamChat).mockImplementation(() => new AbortController())
+  vi.mocked(loadMessages).mockReturnValue([{
+    role: 'agent', id: 'preview', content: 'Review', requireUserInput: true,
+    pendingAction: { id: 'action', state: 'active' },
+  }])
+})
+
+describe('chat session callbacks', () => {
+  it('ignores snapshots, failures and completions from a superseded stream', () => {
+    vi.mocked(loadMessages).mockReturnValue([])
+    const chat = chatSession()
+    chat.sendMessage('first')
+    chat.sendMessage('next')
+    // Superseding the previous request flushes its optimistic snapshot.
+    expect(saveMessages).toHaveBeenCalledOnce()
+    vi.mocked(saveMessages).mockClear()
+    const [old, current] = vi.mocked(streamChat).mock.calls
+    const snapshot: ChatChunk = {
+      type: 'history_snapshot', messages: [{ role: 'assistant', content: 'Ready' }],
+      content: '', require_user_input: false, is_task_complete: true,
+    }
+    old[4](snapshot)
+    old[7](new Error('expired stream'))
+    old[6]()
+    expect(saveMessages).not.toHaveBeenCalled()
+    expect(clearPendingRequest).not.toHaveBeenCalled()
+    expect(hydrateFromServer).not.toHaveBeenCalled()
+
+    current[4](snapshot)
+    expect(saveMessages).toHaveBeenCalledWith('conversation', [
+      expect.objectContaining({ role: 'agent', content: 'Ready' }),
+    ])
+    current[6]()
+    expect(hydrateFromServer).toHaveBeenCalledExactlyOnceWith('conversation', {
+      requireClientRequestId: current[3], pollUntilMessageCount: 4,
+    })
+  })
+
+  it('accepts the confirmation snapshot before starting one follow-up turn', async () => {
+    vi.mocked(confirmPendingAction).mockResolvedValue(receipt)
+    chatSession().commit()
+    await vi.waitFor(() => expect(streamChat).toHaveBeenCalledTimes(1))
+    expect(vi.mocked(streamChat).mock.calls[0].slice(0, 2)).toEqual(['Next step', 'conversation'])
+    expect(saveMessages).toHaveBeenCalledBefore(vi.mocked(streamChat))
+    expect(hydrateFromServer).not.toHaveBeenCalled()
+    vi.mocked(streamChat).mock.calls[0][6]()
+  })
+
+  it('never continues on discard, even if the response has a continuation hint', async () => {
+    vi.mocked(discardPendingAction).mockResolvedValue({ ...receipt, status: 'discarded' })
+    chatSession().editBeforeCommit()
+    await vi.waitFor(() => expect(saveMessages).toHaveBeenCalledOnce())
+    expect(streamChat).not.toHaveBeenCalled()
+  })
+})
