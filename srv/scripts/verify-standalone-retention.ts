@@ -269,7 +269,10 @@ try {
   process.stderr.write = originalErr;
   globalThis.fetch = originalFetch;
   await closePool?.();
-  if (created) await admin.query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`);
-  await admin.end();
+  try {
+    if (created) await admin.query(`DROP DATABASE IF EXISTS "${dbName}"`);
+  } finally {
+    await admin.end();
+  }
 }
 if (!process.exitCode) console.log("Standalone approval lifecycle, isolation and restart checks passed");

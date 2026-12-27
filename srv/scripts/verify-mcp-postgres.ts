@@ -247,7 +247,10 @@ try {
 } finally {
   await closePool?.();
   await fixturePool?.end();
-  if (created) await admin.query(`DROP DATABASE "${database}" WITH (FORCE)`);
-  await admin.end();
-  if (migrationFolder) await rm(migrationFolder, { recursive: true, force: true });
+  try {
+    if (created) await admin.query(`DROP DATABASE "${database}"`);
+  } finally {
+    await admin.end();
+    if (migrationFolder) await rm(migrationFolder, { recursive: true, force: true });
+  }
 }

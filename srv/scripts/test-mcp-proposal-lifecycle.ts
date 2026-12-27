@@ -179,8 +179,11 @@ try {
 } finally {
   await closeDatabasePool?.().catch(() => undefined);
   await testPool?.end().catch(() => undefined);
-  await admin.query(`DROP DATABASE IF EXISTS "${databaseName}" WITH (FORCE)`).catch(() => undefined);
-  await admin.end();
+  try {
+    await admin.query(`DROP DATABASE IF EXISTS "${databaseName}"`);
+  } finally {
+    await admin.end();
+  }
 }
 
 function proposalInput(ownerUserId: string, suffix: string, expiresAt?: Date, repositoryId = `repo-${suffix}`) {

@@ -484,9 +484,12 @@ try {
 } finally {
   if (app) await app.close();
   if (closeTestPool) await closeTestPool();
-  if (databaseCreated) await admin.query(`DROP DATABASE IF EXISTS "${databaseName}" WITH (FORCE)`);
-  await admin.end();
-  await rm(tempDir, { recursive: true, force: true });
+  try {
+    if (databaseCreated) await admin.query(`DROP DATABASE IF EXISTS "${databaseName}"`);
+  } finally {
+    await admin.end();
+    await rm(tempDir, { recursive: true, force: true });
+  }
 }
 
 function jsonResponse(status: number, body: unknown): Response {

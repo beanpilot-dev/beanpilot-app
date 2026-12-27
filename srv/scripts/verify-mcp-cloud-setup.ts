@@ -269,5 +269,9 @@ try {
   globalThis.fetch = originalFetch;
   if (browserServer) await new Promise<void>(resolve => browserServer!.close(() => resolve()));
   await app?.close(); await closePool?.();
-  await admin.query(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`); await admin.end();
+  try {
+    await admin.query(`DROP DATABASE IF EXISTS "${database}"`);
+  } finally {
+    await admin.end();
+  }
 }

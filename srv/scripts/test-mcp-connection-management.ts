@@ -78,5 +78,9 @@ try {
   console.log('PASS: owner/CSRF/origin/name validation, rename identity, deletion credentials/history and transaction rollback');
 } finally {
   await app?.close(); await closePool?.(); await pool?.end();
-  await admin.query(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`); await admin.end();
+  try {
+    await admin.query(`DROP DATABASE IF EXISTS "${name}"`);
+  } finally {
+    await admin.end();
+  }
 }

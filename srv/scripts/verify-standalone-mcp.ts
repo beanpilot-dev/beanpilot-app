@@ -600,6 +600,9 @@ try {
   globalThis.fetch = originalFetch;
   await app.close();
   await closePool?.();
-  if (created) await admin.query(`DROP DATABASE "${database}" WITH (FORCE)`);
-  await admin.end();
+  try {
+    if (created) await admin.query(`DROP DATABASE "${database}"`);
+  } finally {
+    await admin.end();
+  }
 }
