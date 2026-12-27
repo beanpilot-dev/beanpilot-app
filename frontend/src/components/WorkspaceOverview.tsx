@@ -1,4 +1,4 @@
-import { LedgerMemory } from './LedgerMemory'
+import { LedgerMemory, type GuideChat } from './LedgerMemory'
 import { isGuest } from '../runtime'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ArrowRight, Check, ExternalLink, Github, RotateCw } from 'lucide-react'
@@ -17,6 +17,7 @@ interface HostedBinding {
 }
 
 type Props = ({ standalone: true } | (HostedBinding & { standalone?: false })) & {
+  guideChat?: GuideChat
   access: LedgerAccess
 }
 
@@ -67,7 +68,7 @@ export function WorkspaceOverview(props: Props) {
 
         {access.disabled && !isGuest() && access.check?.status !== 'denied' &&
           (props.standalone ? access.check?.status === 'ready' : status?.workspace.integration_status === 'ready') &&
-          <LedgerMemory key={status?.repository?.id ?? (access.check?.status === 'ready' ? access.check.branch : null)} />}
+          <LedgerMemory chat={props.guideChat} key={status?.repository?.id ?? (access.check?.status === 'ready' ? access.check.branch : null)} />}
         {!access.disabled && <McpConnectionsPanel standalone={props.standalone} access={access} status={status} />}
         {!props.standalone && <WorkspaceActivity />}
       </main>

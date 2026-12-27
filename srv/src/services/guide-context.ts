@@ -29,7 +29,7 @@ async function current(userId: string, conversationId?: string) {
   }
   const { guideCapable, response } = await selectionState(scope, conversationId, true);
   const target = response.selected;
-  if (!guideCapable || !target?.available || !target.domain) return null;
+  if (response.publication_pending || !guideCapable || !target?.available || !target.domain) return null;
   return { scope, target, revision: response.revision };
 }
 
@@ -37,7 +37,7 @@ async function current(userId: string, conversationId?: string) {
 // advertise support here. Read the bound snapshot when the user actually sends.
 export async function guidePanel(userId: string, requestId: string, conversationId?: string) {
   const value = await current(userId, conversationId);
-  const unsupported = { version: 2, state: "unsupported" };
+  const unsupported = { version: 3, state: "unsupported" };
   if (!value) return unsupported;
   const { workspaceId, binding: deployment } = value.scope;
   const hosted = deployment ? null : await resolveHostedMcpTarget(userId,
@@ -51,7 +51,7 @@ export async function guidePanel(userId: string, requestId: string, conversation
     branch: hosted!.linked.repository.default_branch || "main", configRevision: hosted!.revision,
   });
   const { target } = value;
-  return { version: 2, state: "available", binding, domain: target.domain, model: target.model,
+  return { version: 3, state: "available", binding, domain: target.domain, model: target.model,
     choice: { id: target.id, revision: value.revision } };
 }
 
@@ -75,6 +75,6 @@ export async function ownerDocument(userId: string, requestId: string) {
   const scope = await modelScope(userId);
   const status = await ownerGuideStatus(userId, requestId, true);
   if (!status || status.workspaceId !== scope.workspaceId || !status.guide) return { state: "unsupported" };
-  return { state: status.guide.state, text: status.guide.text, head_sha: status.head_sha,
+  return { state: status.guide.state, editable: status.editable === true, text: status.guide.text, head_sha: status.head_sha,
     binding: bindingFingerprint(status) };
 }

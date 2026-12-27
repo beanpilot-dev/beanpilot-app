@@ -5,6 +5,7 @@ import type { ChatDrafts } from '../hooks/useChatDrafts'
 import { t } from '../i18n'
 
 interface Props {
+  onReady?: (input: HTMLTextAreaElement) => void
   canSend?: boolean
   drafts: ChatDrafts
   conversationId: string | null
@@ -56,7 +57,7 @@ export function isSupportedAttachmentFile(file: Pick<File, 'name' | 'size'>, tex
   return true
 }
 
-export function ChatInput({ drafts, conversationId, canSend = true, mode, onSend, onCommit, onRequestChanges, onDiscard, onPrepare, pendingProposalCount = 0, pendingProposalActionType = null, enableAttachments = false, textOnlyAttachments = false, disabled }: Props) {
+export function ChatInput({ onReady, drafts, conversationId, canSend = true, mode, onSend, onCommit, onRequestChanges, onDiscard, onPrepare, pendingProposalCount = 0, pendingProposalActionType = null, enableAttachments = false, textOnlyAttachments = false, disabled }: Props) {
   const read = () => drafts.read(conversationId)
   const { text, uploading, uploadFailed, pendingFiles } = useSyncExternalStore(drafts.subscribe, read, read)
   const fileRef = useRef<HTMLInputElement>(null)
@@ -73,6 +74,10 @@ export function ChatInput({ drafts, conversationId, canSend = true, mode, onSend
     textarea.style.height = `${boundedHeight}px`
     textarea.style.overflowY = Number.isFinite(maxHeight) && textarea.scrollHeight > maxHeight ? 'auto' : 'hidden'
   }, [text, canSend])
+
+  useEffect(() => {
+    if (mode === 'input' && !disabled && canSend && textareaRef.current) onReady?.(textareaRef.current)
+  }, [mode, disabled, canSend, onReady])
 
   if (!canSend && mode !== 'commit') return null
 

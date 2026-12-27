@@ -90,7 +90,7 @@ the loopback port, preserve Host including any public port, and overwrite
 `X-Forwarded-Proto` with `https`. Keep credentials and URLs out of proxy logs.
 
 Build from this checkout and Agent Core commit
-`5345347a5f3388df30be90c1dc744501888a22bc`. **Before that commit is available
+`a033f498f6d89c48226085cad5129d57c4d3faee`. **Before that commit is available
 upstream**, supply a separate local Git clone containing it. Once published,
 omit the export to fetch that exact commit from the public repository.
 The build uses `git archive` and ignores uncommitted Core files. Building
@@ -174,19 +174,21 @@ retiring them permanently.
    published receipt SHA with Git history. The client can retrieve it with
    `proposal_get` followed by `operation_get` on the same connection.
 
-## Remember a bookkeeping preference
+## Teach the assistant how you keep this ledger
 
-In built-in chat, say “Remember: Track fuel separately.” A supported single
-instruction saves directly. Expand the update to inspect the diff or undo
-while the receipt is active and the Git tip is unchanged. Read or remove rules
-under Ledger connection, or Overview when MCP is off. Clearing requires
-confirmation. Recover a cleared document from Git history.
+In ordinary chat, explain a convention in your own words. For example, say
+“Separate fuel from the monthly summary so I can track car costs.” Compare the
+suggested paragraph with the original. Adopt it to publish one exact change.
+You can also ignore it and continue. A new message invalidates a pending
+suggestion. Undo needs the same process and unchanged Git tip and expires
+within 30 minutes. Use Git history to recover a cleared guide.
 
-The first save creates a managed `LEDGER.md` in the configured write directory.
-Ordinary chats send its rules to the selected model, including after switching
-providers. Collaborators and all authorized MCP readers can see it. Keep
-secrets and statement details out. Deleting a rule leaves earlier Git versions
-and messages intact.
+Read the guide under Ledger connection, or Overview if MCP is disabled.
+Update in chat opens the same conversation input. The first adoption creates
+a managed `LEDGER.md` in the configured write directory. Ordinary chats send
+its contents to the selected model, including after switching providers.
+Collaborators and authorized MCP readers can see it. Keep secrets and raw
+statement details out. Deleting a paragraph leaves earlier Git versions intact.
 
 A connected client receives preferences with `ledger_status` by default.
 Pass `include_guide=false` to omit them for one call. For a change it needs

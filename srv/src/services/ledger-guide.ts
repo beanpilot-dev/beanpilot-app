@@ -22,6 +22,7 @@ interface GuideBinding {
   configRevision: string;
 }
 export interface OwnerGuideStatus extends GuideBinding {
+  editable?: boolean;
   guide?: GuideInfo & { text?: string };
   head_sha: string;
 }
@@ -108,7 +109,9 @@ export async function readGuideStatus(userId: string, requestId: string, target:
   const parsed = preflight.safeParse(body);
   if (!response.ok || !parsed.success || parsed.data.branch !== target.branch
     || (!target.hosted && !isDeepStrictEqual(parsed.data.binding, bindingOf(target)))) throw new GuideUnavailable();
-  return { ...identity(target), head_sha: parsed.data.head_sha, guide: projectGuide(parsed.data.guide, include) };
+  // Editability is private owner UI metadata, never part of MCP's guide projection.
+  const editable = include && z.object({ editable: z.literal(true) }).safeParse(parsed.data.guide).success;
+  return { ...identity(target), head_sha: parsed.data.head_sha, editable, guide: projectGuide(parsed.data.guide, include) };
 }
 
 export async function ownerGuideStatus(userId: string, requestId: string, include = false, allowRepair = false): Promise<OwnerGuideStatus | null> {

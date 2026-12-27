@@ -3,7 +3,7 @@ import type { Message } from './chat-state'
 export type { Message } from './chat-state'
 import { type SetStateAction, useCallback, useEffect, useRef, useState } from 'react'
 import { useChatHydration } from './useChatHydration'
-import type { ChatChunk, Conversation, PendingActionResolutionResponse } from '../api/contracts/chat'
+import type { ChatChunk, Conversation, ConversationHistory, PendingActionResolutionResponse } from '../api/contracts/chat'
 import { confirmPendingAction, confirmWorkflowPendingActions, discardPendingAction, discardWorkflowPendingActions, requestPendingActionChanges, requestWorkflowPendingActionChanges } from '../api/pending-actions'
 import { ModelError, modelError, modelFailure, type ModelSelection } from '../api/models'
 import { streamChat } from '../api/chat'
@@ -16,6 +16,7 @@ import {
   mapChatSnapshot,
   mergeWithOptimisticMessages,
   pendingActionText,
+  processingStateFromChunk,
 } from './chat-utils'
 import {
   clearPendingRequest,
@@ -33,7 +34,8 @@ interface UseChatOptions {
   canSend?: boolean
   modelChoice?: ModelSelection
   guideClient?: GuideClient
-  onGuideReview?: (id: string | null, event: GuideEvent) => void
+  onGuideReview?: (id: string | null, event: GuideEvent, requestId: string) => void
+  onHistory?: (history: ConversationHistory) => void
   onGuideConflict?: () => void
   onModelError?: (message: string) => void
   onRejected?: () => void
@@ -112,6 +114,7 @@ export function useChat(conversationId: string | null, options: UseChatOptions =
   }, [options.onConversationCreated, options.onConversationUpdated, options.canSend])
 
   const { hydrateFromServer, invalidateHydration } = useChatHydration({
+    onHistory: options.onHistory,
     conversationId,
     setMessages,
     activeConversationIdRef,
@@ -190,23 +193,28 @@ export function useChat(conversationId: string | null, options: UseChatOptions =
       }
 
       let recoveryRequestId: string | undefined = clientRequestId
+      // Only a completed v3 stream may offer one in-memory suggestion. Keep
+      // the full event out of optimistic messages, history and cache writes.
+      let candidate: GuideEvent | undefined
+      let guideBlocked = !options.guideClient || filePaths.length > 0
       const buffer = createChatStreamBuffer((chunk) => {
         if (!ownsActiveStream()) return
-        // Never put memory receipts, diffs or pending confirmations into chat caches.
         if (chunk.type?.startsWith('guide_')) {
+          if (candidate || guideBlocked) { guideBlocked = true; return }
           const guide = asGuideChange(chunk.guide)
-          let event: GuideEvent = { status: 'unknown' }
-          if (chunk.type === 'guide_unchanged') event = { status: 'unchanged' }
-          if (chunk.type === 'guide_skipped') event = { status: 'skipped' }
-          if (guide && chunk.review_id && (chunk.type === 'guide_updated' || chunk.type === 'guide_review')) {
-            event = {
-              status: chunk.type === 'guide_updated' ? 'applied' : 'pending',
-              review_id: chunk.review_id, guide, diff: typeof chunk.diff === 'string' ? chunk.diff : undefined,
-            }
-          }
-          options.onGuideReview?.(activeConversationIdRef.current, event)
+          if (chunk.type === 'guide_unchanged') candidate = { status: 'unchanged' }
+          else if (chunk.type === 'guide_skipped') candidate = { status: 'skipped' }
+          else if (chunk.type === 'guide_review' && guide && typeof chunk.review_id === 'string'
+            && chunk.review_id && typeof chunk.diff === 'string' && chunk.diff.trim()) {
+            candidate = { status: 'pending', review_id: chunk.review_id, guide, diff: chunk.diff }
+          } else guideBlocked = true
           return
         }
+        const processing = processingStateFromChunk(chunk)?.state
+        if (processing === 'failed' || processing === 'waiting_for_review'
+          || (chunk.type === 'run_status' && chunk.run?.status === 'failed')
+          || chunk.require_user_input || chunk.pending_action || chunk.pending_actions?.length
+          || chunk.active_pending_action) guideBlocked = true
         if (chunk.type === 'conversation_created' && chunk.conversation) {
           preserveMessagesForCreatedId.current = chunk.conversation.id
           setActiveConversationId(chunk.conversation.id)
@@ -295,6 +303,7 @@ export function useChat(conversationId: string | null, options: UseChatOptions =
         (chunk) => { if (ownsActiveStream()) buffer.push(chunk) },
         (chunk: ChatChunk) => {
           if (!ownsActiveStream()) return
+          guideBlocked = true
           const code = chunk.code ?? 'UNKNOWN'
           if (needsBindingRefresh(code)) {
             options.onGuideConflict?.()
@@ -310,7 +319,14 @@ export function useChat(conversationId: string | null, options: UseChatOptions =
           }
           fail(t('error.agentWithCode', { message: chunk.message ?? t('error.generic'), code: `\`${code}\``, reference: chunk.request_id ?? '' }))
         },
-        endStream,
+        () => {
+          if (!ownsActiveStream()) return
+          const id = activeStreamRef.current?.convId
+          endStream()
+          if (id && !guideBlocked && candidate && recoveryRequestId === clientRequestId) {
+            options.onGuideReview?.(id, candidate, clientRequestId)
+          }
+        },
         (err, streamStarted) => {
           if (!ownsActiveStream()) return
           if (err instanceof ModelError && needsBindingRefresh(err.code)) {

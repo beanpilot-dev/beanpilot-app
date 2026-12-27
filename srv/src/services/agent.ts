@@ -142,7 +142,7 @@ export interface OnboardingSetupRequest {
 
 export interface AgentChunk {
   change?: unknown;
-  auto_save?: boolean;
+  draft_version?: number;
   is_task_complete?: boolean;
   require_user_input?: boolean;
   content?: string;

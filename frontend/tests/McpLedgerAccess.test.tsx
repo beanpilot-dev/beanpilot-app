@@ -98,7 +98,7 @@ describe('one MCP workspace across deployment modes', () => {
   it('offers owner memory management even with a read-only MCP tool catalogue', () => {
     const panel = renderToStaticMarkup(<McpConnectionsPanel standalone status={null} onBackToOverview={vi.fn()}
       access={{ ledger, checking: false, disabled: false, refresh: vi.fn() }} />)
-    expect(panel.match(/ledger-memory__toggle/g)).toHaveLength(1)
+    expect(panel.match(/ledger-memory__paper/g)).toHaveLength(1)
     expect(panel).not.toContain('guide-help')
   })
 

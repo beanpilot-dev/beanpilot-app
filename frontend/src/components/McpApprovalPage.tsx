@@ -52,7 +52,7 @@ export function McpApprovalPage({ proposalId }: { proposalId: string }) {
   const [loadState, setLoadState] = useState<string | null>(null)
   const [refresh, setRefresh] = useState(0)
   useEffect(() => {
-    setProposal(null); setCsrfToken(''); setError(null); setLoadState(null)
+    setProposal(null); setCsrfToken(''); setError(null); setLoadState(null); setUndoable(false)
     let cancelled = false
     queueMicrotask(() => {
       if (cancelled) return
@@ -116,7 +116,7 @@ export function McpApprovalPage({ proposalId }: { proposalId: string }) {
     try {
       const result = kind === 'approve' ? await approveMcpProposal(proposal.id, csrfToken) : await rejectMcpProposal(proposal.id, csrfToken)
       setLoadState(null)
-      setUndoable(kind === 'approve' && !!change && change.action !== 'clear')
+      setUndoable(kind === 'approve' && !!change && !change.deleted)
       setProposal(result.proposal)
     } catch (reason) {
       // A lost response may follow a successful publish. Only retry the status read.
@@ -146,7 +146,7 @@ export function McpApprovalPage({ proposalId }: { proposalId: string }) {
         {memory && state === 'active' && (change && typeof diff === 'string' && diff
           ? <GuideReviewCard change={change} busy={busy || !csrfToken} canApprove={asRecord(proposal.review?.validation)?.status === 'CLEAN'}
               onDecide={approve => void resolve(approve ? 'approve' : 'reject')}>
-              <details className="guide-diff" open={change.action === 'clear'}><summary>{t('mcpApproval.fullDiff')}</summary><LedgerDiff diff={diff} /></details>
+              <details className="guide-diff" open={change.deleted}><summary>{t('mcpApproval.fullDiff')}</summary><LedgerDiff diff={diff} /></details>
             </GuideReviewCard>
           : <p role="alert">{t('mcpApproval.noReview')}</p>)}
         {!memory && proposal.review && <div className="mcp-review__section-heading"><h2>{t('mcpApproval.changes')} <span>{operations.length || '—'}</span></h2>

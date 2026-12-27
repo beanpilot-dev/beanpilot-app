@@ -51,19 +51,47 @@ beforeEach(() => {
 })
 
 describe('chat session callbacks', () => {
-  it.each(['guide_review', 'guide_updated'] as const)('keeps %s contents out of the conversation cache', type => {
+  const guideClient = { csrf: 'csrf', binding: 'e'.repeat(64), choice: { id: 'selection', revision: 'shown' } }
+  const guide = { action: 'add', created: true, deleted: false, after: 'Hidden review text' }
+  const suggestion: ChatChunk = { type: 'guide_review', content: '', require_user_input: false, is_task_complete: true,
+    review_id: 'pending', guide, diff: 'Hidden review diff' }
+
+  it('only offers the guide suggestion after DONE and keeps it out of the conversation cache', () => {
     vi.mocked(loadMessages).mockReturnValue([])
     const onGuideReview = vi.fn()
-    chatSession(true, { onGuideReview }).sendMessage('remember')
+    chatSession(true, { onGuideReview, guideClient }).sendMessage('remember')
     const [request] = vi.mocked(streamChat).mock.calls
-    const guide = { action: 'add', created: true, deleted: false, after: 'Hidden review text' }
-    request[4]({ type, content: '', require_user_input: true, is_task_complete: false,
-      review_id: 'pending', guide, diff: 'Hidden review diff' })
+    request[4](suggestion)
+    expect(onGuideReview).not.toHaveBeenCalled()
     request[6]()
-    expect(onGuideReview).toHaveBeenCalledWith('conversation', {
-      status: type === 'guide_updated' ? 'applied' : 'pending', review_id: 'pending', guide, diff: 'Hidden review diff' })
+    expect(onGuideReview).toHaveBeenCalledExactlyOnceWith('conversation', {
+      status: 'pending', review_id: 'pending', guide, diff: 'Hidden review diff' }, request[3])
     expect(JSON.stringify(vi.mocked(saveMessages).mock.calls)).not.toContain('Hidden review')
   })
+
+  it.each(['legacy', 'unnegotiated', 'duplicate', 'malformed', 'fatal', 'interrupted', 'mixed', 'attachment', 'abort', 'failed', 'waiting_for_review'])(
+    'rejects a %s suggestion and keeps it out of history', reason => {
+      vi.mocked(loadMessages).mockReturnValue([])
+      const onGuideReview = vi.fn()
+      const controller = new AbortController()
+      vi.mocked(streamChat).mockReturnValueOnce(controller)
+      chatSession(true, { onGuideReview, guideClient: reason === 'unnegotiated' ? undefined : guideClient })
+        .sendMessage('remember', reason === 'attachment' ? ['upload'] : [])
+      const [request] = vi.mocked(streamChat).mock.calls
+      request[4]({ ...suggestion, type: reason === 'legacy' ? 'guide_updated' : 'guide_review',
+        diff: reason === 'malformed' ? undefined : suggestion.diff })
+      if (reason === 'duplicate') request[4](suggestion)
+      if (reason === 'fatal') request[5]({ ...suggestion, type: 'fatal' })
+      if (reason === 'interrupted') request[7](new Error(), true)
+      if (reason === 'mixed') request[4]({ type: 'approval_required', content: '', require_user_input: true, is_task_complete: true })
+      if (reason === 'failed' || reason === 'waiting_for_review') {
+        request[4]({ type: 'processing_state', state: reason, content: '', require_user_input: false, is_task_complete: true })
+      }
+      if (reason === 'abort') controller.abort()
+      request[6]()
+      expect(onGuideReview).not.toHaveBeenCalled()
+      expect(JSON.stringify(vi.mocked(saveMessages).mock.calls)).not.toContain('Hidden review')
+    })
 
   it.each(['model_guide_conflict', 'MODEL_GUIDE_CONFLICT'])('restores a rejected draft on SSE %s', (code) => {
     vi.mocked(loadMessages).mockReturnValue([])

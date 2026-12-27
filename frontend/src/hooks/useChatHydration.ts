@@ -12,6 +12,7 @@ import {
 } from './useChatCache'
 
 export interface UseChatHydrationParams {
+  onHistory?: (history: ConversationHistory) => void
   conversationId: string | null
   setMessages: Dispatch<SetStateAction<Message[]>>
   activeConversationIdRef: MutableRefObject<string | null>
@@ -53,6 +54,7 @@ export function shouldRetryHydrationAfterError(input: {
 }
 
 export function useChatHydration({
+  onHistory,
   conversationId,
   setMessages,
   activeConversationIdRef,
@@ -130,6 +132,7 @@ export function useChatHydration({
       })
       if (hasExpectedRequest && lastApplied !== history) {
         lastApplied = history
+        onHistory?.(history)
         const reconciled = mergeWithOptimisticMessages(mapped, messagesRef.current, options.requireClientRequestId)
         setMessages(reconciled)
         saveMessages(convId, reconciled)
@@ -152,7 +155,7 @@ export function useChatHydration({
       }
       await new Promise((resolve) => window.setTimeout(resolve, 2000))
     }
-  }, [activeConversationIdRef, activeStreamRef, messagesRef, setMessages])
+  }, [activeConversationIdRef, activeStreamRef, messagesRef, setMessages, onHistory])
 
   // A buffered stream can finish before React commits its newly assigned id.
   // Keep the in-flight server read for that same conversation across the switch.

@@ -1,4 +1,4 @@
-import { guideCsrf, type GuideClient } from './guide'
+import { GUIDE_VERSION, guideCsrf, type GuideClient } from './guide'
 import { ModelError, type ModelSelection } from './models'
 import type { ChatChunk } from './contracts/chat'
 import { apiFetch, BASE, readErrorDetail } from './http'
@@ -28,7 +28,7 @@ export function streamChat(
       client_request_id: clientRequestId,
       history_mode: 'incremental',
       model_choice: choice ?? guide?.choice,
-      guide_client: guide ? 2 : undefined,
+      guide_client: guide ? GUIDE_VERSION : undefined,
       guide_binding: guide?.binding,
     }),
     signal: ctrl.signal,

@@ -14,7 +14,8 @@ interface Props {
 
 /** Owner review only. Never render ledger text as Markdown or HTML. */
 export function GuideReviewCard({ change, canApprove, busy, onDecide, children }: Props) {
-  const { action, deleted, created } = change
+  const { deleted, created } = change
+  const action = deleted ? 'clear' : change.action
   return <article className="guide-card" aria-label={t('guide.title')} aria-busy={busy}>
     <header className="guide-card__heading">
       <BookOpen size={19} aria-hidden="true" />
@@ -58,16 +59,33 @@ export function ChatGuideReview({ state, data, canApprove, busy }: {
 }) {
   const { event, working, decide } = state
   const [expanded, setExpanded] = useState(false)
-  const disabled = working || busy || !data?.csrf_token
+  const disabled = working || busy || data?.state !== 'available' || !data.csrf_token
   if (!event) return null
   if (event.status === 'pending') {
-    return <GuideReviewCard key={event.review_id}
-      change={event.guide} busy={disabled} canApprove={canApprove && (event.guide.action !== 'clear' || !!event.diff)}
-      onDecide={apply => void decide(apply ? 'approve' : 'discard')}>
-      {event.diff && <details className="guide-diff" open={event.guide.action === 'clear'}>
+    const { deleted, before, after } = event.guide
+    const removing = !after
+    return <article className="guide-suggestion" aria-busy={working} aria-label={t('guide.suggestion')}>
+      <strong><BookOpen size={16} aria-hidden="true" />
+        {t(deleted ? 'guide.clearSuggestion' : removing ? 'guide.removeSuggestion' : 'guide.suggestion')}
+      </strong>
+      {after && <p><bdi>{after}</bdi></p>}
+      {before && (removing || expanded) && <p className="guide-suggestion__before"><bdi>{before}</bdi></p>}
+      {deleted && <p className="guide-danger">{t('guide.clearWarning')} {t('guide.deleted')}</p>}
+      {removing && event.diff && <details className="guide-diff" open>
         <summary>{t('mcpApproval.fullDiff')}</summary><pre>{event.diff}</pre>
       </details>}
-    </GuideReviewCard>
+      <div className="guide-card__actions">
+        <button type="button" className={'workspace-button' + (removing ? ' workspace-button--danger' : '')}
+          disabled={disabled || !canApprove || !event.diff} onClick={() => void decide('approve')}>
+          {t(deleted ? 'guide.confirmClear' : removing ? 'guide.confirmDelete' : 'guide.adopt')}
+        </button>
+        <button type="button" className="model-link" disabled={disabled} onClick={() => void decide('discard')}>
+          {t(removing ? 'conversation.cancel' : 'guide.once')}
+        </button>
+        {before && !removing && <button type="button" className="model-link" aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}>{t(expanded ? 'guide.hideOriginal' : 'guide.original')}</button>}
+      </div>
+    </article>
   }
   if (event.status === 'applied') {
     return <div className="guide-receipt">
@@ -76,10 +94,14 @@ export function ChatGuideReview({ state, data, canApprove, busy }: {
           onClick={() => setExpanded(!expanded)}>
           <Check size={16} aria-hidden="true" />{t('guide.applied')}<ChevronDown size={14} aria-hidden="true" />
         </button>
-        {event.guide.action !== 'clear' && <button className="model-link" type="button" disabled={disabled || !canApprove}
+        {!event.guide.deleted && <button className="model-link" type="button" disabled={disabled || !canApprove}
           onClick={() => void decide('undo')}><Undo2 size={14} aria-hidden="true" />{t('guide.undoNow')}</button>}
       </div>
-      {expanded && <GuideChanges change={event.guide} />}
+      {expanded ? <GuideChanges change={event.guide} />
+        : event.guide.after && <p><bdi>{event.guide.after}</bdi></p>}
+      {expanded && event.diff && <details className="guide-diff">
+        <summary>{t('mcpApproval.fullDiff')}</summary><pre>{event.diff}</pre>
+      </details>}
     </div>
   }
   return <div className="guide-result" role="status">

@@ -1,4 +1,4 @@
-import { LedgerMemory } from './LedgerMemory'
+import { LedgerMemory, type GuideChat } from './LedgerMemory'
 import { GuideHelp } from './GuideHelp'
 import { FormEvent, useCallback, useEffect, useRef, useState } from 'react'
 import { Check, Copy, KeyRound, Plus, RefreshCw, Trash2, Pencil, MoreHorizontal, Ban } from 'lucide-react'
@@ -13,6 +13,7 @@ import { McpConnectionDialog } from './McpConnectionDialog'
 interface Props {
   status: WorkspaceGitHubStatus | null
   standalone?: boolean
+  guideChat?: GuideChat
   access: LedgerAccess
   onBackToOverview?: () => void
 }
@@ -37,7 +38,7 @@ export async function copyEndpointToClipboard(endpoint: string): Promise<boolean
   return true
 }
 
-export function McpConnectionsPanel({ status, standalone, access, onBackToOverview }: Props) {
+export function McpConnectionsPanel({ status, standalone, access, guideChat, onBackToOverview }: Props) {
   const detailed = Boolean(onBackToOverview)
   const [accessConnection, setAccessConnection] = useState<McpConnectionSummary | null>(null)
   const [connections, setConnections] = useState<McpConnectionSummary[]>([])
@@ -192,7 +193,9 @@ export function McpConnectionsPanel({ status, standalone, access, onBackToOvervi
       <div className="workspace-overview__section-heading mcp-management__heading">
         <div>
           <Heading id="mcp-management-title">{t('mcpConnections.title')}</Heading>
-          <p>{t('mcpConnections.body')}</p>
+          {detailed && ledger?.binding
+            ? <p className="mcp-management__ledger"><bdi>{repoName}</bdi> · <bdi>{ledger.binding.branch}</bdi></p>
+            : <p>{t('mcpConnections.body')}</p>}
         </div>
         {detailed && <button type="button" className="mcp-management__overview-link" onClick={onBackToOverview}>{t('mcpConnections.backToOverview')}</button>}
       </div>
@@ -213,10 +216,12 @@ export function McpConnectionsPanel({ status, standalone, access, onBackToOvervi
       {listError && <p className="mcp-management__message mcp-management__message--error" role="alert">{listError}</p>}
       {notice && <p className="mcp-management__message" role="status">{notice}</p>}
 
+      {detailed && githubReady && ledger?.status === 'ready' && access.check?.status !== 'denied' &&
+        <LedgerMemory chat={guideChat} key={JSON.stringify([ledger.binding, status?.repository?.id])} />}
       <div className="mcp-management__create">
         <div className="mcp-management__create-copy">
-          <h3>{t('mcpConnections.createHeading')}</h3>
-          <p>{repoName}{ledger?.binding && <> · <bdi>{ledger.binding.branch}</bdi></>}</p>
+          <h3>{t(detailed ? 'guide.connections' : 'mcpConnections.createHeading')}</h3>
+          {(!detailed || !ledger?.binding) && <p>{repoName}{ledger?.binding && <> · <bdi>{ledger.binding.branch}</bdi></>}</p>}
           {ready && <p>{canPropose(ledger.capabilities) ? t('mcpConnections.reviewed') : t('mcpConnections.readOnly')}</p>}
         </div>
         <button ref={createButton} className="workspace-button workspace-button--primary" type="button" disabled={!ready || !csrfToken || busy} onClick={() => openDialog('create')}>
@@ -224,8 +229,6 @@ export function McpConnectionsPanel({ status, standalone, access, onBackToOvervi
         </button>
       </div>
 
-      {detailed && githubReady && access.check?.status !== 'denied' &&
-        <LedgerMemory key={JSON.stringify([ledger?.binding, status?.repository?.id])} />}
       {detailed && ready && ledger.capabilities.tools.includes('prepare_guide_change') &&
         <GuideHelp branch={ledger.binding?.branch} />}
       <div className="mcp-management__list-heading">

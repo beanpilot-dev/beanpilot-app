@@ -1,6 +1,8 @@
 import type { ModelSelection } from './models'
 import { apiFetch, BASE } from './http'
 
+export const GUIDE_VERSION = 3
+
 export interface GuideChange {
   action: 'add' | 'replace' | 'remove' | 'clear'
   before?: string | null
@@ -37,7 +39,8 @@ export type GuideDecision = 'approve' | 'discard' | 'undo'
 export type GuideResult = { status: 'applied'; review_id?: string }
   | { status: 'discarded' | 'unknown' | 'unchanged' | 'stale' }
 export interface GuideDocument {
-  state: 'available' | 'absent'
+  state: 'available' | 'absent' | 'rejected'
+  editable: boolean
   binding: string
   head_sha: string
   csrf_token: string
@@ -66,8 +69,8 @@ async function request(path: string, signal: AbortSignal, post?: { csrf: string;
 
 export async function fetchGuide(conversationId: string | null, signal: AbortSignal): Promise<GuideState> {
   const data = await request(conversationId ? '?conversation_id=' + encodeURIComponent(conversationId) : '', signal)
-  // The old consent API cannot safely authorize the new default.
-  if (!data?.csrf_token || data.version !== 2 ||
+  // Older servers may publish a suggestion without explicit adoption.
+  if (!data?.csrf_token || data.version !== GUIDE_VERSION ||
       !['available', 'unsupported'].includes(data.state)) throw new Error('guide_unavailable')
   const { state, domain, model, csrf_token, binding } = data
   if (state === 'unsupported') return { state, csrf_token }
@@ -81,11 +84,12 @@ export async function fetchGuide(conversationId: string | null, signal: AbortSig
 export async function fetchGuideDocument(signal: AbortSignal): Promise<GuideDocument> {
   const data = await request('/document', signal)
   if (!data?.csrf_token || !data.binding || !data.head_sha ||
-      !(data.state === 'absent' || (data.state === 'available' && typeof data.text === 'string'))) {
+      !(data.state === 'absent' || data.state === 'rejected' || (data.state === 'available' && typeof data.text === 'string'))) {
     throw new Error('guide_unavailable')
   }
   const { state, binding, head_sha, csrf_token } = data
-  return { state, binding, head_sha, csrf_token, text: state === 'available' ? data.text : '' }
+  return { state, binding, head_sha, csrf_token, editable: state !== 'rejected' && data.editable === true,
+    text: state === 'available' ? data.text : '' }
 }
 
 async function mutate(path: string, csrf: string, body: object, signal: AbortSignal): Promise<GuideResult> {
@@ -97,9 +101,10 @@ async function mutate(path: string, csrf: string, body: object, signal: AbortSig
   return { status: 'unknown' }
 }
 
-export function forgetGuide(doc: GuideDocument, edit: { action: 'remove'; before: string } | { action: 'clear' }, signal: AbortSignal) {
+export async function clearGuide(doc: GuideDocument, signal: AbortSignal) {
+  if (!doc.editable || doc.state !== 'available') throw new Error('guide_unavailable')
   return mutate('/document', doc.csrf_token, {
-    ...edit, binding: doc.binding, expected_head_sha: doc.head_sha,
+    action: 'clear', binding: doc.binding, expected_head_sha: doc.head_sha,
   }, signal)
 }
 

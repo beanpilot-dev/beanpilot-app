@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-readonly revision=5345347a5f3388df30be90c1dc744501888a22bc
+readonly revision=a033f498f6d89c48226085cad5129d57c4d3faee
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 export BEANPILOT_HOME="${BEANPILOT_HOME:-$HOME/.beanpilot}"
 settings="$BEANPILOT_HOME/.env"

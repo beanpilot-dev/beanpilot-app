@@ -16,6 +16,7 @@ import { createChatStreamState, processChatChunk } from "./chat-stream-events.js
 import { checkStandaloneWorkspace } from "./standalone-runtime.js";
 import { resolveHostedMcpTarget } from "./mcp-connections.js";
 import { ModelError } from "./personal-vault.js";
+import { suggestGuide } from "./guide-reviews.js";
 import { guideConflict } from "./guide-context.js";
 
 export async function* streamChatRequest(prepared: PreparedChatRequest, deps: ChatStreamDependencies): AsyncGenerator<ChatApplicationEvent> {
@@ -172,8 +173,9 @@ export async function* streamChatRequest(prepared: PreparedChatRequest, deps: Ch
       if (stop) break;
     }
 
-    const requiresUserInput = state.pendingActionSummaries.length > 0 || !!state.guidePending;
+    const requiresUserInput = state.pendingActionSummaries.length > 0;
     let terminalRun: AgentRunRecord;
+    let answerSequence: number | undefined;
     if (state.fatalAgentChunk) {
       const notice = await deps.appendConversationMessage({
         conversationId: contextId,
@@ -199,6 +201,7 @@ export async function* streamChatRequest(prepared: PreparedChatRequest, deps: Ch
         pendingActions: state.pendingActionSummaries,
       });
       if (!answer) throw new Error("Missing final assistant message");
+      answerSequence = answer.sequence;
       await touchOnce();
       terminalRun = await deps.markRunSucceeded({
         runId: run.id,
@@ -233,6 +236,23 @@ export async function* streamChatRequest(prepared: PreparedChatRequest, deps: Ch
       requestId: input.requestId,
       incrementalHistory: input.incrementalHistory,
     })) yield event;
+    // Suggestions are optional. Never turn them into a blocking transaction
+    // approval, a persisted message, or a candidate on a failed turn.
+    if (state.guideDraft !== undefined && !state.fatalAgentChunk && !requiresUserInput) {
+      const messageId = terminalRun.final_assistant_message_id;
+      if (state.guideDraft && !state.guideBlocked && input.guide && selection && messageId && answerSequence) {
+        try {
+          yield await suggestGuide(input.userId, input.requestId, input.guide, state.guideDraft, {
+            conversationId: contextId, messageId, sequence: answerSequence, runId: run.id,
+            recipient: input.guide.recipient, revision: selection.revision,
+          });
+        } catch {
+          yield { type: "guide_skipped", content: "", require_user_input: false };
+        }
+      } else {
+        yield { type: "guide_skipped", content: "", require_user_input: false };
+      }
+    }
     logChatRequest(input, "info", "chat.dispatch.completed", {
       workspace_id: workspace.id,
       conversation_id: contextId,

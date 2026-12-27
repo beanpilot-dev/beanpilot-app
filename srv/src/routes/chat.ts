@@ -35,7 +35,7 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
         return reply.code(403).send({ code: "model_unavailable", request_id: requestId });
       }
       // Never upgrade the old UI's disabled checkbox into an implicit send.
-      const guideClient = request.body.guide_client === 2;
+      const guideClient = request.body.guide_client === 3;
       if (request.body.guide_consent !== undefined ||
         (request.body.guide_client !== undefined && !guideClient && request.body.guide_client !== true)) {
         return reply.code(409).send({ code: "model_guide_conflict", request_id: requestId });

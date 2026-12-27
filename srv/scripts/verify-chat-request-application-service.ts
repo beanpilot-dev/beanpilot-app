@@ -1,5 +1,5 @@
 import nodeAssert from "node:assert/strict";
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { config } from "../src/config.js";
@@ -10,6 +10,9 @@ import {
   ChatRequestApplicationService,
   defaultChatRequestApplicationDependencies,
 } from "../src/services/chat-request.js";
+import { createChatStreamState, processChatChunk } from "../src/services/chat-stream-events.js";
+import type { ChatStreamDependencies, PreparedChatRequest } from "../src/services/chat-request-contracts.js";
+import { reviewDecision, documentEdit } from "../src/services/guide-reviews.js";
 import { AgentRunRecord } from "../src/db/agent-runs.js";
 import { ConversationMessageRecord } from "../src/db/conversation-messages.js";
 import { Conversation } from "../src/db/conversations.js";
@@ -787,6 +790,46 @@ for (const scenario of scenarios) {
     else nodeAssert.equal(ms, null, scenario.name);
   }
   traces[scenario.name] = trace;
+}
+
+// A draft is transient until the transport and snapshot have both succeeded.
+// Untrusted or legacy chunks must not emit anything to the approval UI.
+{
+  const fixture = JSON.parse(await readFile(new URL("./fixtures/guide-drafts.json", import.meta.url), "utf8"));
+  async function buffer(events: AgentChunk[], available = true, files: string[] = []) {
+    const state = createChatStreamState();
+    const prepared = {
+      run: { id: "fixture" }, input: { filePaths: files, guide: available ? { context: {} } : undefined }, uploadedFiles: [],
+    } as unknown as PreparedChatRequest;
+    for (const chunk of events) {
+      const stream = processChatChunk(chunk, prepared, state, {} as ChatStreamDependencies);
+      if (chunk.type === "processing_state") nodeAssert.equal((await stream.next()).done, false);
+      const result = await stream.next();
+      nodeAssert.deepEqual(result, { value: false, done: true });
+    }
+    nodeAssert.deepEqual(state.pendingActionSummaries, []);
+    return state.guideBlocked ? null : state.guideDraft;
+  }
+  const draft = fixture.core_event;
+  nodeAssert.deepEqual(await buffer([draft]), draft.change);
+  for (const state of ["failed", "waiting_for_review"]) {
+    nodeAssert.equal(await buffer([draft, { type: "processing_state", state }]), null);
+  }
+  nodeAssert.equal(await buffer([draft, draft]), null);
+  nodeAssert.equal(await buffer([draft], false), null);
+  nodeAssert.equal(await buffer([draft], true, ["example.csv"]), null);
+  for (const extra of fixture.reject_events) {
+    nodeAssert.equal(await buffer([{ type: draft.type, change: draft.change, ...extra }]), null);
+  }
+  for (const change of [{ ...draft.change, path: "other" }, { ...draft.change, after: "" }, {}]) {
+    nodeAssert.equal(await buffer([{ ...draft, change }]), null);
+  }
+  const approval = { review_id: "367c5967-ccd1-423b-ad31-64b88e4fcda8", decision: "approve" };
+  nodeAssert.ok(reviewDecision.safeParse(approval).success);
+  nodeAssert.ok(!reviewDecision.safeParse({ ...approval, ...draft.change }).success);
+  nodeAssert.ok(!documentEdit.safeParse({
+    action: "remove", before: "rule", binding: "b".repeat(64), expected_head_sha: "a".repeat(40),
+  }).success);
 }
 
 // Transport completeness is independent of whether a valid snapshot arrived.

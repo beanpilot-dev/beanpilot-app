@@ -383,7 +383,7 @@ export class ProposalLifecycleService {
     const row = snapshot.proposal;
     const original = this.decryptAndVerify({ ...row, encryptedPayload: body });
     const parsed = guideReviewSchema.safeParse(original.exact_review.guide);
-    if (!parsed.success || parsed.data.action === "clear") throw new McpProposalError("PREVIEW_REQUIRED", "Review the original change");
+    if (!parsed.success || parsed.data.deleted) throw new McpProposalError("PREVIEW_REQUIRED", "Review the original change");
     const { action, before, after } = parsed.data;
     const inverse = guideChangeSchema.parse({
       expected_head_sha: commit, action: action === "replace" ? "replace" : action === "add" ? "remove" : "add",
@@ -497,7 +497,10 @@ export class ProposalLifecycleService {
         if (proposal.actionType === "guide_change") {
           const body = pendingBodies.read(proposal.id);
           const issuer = pendingBodies.issuer(proposal.id);
-          if (body && issuer) reversible.reserve(proposal.id, body, proposal.expiresAt.getTime(), issuer);
+          const guide = guideReviewSchema.safeParse(envelope.exact_review.guide);
+          if (body && issuer && guide.success && !guide.data.deleted) {
+            reversible.reserve(proposal.id, body, proposal.expiresAt.getTime(), issuer);
+          }
         }
         const persistedReceipt = completed.receipt ?? {};
         const commitSha = typeof persistedReceipt.commit_sha === "string" ? persistedReceipt.commit_sha : null;

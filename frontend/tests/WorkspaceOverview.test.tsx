@@ -42,11 +42,11 @@ describe('workspace overview saved GitHub health', () => {
     const standalone = renderToStaticMarkup(<WorkspaceOverview standalone access={{
       ...access, check: { branch: 'main', status: 'ready', request_id: 'test' },
     }} />)
-    for (const html of [hosted, standalone]) expect(html.match(/ledger-memory__toggle/g)).toHaveLength(1)
-    expect(renderStatus(status(null))).not.toContain('ledger-memory__toggle')
+    for (const html of [hosted, standalone]) expect(html.match(/ledger-memory__paper/g)).toHaveLength(1)
+    expect(renderStatus(status(null))).not.toContain('ledger-memory__paper')
     expect(renderToStaticMarkup(<WorkspaceOverview standalone access={{
       ...access, check: { status: 'denied' },
-    }} />)).not.toContain('ledger-memory__toggle')
+    }} />)).not.toContain('ledger-memory__paper')
   })
 
   it('shows the saved healthy state even after the backend freshness window expires', () => {

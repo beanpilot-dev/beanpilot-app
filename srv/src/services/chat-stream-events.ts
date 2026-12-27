@@ -18,11 +18,12 @@ import type {
 } from "./chat-request-contracts.js";
 import { logChatRequest } from "./chat-request-logging.js";
 
-import { suggestGuide } from "./guide-reviews.js";
+import { guideChangeSchema, type GuideChange } from "./ledger-guide-contract.js";
 
 export interface ChatStreamState {
-  guidePending?: boolean;
-  guideSeen?: boolean;
+  // undefined = no suggestion, null = a suggestion which must not be offered.
+  guideDraft?: GuideChange | null;
+  guideBlocked?: boolean;
   startedAt: number;
   firstTextMs: number | null;
   approvalReadyMs: number | null;
@@ -59,6 +60,10 @@ export async function* processChatChunk(
   }
   if (chunk.type === "processing_state") {
     const processingState = normalizeProcessingStateChunk(chunk, run.id);
+    if (!processingState || processingState.state === "failed" ||
+        processingState.state === "waiting_for_review" || processingState.require_user_input) {
+      state.guideBlocked = true;
+    }
     if (processingState) {
       yield processingState;
       if (processingState.state === "waiting_for_review") {
@@ -84,21 +89,13 @@ export async function* processChatChunk(
     return false;
   }
   if (chunk.type === "guide_suggestion") {
-    if (!input.guide || state.guideSeen) throw new Error("Unexpected guide suggestion");
-    try {
-      state.guideSeen = true;
-      const event = await suggestGuide(input.userId, input.requestId, input.guide, chunk.change,
-        chunk.auto_save === true && !input.filePaths?.length && !state.pendingActionSummaries.length);
-      state.guidePending = event.type === "guide_review";
-      yield event;
-      return false;
-    } catch {
-      state.fatalAgentChunk = normalizeAgentErrorChunk({
-        type: "fatal", code: "MODEL_GUIDE_CONFLICT",
-      }, input.requestId);
-      yield state.fatalAgentChunk;
-      return true;
-    }
+    // A suggestion can precede a failure, a second tool or a transaction.
+    // Buffer the exact edit until the entire stream and snapshot are validated.
+    const parsed = guideChangeSchema.safeParse(chunk.change);
+    state.guideDraft = state.guideDraft === undefined && input.guide?.context
+      && chunk.draft_version === 1 && !("auto_save" in chunk) && parsed.success
+      && !input.filePaths?.length && !prepared.uploadedFiles.length ? parsed.data : null;
+    return false;
   }
   if (chunk.type?.startsWith("guide_")) throw new Error("Unexpected guide event");
   const pendingAction = extractPendingActionChunk(chunk);
@@ -171,6 +168,7 @@ export async function* processChatChunk(
     state.snapshot = chunk;
     state.historySnapshotUsage = isUsageSummary(chunk.usage) ? chunk.usage : null;
   } else if (chunk.type === "fatal" || chunk.type === "error") {
+    state.guideBlocked = true;
     const normalized = normalizeAgentErrorChunk(chunk, input.requestId);
     if (chunk.type === "fatal") state.fatalAgentChunk = normalized;
     yield normalized;
@@ -187,9 +185,7 @@ export async function* processChatChunk(
     if (!chunk.type && typeof chunk.content === "string" && chunk.content.trim()) {
       state.firstTextMs ??= Math.floor(performance.now() - state.startedAt);
     }
-    yield state.guidePending && !chunk.type
-      ? { ...chunk, is_task_complete: false, require_user_input: true }
-      : chunk as Record<string, unknown>;
+    yield chunk as Record<string, unknown>;
   }
   return false;
 }

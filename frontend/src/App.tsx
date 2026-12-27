@@ -23,6 +23,7 @@ import { ModelSettingsPage } from './components/ModelSettingsPage'
 import { McpConnectionsPage } from './components/McpConnectionsPage'
 import { AdminView } from './views/AdminView'
 import { ChatView } from './views/ChatView'
+import type { GuideChat } from './components/LedgerMemory'
 import { WorkspaceOverview } from './components/WorkspaceOverview'
 import { WorkspaceShell } from './components/WorkspaceShell'
 import { useSession, signOut } from './lib/auth-client'
@@ -296,6 +297,8 @@ function WorkspaceContent({
   // put an opaque marker in history, keeping its resolution in this binding.
   const draftMarker = useRef<string | null>(null)
   const [resolvedDrafts] = useState(() => new Map<string, string>())
+  const [composerBusy, setComposerBusy] = useState(false)
+  const [focusTarget, setFocusTarget] = useState<string | null>()
   const activeConv = chat?.conversation
   const activeId = route.kind === 'conversation' ? route.conversationId : null
   const confirmedUnavailable = githubStatus?.github_check?.status === 'app_removed'
@@ -388,6 +391,22 @@ function WorkspaceContent({
     setConversationRefreshKey(value => value + 1)
   }
 
+  // The document only links to an ordinary composer. Resolve the recipient
+  // against the same ledger before offering an existing chat or a new draft.
+  const resume = activeConv && !activeConv.account_whitelist?.length && !composerBusy
+    && canReadHistory && (canCreate || capabilities.hasModelSettings)
+  const guideChat: GuideChat | undefined = !isGuest() && workspaceReady && capabilities.canApprove !== false
+    && (resume || (canCreate && (!composerBusy || activeConv))) ? {
+      currentId: resume ? activeConv.id : null,
+      canCreate,
+      open(id) {
+        setFocusTarget(id)
+        if (id) navigate(conversationPath(id))
+        else handleNewConversation()
+      },
+    } : undefined
+  useEffect(() => { if (!inPlayground || focusTarget !== activeId) setFocusTarget(undefined) }, [route])
+
   const requestedChat = !!chat && (activeId ? activeConv?.id === activeId : !activeConv)
   const allowed = workspaceReady && (activeId ? canReadHistory : canCreate)
   const title = activeConv && requestedChat
@@ -419,9 +438,9 @@ function WorkspaceContent({
       onInfoPanePinnedChange={setInfoPanePinned}
     >
       {page === 'overview' && (standalone
-        ? <WorkspaceOverview standalone access={access} />
-        : githubStatus && <WorkspaceOverview status={githubStatus} onStatusChange={onStatusChange} access={access} />)}
-      {page === 'mcp' && <McpConnectionsPage standalone={standalone} status={githubStatus}
+        ? <WorkspaceOverview guideChat={guideChat} standalone access={access} />
+        : githubStatus && <WorkspaceOverview guideChat={guideChat} status={githubStatus} onStatusChange={onStatusChange} access={access} />)}
+      {page === 'mcp' && <McpConnectionsPage guideChat={guideChat} standalone={standalone} status={githubStatus}
         access={access} onBackToOverview={() => navigate('/')} />}
       {page === 'models' && <ModelSettingsPage
         attachments={capabilities.enableChatAttachments}
@@ -442,6 +461,11 @@ function WorkspaceContent({
         {workspaceReady && chat && (
           <ChatView
             key={chat.instance}
+            onComposerBusy={setComposerBusy}
+            onComposerReady={focusTarget !== undefined && focusTarget === activeId ? input => {
+              input.focus()
+              setFocusTarget(undefined)
+            } : undefined}
             visible={inPlayground && allowed && requestedChat}
             canSend={canCreate || Boolean(activeId && capabilities.hasModelSettings && canReadHistory)}
             canApprove={capabilities.canApprove}

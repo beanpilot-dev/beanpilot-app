@@ -35,10 +35,14 @@ async function replay() {
       },
       invalidateExecutionToken() {},
       checkInstallationHealth() { throw new Error("unexpected-github-probe"); },
-      getMcpRepoToken() { throw new Error("unexpected-mcp-token"); },
+      getMcpRepoToken({ workspaceId, installationId, repositoryId, accessMode }) {
+        check(withModels && workspaceId === "fixture" && installationId === 11 && repositoryId === 12
+          && ["read", "write"].includes(accessMode), "unexpected-mcp-token");
+        return "local-fixture";
+      },
     },
   });
-  mock.module("../../dist/db/onboarding.js", {
+  if (!withModels) mock.module("../../dist/db/onboarding.js", {
     namedExports: {
       getLedgerConfig: async () => ({
         repository_id: "fixture-repo",
@@ -54,7 +58,8 @@ async function replay() {
   const { migrateDatabase } = await import("../../dist/db/migrate.js");
   const { getPool, closePool } = await import("../../dist/db/pool.js");
   const { getDb } = await import("../../dist/db/drizzle.js");
-  const { users, workspaces, workspaceMembers } = await import("../../dist/db/schema.js");
+  const { users, workspaces, workspaceMembers, githubInstallations, githubRepositories,
+    workspaceLedgerConfigs } = await import("../../dist/db/schema.js");
   await migrateDatabase();
   const { auth } = await import("../../dist/lib/auth.js");
   const { config } = await import("../../dist/config.js");
@@ -74,6 +79,21 @@ async function replay() {
     await db.insert(users).values(user);
     await db.insert(workspaces).values(workspace);
     await db.insert(workspaceMembers).values({ id: "owner", role: "owner", userId: user.id, workspaceId: workspace.id });
+    if (withModels) {
+      await db.insert(githubInstallations).values({
+        id: "installation", workspaceId: workspace.id, installationId: 11, githubAccountId: 13,
+        lastCheckStatus: "healthy", lastCheckedAt: new Date(),
+      });
+      await db.insert(githubRepositories).values({
+        id: "fixture-repo", workspaceId: workspace.id, installationId: "installation", repoId: 12,
+        fullName: "fixture/ledger", owner: "fixture", defaultBranch: "main", enabledStatus: "enabled",
+      });
+      await db.insert(workspaceLedgerConfigs).values({
+        workspaceId: workspace.id, repositoryId: "fixture-repo", setupStatus: "completed",
+        validationStatus: "valid", validatedHeadSha: initial, beancountEntryPath: "data/main.beancount",
+        sidecarMainPath: "data/agent_inc/main.beancount", sidecarWriteDir: "data/agent_inc",
+      });
+    }
     auth.api.getSession = async () => session;
     const original = deps.dispatchChat;
     let dispatches = 0;
@@ -131,18 +151,23 @@ async function replay() {
         reply.type("text/html").send(await readFile(new URL("index.html", frontend))));
     }
     const origin = await app.listen({ host: "127.0.0.1", port: 0 });
-    const api = (path, payload, timeout = 25000) => fetch(origin + "/api" + path, {
+    const api = (path, payload, timeout = 25000, headers = {}) => fetch(origin + "/api" + path, {
       method: payload ? "POST" : "GET",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", ...headers },
       body: payload && JSON.stringify(payload),
       signal: AbortSignal.timeout(timeout),
     });
     if (withModels) {
-      phase = "personal-models";
-      const { modelJourneys } = await import("./models.mjs");
       config.browserOrigins.add(origin);
-      browser = await chromium.launch();
-      await modelJourneys(browser, origin, head, getPool(), config, api, value => { phase = value; });
+      if (process.env.CHAT_TEST_GUIDE_ONLY !== "1") {
+        phase = "personal-models";
+        const { modelJourneys } = await import("./models.mjs");
+        browser = await chromium.launch();
+        await modelJourneys(browser, origin, head, getPool(), config, api, value => { phase = value; });
+      }
+      phase = "hosted-guide";
+      const { guideJourney } = await import("./guide.mjs");
+      await guideJourney(origin, api, remote, getPool(), value => { phase = value; });
       return;
     }
     const history = async (id) => (await api(`/conversations/${id}/history`)).json();
@@ -412,7 +437,7 @@ async function replay() {
 
 replay().catch((error) => {
   // Do not print browser diagnostics, ledger information, credentials or Git output.
-  const location = error.stack?.match(/(?:replay|journeys|models)\.mjs:\d+/)?.[0] ?? "?";
+  const location = error.stack?.match(/(?:replay|journeys|models|guide)\.mjs:\d+/)?.[0] ?? "?";
   console.error(`Chat E2E failed in ${phase} at ${location} (${error.name})`);
   process.exitCode = 1;
 });

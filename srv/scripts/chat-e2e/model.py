@@ -3,7 +3,14 @@
 import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from time import sleep, time
+
+GUIDE = (
+    json.loads(Path("/relay/guide-drafts.json").read_text(encoding="utf-8"))
+    if os.getenv("CHAT_TEST_MODELS") == "1"
+    else None
+)
 
 
 class Model(BaseHTTPRequestHandler):
@@ -43,7 +50,29 @@ class Model(BaseHTTPRequestHandler):
         prompt = str(last["content"])
         message = {"role": "assistant", "content": "Ready."}
         reason = "stop"
-        if last["role"] == "user" and prompt.startswith("fixture-import-"):
+        if GUIDE and last["role"] == "user" and GUIDE["cases"][0]["request"] in prompt:
+            change = GUIDE["core_event"]["change"]
+            tools = {tool["function"]["name"] for tool in body.get("tools", [])}
+            if (
+                "prepare_guide_change" not in tools
+                or change["before"] not in json.dumps(body["messages"], ensure_ascii=False)
+            ):
+                self.send_error(400)
+                return
+            reason = "tool_calls"
+            message = {
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "call_guide",
+                    "index": 0,
+                    "type": "function",
+                    "function": {
+                        "name": "prepare_guide_change",
+                        "arguments": json.dumps({k: change[k] for k in ("action", "before", "after")}),
+                    },
+                }],
+            }
+        elif last["role"] == "user" and prompt.startswith("fixture-import-"):
             label = prompt.split("-")[-1]
             if label not in ("approve", "discard", "expired", "stale", "invalid"):
                 self.send_error(400)

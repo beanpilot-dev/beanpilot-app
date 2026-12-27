@@ -18,6 +18,8 @@ import { t } from '../i18n'
 import { isGuest, isOwnerRuntime } from '../runtime'
 
 interface Props {
+  onComposerBusy?: (busy: boolean) => void
+  onComposerReady?: (input: HTMLTextAreaElement) => void
   canSend: boolean
   canApprove?: boolean
   hasModelSettings?: boolean
@@ -37,6 +39,8 @@ interface Props {
 }
 
 export function ChatView({
+  onComposerBusy,
+  onComposerReady,
   canSend: authorized,
   canApprove = true,
   hasModelSettings = false,
@@ -87,6 +91,7 @@ export function ChatView({
       guide.invalidate()
     },
     onGuideReview: review.receive,
+    onHistory: review.onHistory,
     onModelError: setFault,
     onRejected() {
       const current = drafts.read(submittedId.current)
@@ -103,6 +108,10 @@ export function ChatView({
     },
     onConversationUpdated,
   })
+  useEffect(() => {
+    onComposerBusy?.(hasPendingProposal || isStreaming || review.working)
+  }, [onComposerBusy, hasPendingProposal, isStreaming, review.working])
+
   // A legacy conversation gets its first explicit binding on first send.
   const wasStreaming = useRef(false)
   useEffect(() => {
@@ -218,7 +227,7 @@ export function ChatView({
                 <TimelineEntry key={msg.id} message={msg} />
               ))}
 
-              <ChatGuideReview key={review.event && 'review_id' in review.event ? review.event.review_id : null} state={review} data={guide.data} canApprove={canApprove} busy={isStreaming} />
+              {!hasPendingProposal && <ChatGuideReview key={review.event && 'review_id' in review.event ? review.event.review_id : null} state={review} data={guide.data} canApprove={canApprove} busy={isStreaming} />}
               <div ref={bottomRef} />
             </div>
           </div>
@@ -234,11 +243,13 @@ export function ChatView({
             {hasModelSettings && <ModelControls key={conversationId} settings={models.settings} conversationId={conversationId}
               error={fault || models.error} attachments={enableChatAttachments} busy={isStreaming || review.working}
               onManage={onManageModels} onRefresh={() => {
+                review.clear()
                 setFault('')
                 models.refresh()
                 onModelChanged?.()
               }} />}
             <ChatInput
+              onReady={onComposerReady}
               canSend={canSend}
               drafts={drafts}
               conversationId={conversationId}
@@ -257,7 +268,6 @@ export function ChatView({
               pendingProposalCount={pendingProposalCount}
               pendingProposalActionType={pendingProposalActionType}
               disabled={isStreaming || review.working || (!hasPendingProposal && guide.loading)
-                || (review.event?.status === 'pending' && !!guide.data?.csrf_token && !hasPendingProposal)
                 || Boolean(models.settings?.publication_pending) || (hasPendingProposal && !canApprove)}
               enableAttachments={enableChatAttachments}
               textOnlyAttachments={models.settings?.selected?.source === 'personal'}
