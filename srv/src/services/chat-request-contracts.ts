@@ -1,4 +1,5 @@
 import type { chooseForChat, ChatSelection } from "./model-policy.js";
+import type { ChatGuide } from "./guide-consent.js";
 import type {
   AgentRunRecord,
   getActiveRun,
@@ -31,6 +32,7 @@ export interface ChatRequestApplicationInput {
   requestId: string;
   message: string;
   modelChoice?: unknown;
+  guide?: ChatGuide;
   contextId?: string;
   filePaths?: string[];
   clientRequestId?: string;

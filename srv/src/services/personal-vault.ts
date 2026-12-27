@@ -14,7 +14,7 @@ type Row = Target & { version: string; enabled: boolean; envelope: Buffer; conte
 
 export const modelStatus = {
   model_unauthorized: 401, model_quota: 429, model_timeout: 504,
-  model_unavailable: 503, model_conflict: 409, model_invalid: 400,
+  model_guide_conflict: 409, model_unavailable: 503, model_conflict: 409, model_invalid: 400,
 } as const;
 export class ModelError extends Error {
   constructor(readonly code: keyof typeof modelStatus) { super(code); }
@@ -114,6 +114,8 @@ async function mutate(scope: ModelScope, fn: (tx: PoolClient) => Promise<void>) 
       }
     }
     await fn(tx);
+    await tx.query("DELETE FROM ledger_guide_consents WHERE workspace_id=$1 AND user_id=$2",
+      [scope.workspaceId, scope.userId]);
     await tx.query("COMMIT");
   } catch (error) {
     await tx.query("ROLLBACK");

@@ -90,9 +90,10 @@ export interface CreateProposalRow {
 
 export async function insertProposal(input: CreateProposalRow): Promise<StoredProposal> {
   const id = input.id ?? `mcpp_${randomUUID().replaceAll("-", "")}`;
-  if (config.standalone !== (input.encryptedPayload === null)) throw new Error("Invalid proposal storage");
+  const memory = config.standalone || input.actionType === "guide_change";
+  if (memory !== (input.encryptedPayload === null)) throw new Error("Invalid proposal storage");
   // A concurrent revocation must either see this proposal or prevent its creation.
-  const guard = config.standalone ? `
+  const guard = memory ? `
     FROM (SELECT $2::text AS owner_user_id, $3::text AS connection_id, $4::text AS workspace_id,
       $5::text AS repository_id, $6::text AS branch, $7::text AS config_revision) p
     WHERE EXISTS (${liveProposalConnection} FOR SHARE OF c,m)
@@ -122,12 +123,12 @@ export async function insertProposal(input: CreateProposalRow): Promise<StoredPr
       input.encryptedPayload,
       input.encryptionKeyVersion,
       input.expiresAt,
-      config.standalone ? "memory" : "hosted",
-      ...(config.standalone ? [input.issuerId ?? null] : []),
+      memory ? "memory" : "hosted",
+      ...(memory ? [input.issuerId ?? null] : []),
     ],
   );
   if (result.rows[0]) return mapProposal(result.rows[0]);
-  if (config.standalone) throw new Error("Standalone connection unavailable");
+  if (memory) throw new Error("Proposal connection unavailable");
   const existing = await getProposalById(id);
   if (!existing) throw new Error("Proposal insert did not return a row");
   return existing;
@@ -304,9 +305,9 @@ export async function claimQueuedOperation(input: { operationId: string; leaseSe
 }
 
 export async function markDispatchStarted(
-  operationId: string, leaseId: string, issuerId?: string, sessionId?: string,
+  operationId: string, leaseId: string, issuerId?: string, sessionId?: string, memory = config.standalone,
 ): Promise<StoredOperation | null> {
-  const guard = config.standalone ? `AND dispatch_started_at IS NULL AND lease_expires_at > clock_timestamp()
+  const guard = memory ? `AND dispatch_started_at IS NULL AND lease_expires_at > clock_timestamp()
     AND EXISTS (SELECT 1 FROM mcp_proposals p WHERE p.id=mcp_operations.proposal_id
       AND p.payload_storage='memory' AND p.state='queued' AND p.expires_at > clock_timestamp()
       AND p.owner_user_id=mcp_operations.owner_user_id AND p.approved_by_user_id=p.owner_user_id
@@ -317,7 +318,7 @@ export async function markDispatchStarted(
   const result = await getPool().query<OperationDbRow>(
     `UPDATE mcp_operations SET dispatch_started_at = NOW(), updated_at = NOW()
      WHERE id = $1 AND state = 'dispatching' AND lease_id = $2 ${guard} RETURNING *`,
-    [operationId, leaseId, ...(config.standalone ? [issuerId ?? null, sessionId ?? null] : [])],
+    [operationId, leaseId, ...(memory ? [issuerId ?? null, sessionId ?? null] : [])],
   );
   return result.rows[0] ? mapOperation(result.rows[0]) : null;
 }
@@ -344,6 +345,11 @@ export async function completeOperation(input: {
          terminal_at = CASE WHEN $3 IN ('succeeded','failed') THEN NOW() ELSE terminal_at END,
          failure_code = $5, updated_at = NOW()
        FROM completed o WHERE p.id = o.proposal_id
+       RETURNING p.workspace_id, p.owner_user_id, p.action_type, p.state
+     ), revoke_consent AS (
+       DELETE FROM ledger_guide_consents c USING resolved p
+       WHERE p.action_type='guide_change' AND p.state='succeeded'
+         AND c.workspace_id=p.workspace_id AND c.user_id=p.owner_user_id
      ) SELECT * FROM completed`,
     [input.operationId, input.leaseId, input.state, input.receipt ?? null, input.failureCode ?? null],
   );

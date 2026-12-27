@@ -15,6 +15,8 @@ const requiredTables = [
   "standalone_bindings",
   "personal_model_credentials",
   "model_selections",
+  "ledger_guide_consents",
+  "guide_publications",
   "conversations",
   "conversation_messages",
   "conversation_context",
@@ -41,12 +43,14 @@ const requiredTables = [
   "oauthClientAssertion",
   "jwks",
 ];
-export const latestMigrationCreatedAt = 1798588800000;
+export const latestMigrationCreatedAt = 1798675200000;
 const requiredColumns: Record<string, string[]> = {
   workspaces: ["storage_kind"],
   pending_actions: ["standalone_dispatched_at"],
   conversations: ["standalone_binding_id"],
   personal_model_credentials: ["binding_id", "version", "envelope", "enabled"],
+  ledger_guide_consents: ["workspace_id", "user_id", "binding", "model_id", "digest", "revision"],
+  guide_publications: ["id", "workspace_id", "user_id", "binding", "base_head_sha", "outcome", "commit_sha"],
   model_selections: ["binding_id", "conversation_id", "revision", "credential_version"],
   standalone_bindings: ["storage_kind", "workspace_id", "owner_user_id", "source_id", "branch", "config_version"],
   mcp_connections: ["workspace_id", "user_id", "repository_id", "standalone_source_id", "branch", "config_revision"],

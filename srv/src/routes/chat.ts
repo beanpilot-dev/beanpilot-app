@@ -5,10 +5,14 @@ import { getOrCreateRequestId, requestLogContext } from "../lib/logging.js";
 import { requireAuth } from "../middleware/auth.js";
 import { rateLimit } from "../middleware/rate-limit.js";
 import { ChatRequestApplicationService } from "../services/chat-request.js";
+import { browserMutationError } from "../lib/mcp-browser.js";
+import { authorizeGuide } from "../services/guide-consent.js";
 
 interface ChatBody {
   message: string;
   model_choice?: unknown;
+  guide_client?: boolean;
+  guide_consent?: unknown;
   context_id?: string;
   file_paths?: string[];
   client_request_id?: string;
@@ -29,8 +33,19 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
         || !request.body.model_choice || request.headers.authorization)) {
         return reply.code(403).send({ code: "model_unavailable", request_id: requestId });
       }
+      const guideClient = request.body.guide_client === true;
+      if ((guideClient || request.body.guide_consent !== undefined)
+        && (!guideClient || config.demo || request.headers.authorization || browserMutationError(request))) {
+        return reply.code(403).send({ code: "model_unauthorized", request_id: requestId });
+      }
+      const guide = guideClient ? await authorizeGuide(request.user!.id, requestId,
+        request.body.guide_consent, request.body.context_id).catch(() => null) : undefined;
+      if (guide === null) {
+        return reply.code(409).send({ code: "model_guide_conflict", request_id: requestId });
+      }
       const result = await chatRequests.handle({
-        modelChoice: request.body.model_choice,
+        guide,
+        modelChoice: request.body.model_choice ?? guide?.choice,
         userId: request.user!.id,
         requestId,
         message: request.body.message,

@@ -18,7 +18,10 @@ import type {
 } from "./chat-request-contracts.js";
 import { logChatRequest } from "./chat-request-logging.js";
 
+import { suggestGuide } from "./guide-reviews.js";
+
 export interface ChatStreamState {
+  guidePending?: boolean;
   startedAt: number;
   firstTextMs: number | null;
   approvalReadyMs: number | null;
@@ -79,6 +82,22 @@ export async function* processChatChunk(
     }
     return false;
   }
+  if (chunk.type === "guide_suggestion") {
+    if (!input.guide || state.guidePending) throw new Error("Unexpected guide suggestion");
+    try {
+      const event = await suggestGuide(input.userId, input.requestId, contextId, input.guide, chunk.change);
+      state.guidePending = event.type === "guide_review";
+      yield event;
+      return false;
+    } catch {
+      state.fatalAgentChunk = normalizeAgentErrorChunk({
+        type: "fatal", code: "MODEL_GUIDE_CONFLICT",
+      }, input.requestId);
+      yield state.fatalAgentChunk;
+      return true;
+    }
+  }
+  if (chunk.type?.startsWith("guide_")) throw new Error("Unexpected guide event");
   const pendingAction = extractPendingActionChunk(chunk);
   if (pendingAction) {
     const binding = prepared.selection?.binding;
@@ -165,7 +184,9 @@ export async function* processChatChunk(
     if (!chunk.type && typeof chunk.content === "string" && chunk.content.trim()) {
       state.firstTextMs ??= Math.floor(performance.now() - state.startedAt);
     }
-    yield chunk as Record<string, unknown>;
+    yield state.guidePending && !chunk.type
+      ? { ...chunk, is_task_complete: false, require_user_input: true }
+      : chunk as Record<string, unknown>;
   }
   return false;
 }

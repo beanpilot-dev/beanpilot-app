@@ -51,6 +51,8 @@ export function modelError(code?: string): string {
     case 'model_unavailable': return t('model.unavailable')
     case 'MODEL_TIMEOUT':
     case 'model_timeout': return t('model.timeout')
+    case 'MODEL_GUIDE_CONFLICT':
+    case 'model_guide_conflict': return t('guide.conflict')
     case 'model_conflict': return t('model.conflict')
     case 'model_invalid': return t('model.invalid')
     default: return t('model.error')
@@ -62,7 +64,7 @@ export function modelFailure(error: unknown): string {
 }
 
 export class ModelError extends Error {
-  constructor(code?: string) { super(modelError(code)) }
+  constructor(readonly code?: string) { super(modelError(code)) }
 }
 
 async function request(path: string, signal: AbortSignal, post?: { token: string; body: Changes[keyof Changes] }) {

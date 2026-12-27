@@ -27,6 +27,7 @@ export interface ChatConversationMeta {
 }
 
 export interface ChatRequest {
+  guide_context?: { head_sha: string; branch: string; digest?: string };
   selection?: ChatSelection;
   repo: RepoInfo;
   user_id: string;
@@ -140,6 +141,7 @@ export interface OnboardingSetupRequest {
 }
 
 export interface AgentChunk {
+  change?: unknown;
   is_task_complete?: boolean;
   require_user_input?: boolean;
   content?: string;

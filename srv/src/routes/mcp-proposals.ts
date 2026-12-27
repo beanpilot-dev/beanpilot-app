@@ -31,8 +31,8 @@ export default async function mcpProposalRoutes(app: FastifyInstance, options: M
     const csrfToken = browserCsrfToken(request, reply);
     try {
       const proposal = await lifecycle.get(request.user!.id, request.params.id, undefined,
-        config.standalone ? { requestId, sessionId: request.session!.id } : undefined);
-      if (!config.standalone && proposal.status === "active") {
+        { requestId, sessionId: request.session!.id });
+      if (!config.standalone && proposal.action_type !== "guide_change" && proposal.status === "active") {
         void lifecycle.warmReview(request.user!.id, request.params.id).catch(() => {
           logOperationalEvent(request.log, "warn", "mcp.proposal.review_preparation.failed", { request_id: requestId, reason: "preparation_unavailable" });
         });
@@ -51,7 +51,7 @@ export default async function mcpProposalRoutes(app: FastifyInstance, options: M
       return { status: "error", error: { code: "CSRF_ORIGIN_INVALID", message: csrfError, request_id: requestId } };
     }
     try {
-      if (config.standalone && !approvalBody.safeParse(request.body ?? {}).success) {
+      if (!approvalBody.safeParse(request.body ?? {}).success) {
         throw new McpProposalError("INVALID_PROPOSAL", "Approval accepts only an idempotency key", 400);
       }
       const result = await lifecycle.approve({
@@ -75,6 +75,22 @@ export default async function mcpProposalRoutes(app: FastifyInstance, options: M
     }
   });
 
+  app.post<{ Params: ProposalParams }>("/mcp/proposals/:id/undo", async (request, reply) => {
+    const requestId = getOrCreateRequestId(request, reply);
+    if (browserMutationError(request)) {
+      return reply.code(403).send({ status: "error", error: { code: "CSRF_ORIGIN_INVALID", request_id: requestId } });
+    }
+    try {
+      if (!rejectionBody.safeParse(request.body ?? {}).success) {
+        throw new McpProposalError("INVALID_PROPOSAL", "Undo accepts no arguments", 400);
+      }
+      const { proposal } = await lifecycle.undo(request.user!.id, request.params.id, requestId, request.session!.id);
+      return { status: "ok", proposal, csrf_token: browserCsrfToken(request, reply), request_id: requestId };
+    } catch (error) {
+      return sendProposalError(request, reply, requestId, error);
+    }
+  });
+
   app.post<{ Params: ProposalParams }>("/mcp/proposals/:id/reject", async (request, reply) => {
     const requestId = getOrCreateRequestId(request, reply);
     const csrfError = browserMutationError(request);
@@ -83,7 +99,7 @@ export default async function mcpProposalRoutes(app: FastifyInstance, options: M
       return { status: "error", error: { code: "CSRF_ORIGIN_INVALID", message: csrfError, request_id: requestId } };
     }
     try {
-      if (config.standalone && !rejectionBody.safeParse(request.body ?? {}).success) {
+      if (!rejectionBody.safeParse(request.body ?? {}).success) {
         throw new McpProposalError("INVALID_PROPOSAL", "Rejection accepts no arguments", 400);
       }
       const proposal = await lifecycle.reject(request.user!.id, request.params.id);

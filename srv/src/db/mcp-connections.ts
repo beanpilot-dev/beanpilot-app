@@ -221,7 +221,7 @@ export async function issueMcpDeveloperToken(
 
 export async function revokeMcpDeveloperToken(id: string, connectionId: string): Promise<boolean> {
   const rows = await getDb().update(mcpDeveloperTokens).set({ revokedAt: new Date() }).where(and(eq(mcpDeveloperTokens.id, id), eq(mcpDeveloperTokens.connectionId, connectionId), isNull(mcpDeveloperTokens.revokedAt))).returning({ id: mcpDeveloperTokens.id });
-  if (config.standalone && rows.length) await retireTokenPreviews(id);
+  if (rows.length) await retireTokenPreviews(id);
   return rows.length > 0;
 }
 

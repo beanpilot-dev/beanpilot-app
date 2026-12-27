@@ -4,6 +4,8 @@ import { textBlock } from "../db/conversation-messages.js";
 import { TEMP_CONVERSATION_NAME } from "../routes/chat-run.js";
 import { ChatAttachmentError, discardChatAttachments, readChatAttachments } from "./chat-attachments.js";
 import { logChatRequest } from "./chat-request-logging.js";
+import { modelTargetId, modelBindingId } from "./model-policy.js";
+import { guideConflict } from "./guide-consent.js";
 import type {
   ChatApplicationEvent,
   ChatRequestApplicationInput,
@@ -68,6 +70,8 @@ export async function prepareChatRequest(input: ChatRequestApplicationInput, dep
   }
 
   if (providedContextId) selection = await deps.chooseModel?.(input.userId, contextId, true, input.modelChoice);
+  if (input.guide && (!selection || input.guide.recipient !== modelTargetId(selection)
+    || input.guide.status.workspaceId !== workspace.id || conversation.account_whitelist?.length)) guideConflict();
   if (!config.enableChatAttachments && input.filePaths?.length) {
     await discardChatAttachments(input.filePaths, config.uploadDir);
     return preparationError(400, "Attachments are disabled", input.requestId);
@@ -107,6 +111,14 @@ export async function prepareChatRequest(input: ChatRequestApplicationInput, dep
     return preparationError(400, "Workspace ledger setup is incomplete", input.requestId);
   }
 
+  if (input.guide) {
+    const { repositoryId, configRevision, branch } = input.guide.status;
+    if (storage.kind === "ephemeral" ||
+      (storage.kind === "github" && storage.repositoryId !== repositoryId) ||
+      (storage.kind === "standalone" && modelBindingId(storage.binding) !== modelBindingId({
+        source_id: repositoryId, config_version: configRevision, branch,
+      }))) guideConflict();
+  }
   const promptVersion = "srv-context-assembly-v1";
   const ledgerHead = { validated_head_sha: storage.ledger.validated_head_sha ?? null };
   const assembledContext = await deps.assembleConversationContext({

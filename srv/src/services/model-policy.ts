@@ -26,15 +26,15 @@ export async function modelScope(userId: string): Promise<Scope> {
 }
 
 // An old runtime must never see a personal request, even during a rolling upgrade.
-async function runtime() {
-  if ((!config.personalModels && !config.modelHistory.present) || !config.ledgerRuntimeSecret) return null;
+async function runtime(forGuide = false) {
+  if ((!forGuide && !config.personalModels && !config.modelHistory.present) || !config.ledgerRuntimeSecret) return null;
   try {
     const response = await fetch(config.agentCoreUrl.replace(/\/$/, "") + "/agent/v1/capabilities", {
       headers: { "X-Agent-Core-Secret": config.ledgerRuntimeSecret },
       redirect: "error", signal: AbortSignal.timeout(2500),
     });
     if (!response.ok) return null;
-    const value = await response.json() as { version: number; standalone: boolean; builtin_domain?: string };
+    const value = await response.json() as { version: number; standalone: boolean; builtin_domain?: string; ledger_guide?: number };
     return (value.version === 1 || value.version === 0) && value.standalone === config.standalone ? value : null;
   } catch { return null; }
 }
@@ -59,18 +59,18 @@ function configuredBuiltinDomain() {
   return name && /^[a-z0-9][a-z0-9.-]{0,251}[a-z0-9]$/.test(name) ? name : "";
 }
 
-function id(target: Target) {
+export function modelTargetId(target: Target) {
   return createHash("sha256").update(JSON.stringify([target.source, target.provider,
     target.domain, target.model, target.credential_version])).digest("hex");
 }
 function describe(target: Target, available: boolean) {
   const { source, provider, domain, model } = target;
-  return { id: id(target), source, provider, domain, model, available };
+  return { id: modelTargetId(target), source, provider, domain, model, available };
 }
-export async function selectionState(scope: Scope, conversationId = "") {
+export async function selectionState(scope: Scope, conversationId = "", forGuide = false) {
   const { userId, workspaceId, bindingId } = scope;
   const [capability, metadata, saved] = await Promise.all([
-    runtime(), personalMetadata(scope), getPool().query<Selection & { conversation_id: string }>(
+    runtime(forGuide), personalMetadata(scope), getPool().query<Selection & { conversation_id: string }>(
       `SELECT * FROM model_selections WHERE workspace_id=$1 AND user_id=$2 AND binding_id=$3
        AND conversation_id IN ('',$4)`, [workspaceId, userId, bindingId, conversationId]),
   ]);
@@ -97,13 +97,14 @@ export async function selectionState(scope: Scope, conversationId = "") {
   // Never consult today's personal default to recover one.
   const current = explicit ?? (conversationId ? builtin : newDefault);
   const revision = explicit?.revision ?? "initial";
-  const active = targets.find(t => current && id(t) === id(current));
+  const active = targets.find(t => current && modelTargetId(t) === modelTargetId(current));
   return {
     targets,
+    guideCapable: capability?.ledger_guide === 1,
     response: {
       catalog: catalog.map(t => ({ ...t, billed_by: t.provider })),
       personal, choices: targets.map(t => describe(t, true)), can_manage: ready,
-      default_id: newDefault ? id(newDefault) : null,
+      default_id: newDefault ? modelTargetId(newDefault) : null,
       selected: current ? describe(current, Boolean(active)) : null, revision,
       ...(scope.binding && await publicationPending(workspaceId) ? { publication_pending: true } : {}),
       sends: ["message", "history", "ledger_preflight", "tools", "title_first_message",
@@ -165,8 +166,8 @@ async function writeSelection(tx: Transaction, scope: Scope, conversation: strin
 // call or Git operation happens inside this short transaction.
 export async function selectModel(scope: Scope, conversation: string, choice: z.infer<typeof choiceInput>,
   operation: "change" | "new" | "continue", createdId?: string): Promise<ChatSelection> {
-  const { response, targets } = await selectionState(scope, conversation);
-  const target = targets.find(t => id(t) === choice.id);
+  const { response, targets } = await selectionState(scope, conversation, true);
+  const target = targets.find(t => modelTargetId(t) === choice.id);
   if (!target || choice.revision !== response.revision
     || (operation !== "change" && choice.id !== response.selected?.id)) throw new ModelError("model_conflict");
   const dest = createdId ?? conversation;
@@ -202,6 +203,10 @@ export async function selectModel(scope: Scope, conversation: string, choice: z.
         AND workspace_id=${scope.workspaceId} AND user_id=${scope.userId} AND binding_id=${scope.bindingId}
         AND version=${target.credential_version} FOR SHARE`);
       if (!cred.rowCount) throw new ModelError("model_conflict");
+    }
+    if (operation === "change") {
+      await tx.execute(sql`DELETE FROM ledger_guide_consents WHERE workspace_id=${scope.workspaceId}
+        AND user_id=${scope.userId} AND model_id<>${choice.id}`);
     }
     const revision = operation === "continue" && choice.revision !== "initial"
       ? choice.revision : await writeSelection(tx, scope, dest, target);

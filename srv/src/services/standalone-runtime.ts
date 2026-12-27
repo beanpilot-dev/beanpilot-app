@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
+import { projectGuide, type GuideInfo } from "./ledger-guide-contract.js";
 import { config } from "../config.js";
 
 const digest = z.string().regex(/^sha256:[0-9a-f]{64}$/);
@@ -28,9 +29,10 @@ export function validStandaloneScopes(scopes: string[]): boolean {
     || (scopes.length === 2 && scopes[1] === "ledger:propose"));
 }
 
-export function standaloneTools(operations: McpReadOperation[], proposals: boolean): string[] {
+export function standaloneTools(operations: McpReadOperation[], proposals: boolean, guide?: GuideInfo): string[] {
   const tools: string[] = operations.map(op => mcpReadTools[op]);
   if (proposals) tools.push("prepare_change_set", "proposal_get", "operation_get");
+  if (proposals && guide) tools.push("prepare_guide_change");
   return tools;
 }
 
@@ -41,6 +43,7 @@ const responseSchema = z.object({
   preflight: z.object({ status: z.string() }).optional(),
   error: z.object({ code: z.string() }).optional(),
   capabilities: z.array(z.string()).optional(),
+  guide: z.unknown().optional(),
   review_diff: z.boolean().optional(),
   branch: z.string().optional(),
   head_sha: commit.optional(),
@@ -54,6 +57,7 @@ interface StandaloneCheck {
   binding?: DeploymentBinding;
   operations?: McpReadOperation[];
   proposals?: boolean;
+  guide?: GuideInfo;
   headSha?: string;
 }
 
@@ -63,7 +67,7 @@ export function sameBinding(left: DeploymentBinding, right: DeploymentBinding): 
 }
 
 export async function standaloneRequest(
-  userId: string, requestId: string, operation: McpReadOperation | "identify_binding" | "prepare_change_set" | "apply_sealed_plan",
+  userId: string, requestId: string, operation: McpReadOperation | "identify_binding" | "prepare_change_set" | "prepare_guide_change" | "apply_sealed_plan",
   binding?: DeploymentBinding, args?: Record<string, unknown>,
   approved?: { execution_id: string; expected_head_sha: string; sealed_action: Record<string, unknown> },
 ): Promise<Response> {
@@ -116,7 +120,7 @@ async function checkRuntime(
     }
     if (!binding || error || preflight?.status !== "CLEAN" || !capabilities?.includes("preflight")) return unavailable;
     return {
-      status: "ready", binding, headSha: result.data.head_sha,
+      status: "ready", binding, headSha: result.data.head_sha, guide: projectGuide(result.data.guide),
       operations: readOperations.filter(operation => capabilities.includes(operation)),
       proposals: result.data.review_diff === true && capabilities.includes("prepare_change_set")
         && capabilities.includes("apply_sealed_plan"),
@@ -134,7 +138,7 @@ export async function inspectStandaloneLedger(userId: string, requestId: string,
   const check = await checkRuntime(userId, requestId, binding);
   if (check.status !== "ready") return { status: check.status } as const;
   if (!check.operations || !check.headSha) return { status: "runtime_unavailable" } as const;
-  return { status: "ready", operations: check.operations, proposals: check.proposals === true, headSha: check.headSha } as const;
+  return { status: "ready", operations: check.operations, proposals: check.proposals === true, headSha: check.headSha, guide: check.guide } as const;
 }
 
 const readSchema = z.object({

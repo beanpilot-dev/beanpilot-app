@@ -131,12 +131,48 @@ try {
   assert.equal(mcp.statusCode, 200);
   const mcpBody = mcp.headers['content-type']?.includes('text/event-stream') ? JSON.parse(mcp.body.split('\n').find((line: string) => line.startsWith('data: '))!.slice(6)) : mcp.json();
   assert.ok(mcpBody.result.tools.length > 0);
+  step = 'hosted memory proposals';
+  assert(mcpBody.result.tools.some((tool: { name: string }) => tool.name === 'prepare_guide_change'));
+  await pool.query("INSERT INTO workspace_members (id,workspace_id,user_id,role) VALUES ('member','workspace',$1,'owner')", [owner.userId]);
+  const { ProposalLifecycleService } = await import('../src/services/mcp-proposals.js');
+  const { issueMcpDeveloperToken, revokeMcpDeveloperToken } = await import('../src/db/mcp-connections.js');
+  const developer = await issueMcpDeveloperToken('fixture', ['ledger:read', 'ledger:propose'], new Date(Date.now() + 120_000));
+  const service = new ProposalLifecycleService({ encryptionKey: randomBytes(32),
+    dispatch: async () => ({ outcome: 'succeeded', receipt: { status: 'published', commit_sha: 'b'.repeat(40) } }) });
+  const guideProposal = (issuerId: string) => service.prepare({
+    ownerUserId: owner.userId, connectionId: 'fixture', workspaceId: 'workspace', repositoryId: 'repository',
+    branch: 'main', configRevision: 'fixture', issuerId, actionType: 'guide_change', schemaVersion: 'ledger.v1',
+    baseHeadSha: 'a'.repeat(40), canonicalAction: { action_type: 'guide_change', content: 'private-guide' },
+    exactReview: { diff: 'private-guide' }, expiresAt: new Date(Date.now() + 120_000),
+  });
+  const devPreview = await guideProposal(developer.id);
+  assert.equal((await service.get(owner.userId, devPreview.proposal.id)).review?.diff, 'private-guide');
+  await revokeMcpDeveloperToken(developer.id, 'fixture');
+  assert.equal((await service.get(owner.userId, devPreview.proposal.id)).review, null);
+  const issuer = JSON.stringify({ clientId: credentials.client_id,
+    generation: claims['https://beanpilot.dev/mcp_token_generation'], issuedAt: claims.iat });
+  const oauthPreview = await guideProposal(issuer);
+  const oauthRevoked = await guideProposal(issuer);
+  const sessionId = (await auth.api.getSession({ headers }))!.session.id;
+  await pool.query("INSERT INTO ledger_guide_consents VALUES ('workspace',$1,'binding','model','digest')", [owner.userId]);
+  const decision = await service.approve({ ownerUserId: owner.userId, proposalId: oauthPreview.proposal.id,
+    idempotencyKey: 'fixture-decision-id', requestId: 'fixture-request', sessionId });
+  assert.equal(decision.operation.status, 'succeeded');
+  assert.equal((await pool.query('SELECT 1 FROM ledger_guide_consents')).rowCount, 0);
+  const guideRows = await pool.query("SELECT * FROM mcp_proposals WHERE action_type='guide_change'");
+  assert.equal(guideRows.rowCount, 3);
+  assert(guideRows.rows.every(row => row.encrypted_payload === null && row.payload_storage === 'memory'));
+  assert(!JSON.stringify(guideRows.rows).includes('private-guide'));
+
   step = 'rotation';
   const replacement = await management.changeOAuthClient('fixture', owner.userId, credentials.client_id, headers, 'rotate');
+  await assert.rejects(() => service.get(owner.userId, oauthRevoked.proposal.id));
+  await assert.rejects(() => guideProposal(issuer));
   assert.ok('client_secret' in replacement && replacement.client_secret && replacement.client_secret !== credentials.client_secret);
   assert.equal(await management.isOAuthClientActive(credentials.client_id, owner.userId, resource, claims.iat, claims['https://beanpilot.dev/mcp_token_generation']), false);
   assert.equal((await app.inject({ method: 'POST', url: '/mcp/c/fixture', headers: mcpHeaders, payload: mcpPayload })).statusCode, 401);
   step = 'replacement_secret_exchange';
+  assert.equal((await service.get(owner.userId, oauthRevoked.proposal.id)).review, null);
   assert.ok('client_secret' in replacement && typeof replacement.client_secret === 'string');
   const renewQuery = new URLSearchParams(query); renewQuery.set('prompt', 'consent');
   const renewAuth = await app.inject({ method: 'GET', url: `/api/auth/oauth2/authorize?${renewQuery}`, headers: { cookie: owner.cookie, accept: 'application/json' } });

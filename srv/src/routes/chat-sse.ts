@@ -424,6 +424,7 @@ export function safeAgentCode(code: string | undefined): string {
 
 export function safeAgentMessage(code: string): string {
   if (code === "AGENT_USAGE_LIMIT") return "Request limit reached. Try a smaller task.";
+  if (code === "MODEL_GUIDE_CONFLICT") return "Ledger memory changed. Refresh before sending again.";
   if (code === "MODEL_AUTH_FAILED") return "The model provider rejected the credential. Check Models & keys.";
   if (code === "MODEL_RATE_LIMITED") return "Check your provider quota or try again later.";
   if (code === "MODEL_UNAVAILABLE") return "The selected model is unavailable. Check Models & keys.";

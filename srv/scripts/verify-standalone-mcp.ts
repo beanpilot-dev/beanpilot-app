@@ -75,6 +75,9 @@ try {
   let onQuery: (() => Promise<void>) | undefined;
   let onPreflight: (() => Promise<void>) | undefined;
   let reviewDiff = false;
+  let guideEnabled = false;
+  const privateRule = "guide-only-fixture";
+  let guideDigest = "d".repeat(64);
   let outcome = "ok";
   const applies: string[] = [];
   const patch = "diff --git a/file b/file\n@@ -1 +1 @@\n-before\n+review-only\n";
@@ -101,10 +104,35 @@ try {
       if (input.operation === "identify_binding" ? input.binding !== undefined : JSON.stringify(input.binding) !== JSON.stringify(initial)) {
         invalid.push("binding assertion");
       }
-      const result = { ...snapshot, binding, preflight: { status: "CLEAN" }, capabilities, internal: "sensitive-fixture",
+      const result = { ...snapshot, binding,
+        ...(guideEnabled && input.operation === "preflight" && { guide: {
+          version: 1, state: "available", digest: guideDigest, text: privateRule, ...canary,
+        } }), preflight: { status: "CLEAN" }, capabilities, internal: "sensitive-fixture",
         ...(reviewDiff && input.operation === "preflight" && { review_diff: true }) };
       if (input.operation === "preflight" && onPreflight) await onPreflight();
       return Response.json(result);
+    }
+    if (input.operation === "prepare_guide_change") {
+      const { expected_head_sha, ...edit } = input.arguments;
+      if (expected_head_sha !== head || !guideEnabled || JSON.stringify(input.binding) !== JSON.stringify(initial)) {
+        invalid.push("invalid guide prepare");
+      }
+      const target_file = "data/agent_inc/LEDGER.md";
+      const digests = { old_digest: guideDigest, new_digest: (edit.action === "add" ? "e" : "d").repeat(64) };
+      const review = {
+        title: "Ledger memory", owner: userId, branch: binding.branch, base_head_sha: head, diff: patch,
+        guide: { ...edit, ...digests, created: false, deleted: false },
+        target_files: [target_file], validation: { status: "CLEAN" }, operations: [{ kind: "guide_change" }],
+      };
+      return Response.json({ ...snapshot, status: "approval_required", review, base_head_sha: head, action: {
+        action_type: "guide_change", schema_version: 1, runtime_seal: "hmac-sha256:" + "1".repeat(64),
+        digest: "fixture", signature: "fixture", expires_at: new Date(Date.now() + 120_000).toISOString(),
+        display: { kind: "guide_change_preview", review },
+        execution_spec: {
+          runtime_binding: { owner: userId, deployment: initial, branch: binding.branch, base_head_sha: head },
+          mutation_plan: { kind: "guide_change", target_file, ...edit, ...digests },
+        },
+      } });
     }
     if (input.operation === "prepare_change_set") {
       if (outcome === "invalid") return Response.json({
@@ -530,6 +558,58 @@ try {
     const rows = (await db.query(`SELECT * FROM ${table}`)).rows;
     assert(rows.length && !/sensitive-fixture|review-only|runtime_seal|canonical_action/.test(JSON.stringify(rows)));
   }
+  step = "guide capability, opt-in and revision checks";
+  outcome = "ok";
+  const add = { action: "add", after: privateRule, expected_head_sha: head };
+  assert.equal(await attempt("prepare_guide_change", add), null);
+  assert.equal(await attempt("prepare_change_set", { ...proposalArgs, expected_head_sha: head }), null);
+  guideEnabled = true;
+  const withGuide = (await rpc(reviewed.token, "tools/list")).json().result.tools;
+  assert(withGuide.some((tool: { name: string }) => tool.name === "prepare_guide_change"));
+  assert((await get("/mcp/ledger")).json().capabilities.tools.includes("prepare_guide_change"));
+  assert.deepEqual((await attempt("ledger_status", {})).guide, { version: 1, state: "available", digest: guideDigest });
+  assert.equal((await attempt("ledger_status", { include_guide: true }, first.token)).guide.text, privateRule);
+  assert.equal(await attempt("ledger_status", { include_guide: true, path: "other" }), null);
+  assert.equal(await attempt("prepare_guide_change", add, first.token), null);
+  for (const invalidAdd of [{ ...add, expected_head_sha: "b".repeat(40) }, { ...add, path: "other" }, { ...add, before: privateRule }]) {
+    assert.equal(await attempt("prepare_guide_change", invalidAdd), null);
+  }
+  assert.equal(await attempt("prepare_change_set", { ...proposalArgs, expected_head_sha: "b".repeat(40) }), null);
+  const transaction = await attempt("prepare_change_set", { ...proposalArgs, expected_head_sha: head });
+  assert.equal(transaction.status, "approval_required");
+  assert.equal((await post("/mcp/proposals/" + transaction.proposal.id + "/reject")).statusCode, 200);
+
+  step = "guide browser approval and separately approved undo";
+  const guideResult = await attempt("prepare_guide_change", add);
+  assert.equal(guideResult?.status, "approval_required");
+  const guidePath = "/mcp/proposals/" + guideResult.proposal.id;
+  const guideSummary = await attempt("proposal_get", { proposal_id: guideResult.proposal.id });
+  assert(!JSON.stringify([guideResult, guideSummary]).includes(privateRule));
+  const preview = (await get(guidePath)).json().proposal;
+  assert.equal(preview.action_type, "guide_change");
+  assert.equal(preview.review.guide.after, privateRule);
+  assert.equal(preview.review.diff, patch);
+  assert.equal((await post(guidePath + "/undo")).statusCode, 409);
+  const appliedBefore = applies.length;
+  const publication = await post(guidePath + "/approve");
+  assert.equal(publication.json().operation.status, "succeeded");
+  assert.equal(applies.length, appliedBefore + 1);
+  assert(!publication.body.includes(privateRule));
+  head = "c".repeat(40);
+  guideDigest = "e".repeat(64);
+  assert.equal((await post(guidePath + "/undo", { after: "wrong" })).statusCode, 400);
+  const undone = await post(guidePath + "/undo");
+  assert.equal(undone.statusCode, 200);
+  assert.equal(undone.json().proposal.review.guide.action, "remove");
+  assert.equal(undone.json().proposal.review.guide.before, privateRule);
+  assert.equal(applies.length, appliedBefore + 1);
+  assert.equal((await post("/mcp/proposals/" + undone.json().proposal.id + "/reject")).statusCode, 200);
+  assert.equal((await post(guidePath + "/undo")).statusCode, 409);
+  const stored = await db.query("SELECT * FROM mcp_proposals WHERE action_type='guide_change'");
+  assert.equal(stored.rowCount, 2);
+  assert(!JSON.stringify(stored.rows).includes(privateRule));
+  assert(stored.rows.every(row => row.encrypted_payload === null && row.payload_storage === "memory"));
+  guideEnabled = false;
   reviewDiff = false;
 
   step = "binding drift";

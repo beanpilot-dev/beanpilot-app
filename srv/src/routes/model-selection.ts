@@ -7,6 +7,8 @@ import { requireAuth } from "../middleware/auth.js";
 import { rateLimit } from "../middleware/rate-limit.js";
 import { choiceInput, modelScope, selectionState, selectModel } from "../services/model-policy.js";
 import { ModelError, modelStatus } from "../services/personal-vault.js";
+import { guidePanel, preferences, updateGuideConsent } from "../services/guide-consent.js";
+import { decideGuide, reviewDecision } from "../services/guide-reviews.js";
 
 const conversation = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/);
 const switchBody = choiceInput.extend({ conversation_id: conversation, confirm: z.literal(true) });
@@ -29,6 +31,18 @@ export default async function modelSelectionRoutes(app: FastifyInstance) {
     const scope = await modelScope(request.user!.id);
     const { response } = await selectionState(scope, query.conversation_id);
     return { ...response, csrf_token: browserCsrfToken(request, reply) };
+  });
+  app.get("/models/guide", { preHandler: rateLimit("authenticatedUser") }, async (request, reply) => {
+    const query = z.strictObject({ conversation_id: conversation.optional() }).parse(request.query);
+    const panel = await guidePanel(request.user!.id, getOrCreateRequestId(request, reply), query.conversation_id);
+    return { ...panel, csrf_token: browserCsrfToken(request, reply) };
+  });
+  app.post("/models/guide", { bodyLimit: 1024, preHandler: rateLimit("auth") }, async (request, reply) => {
+    await updateGuideConsent(request.user!.id, getOrCreateRequestId(request, reply), preferences.parse(request.body));
+    return { ok: true };
+  });
+  app.post("/models/guide/review", { bodyLimit: 1024, preHandler: rateLimit("authenticatedUser") }, async (request, reply) => {
+    return decideGuide(request.user!.id, getOrCreateRequestId(request, reply), reviewDecision.parse(request.body));
   });
   for (const action of ["default", "switch"]) {
     app.post("/models/" + action, { bodyLimit: 1024, preHandler: rateLimit("auth") }, async (request, reply) => {

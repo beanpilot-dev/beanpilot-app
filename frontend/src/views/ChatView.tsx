@@ -1,3 +1,7 @@
+import { useLedgerGuide } from '../hooks/useLedgerGuide'
+import { BuiltinGuideControl } from '../components/GuideScope'
+import { useChatGuideReview } from '../hooks/useChatGuideReview'
+import { ChatGuideReview } from '../components/GuideReviewCard'
 import { BarChart2, PanelRightClose, PanelRightOpen } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import type { Conversation } from '../api/contracts/chat'
@@ -11,7 +15,7 @@ import { TimelineEntry } from '../components/TimelineEntry'
 import { useChat } from '../hooks/useChat'
 import type { ChatDrafts } from '../hooks/useChatDrafts'
 import { t } from '../i18n'
-import { isOwnerRuntime } from '../runtime'
+import { isGuest, isOwnerRuntime } from '../runtime'
 
 interface Props {
   canSend: boolean
@@ -53,6 +57,13 @@ export function ChatView({
   const models = useModels(hasModelSettings && visible, conversationId)
   const [fault, setFault] = useState('')
   const choice = modelSelection(models.settings, conversationId)
+  const unrestricted = !conversation?.account_whitelist?.length && !isGuest()
+  const guide = useLedgerGuide(
+    unrestricted && visible && (authorized || canApprove) && (!hasModelSettings || !!models.settings || !!models.error),
+    conversationId, hasModelSettings ? choice?.id ?? null : undefined,
+  )
+  const review = useChatGuideReview(unrestricted, conversationId, guide)
+  const submittedId = useRef<string | null>(null)
   const canSend = authorized && (!hasModelSettings || (!!choice && !fault))
   const submitted = useRef<ReturnType<ChatDrafts['read']>>()
   useEffect(() => { if (!visible) setFault('') }, [visible])
@@ -69,15 +80,22 @@ export function ChatView({
   } = useChat(conversationId, {
     canSend,
     modelChoice: choice,
+    guideClient: guide.client,
+    onGuideConflict: guide.invalidate,
+    onGuideReview: review.receive,
     onModelError: setFault,
     onRejected() {
-      const current = drafts.read(conversationId)
+      const current = drafts.read(submittedId.current)
       if (submitted.current && !current.text && !current.pendingFiles.length && !current.uploading) {
-        drafts.update(conversationId, submitted.current)
+        drafts.update(submittedId.current, submitted.current)
       }
     },
     onConversationCreated(created) {
-      if (conversationId === null) drafts.assignConversation(created.id)
+      if (conversationId === null) {
+        submittedId.current = created.id
+        drafts.assignConversation(created.id)
+        guide.assignConversation(created.id)
+      }
       onConversationCreated?.(created)
     },
     onConversationUpdated,
@@ -136,7 +154,7 @@ export function ChatView({
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages])
+  }, [messages, review.event])
 
   useEffect(() => {
     const timeline = timelineRef.current
@@ -196,13 +214,21 @@ export function ChatView({
                 <TimelineEntry key={msg.id} message={msg} />
               ))}
 
+              <ChatGuideReview state={review} data={guide.data} canShare={!!guide.client} canApprove={canApprove} busy={isStreaming || guide.saving} />
               <div ref={bottomRef} />
             </div>
           </div>
 
           <div className="review-workspace__composer">
-            {hasModelSettings && <ModelControls settings={models.settings} conversationId={conversationId}
-              error={fault || models.error} attachments={enableChatAttachments} busy={isStreaming}
+            {guide.unavailable && <div role="status" className="model-controls__warning">
+              {t('guide.offline')} <button className="model-link" type="button" onClick={guide.refresh}>{t('model.refresh')}</button>
+            </div>}
+            {guide.conflict && <div role="alert" className="model-controls__warning">
+              {t('guide.conflict')} <button className="model-link" type="button" onClick={guide.dismissConflict}>{t('nav.close')}</button>
+            </div>}
+            {!hasModelSettings && <BuiltinGuideControl guide={guide} busy={isStreaming} />}
+            {hasModelSettings && <ModelControls key={conversationId} guide={guide} settings={models.settings} conversationId={conversationId}
+              error={fault || models.error} attachments={enableChatAttachments} busy={isStreaming || review.working}
               onManage={onManageModels} onRefresh={() => {
                 setFault('')
                 models.refresh()
@@ -214,7 +240,9 @@ export function ChatView({
               conversationId={conversationId}
               mode={inputMode}
               onSend={(text, files) => {
-                if (choice) submitted.current = drafts.read(conversationId)
+                review.clear()
+                submittedId.current = conversationId
+                if (choice || guide.client) submitted.current = drafts.read(conversationId)
                 sendMessage(text, files)
               }}
               onCommit={commit}
@@ -223,7 +251,9 @@ export function ChatView({
               onPrepare={triggerCacheWarmup}
               pendingProposalCount={pendingProposalCount}
               pendingProposalActionType={pendingProposalActionType}
-              disabled={isStreaming || Boolean(models.settings?.publication_pending) || (hasPendingProposal && !canApprove)}
+              disabled={isStreaming || guide.saving || review.working || (!hasPendingProposal && guide.loading)
+                || (review.event?.status === 'pending' && !!guide.data?.csrf_token && !hasPendingProposal)
+                || Boolean(models.settings?.publication_pending) || (hasPendingProposal && !canApprove)}
               enableAttachments={enableChatAttachments}
               textOnlyAttachments={models.settings?.selected?.source === 'personal'}
             />

@@ -131,3 +131,12 @@ export async function checkMcpConnection(id: string, csrf: string): Promise<{ re
     method: 'POST', credentials: 'include', headers: { 'X-CSRF-Token': csrf },
   }))
 }
+
+export async function undoMcpGuide(id: string, csrfToken: string): Promise<{ proposal: McpProposalReview }> {
+  const response = await apiFetch(`${BASE}/mcp/proposals/${encodeURIComponent(id)}/undo`, {
+    method: 'POST', credentials: 'include', redirect: 'error', cache: 'no-store',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
+    body: JSON.stringify({}),
+  })
+  return parseJsonResponse(response)
+}

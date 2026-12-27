@@ -1,10 +1,11 @@
+import { asGuideChange, type GuideClient, type GuideReview } from '../api/guide'
 import type { Message } from './chat-state'
 export type { Message } from './chat-state'
 import { type SetStateAction, useCallback, useEffect, useRef, useState } from 'react'
 import { useChatHydration } from './useChatHydration'
 import type { ChatChunk, Conversation, PendingActionResolutionResponse } from '../api/contracts/chat'
 import { confirmPendingAction, confirmWorkflowPendingActions, discardPendingAction, discardWorkflowPendingActions, requestPendingActionChanges, requestWorkflowPendingActionChanges } from '../api/pending-actions'
-import { modelError, modelFailure, type ModelSelection } from '../api/models'
+import { ModelError, modelError, modelFailure, type ModelSelection } from '../api/models'
 import { streamChat } from '../api/chat'
 import { triggerCacheWarmup } from '../api/cache-warmup'
 import {
@@ -31,6 +32,9 @@ import { chatStreamUpdate, updateChatMessage } from './chat-stream-updates'
 interface UseChatOptions {
   canSend?: boolean
   modelChoice?: ModelSelection
+  guideClient?: GuideClient
+  onGuideReview?: (id: string | null, review: GuideReview | 'unchanged' | 'unknown') => void
+  onGuideConflict?: () => void
   onModelError?: (message: string) => void
   onRejected?: () => void
   onConversationCreated?: (conversation: Conversation) => void
@@ -188,6 +192,13 @@ export function useChat(conversationId: string | null, options: UseChatOptions =
       let recoveryRequestId: string | undefined = clientRequestId
       const buffer = createChatStreamBuffer((chunk) => {
         if (!ownsActiveStream()) return
+        // Guide previews have their own lifetime. They must never enter chat caches.
+        if (chunk.type === 'guide_review' || chunk.type === 'guide_unchanged') {
+          const guide = asGuideChange(chunk.guide)
+          options.onGuideReview?.(activeConversationIdRef.current, chunk.type === 'guide_unchanged' ? 'unchanged'
+            : guide && chunk.review_id ? { review_id: chunk.review_id, guide, diff: typeof chunk.diff === 'string' ? chunk.diff : undefined } : 'unknown')
+          return
+        }
         if (chunk.type === 'conversation_created' && chunk.conversation) {
           preserveMessagesForCreatedId.current = chunk.conversation.id
           setActiveConversationId(chunk.conversation.id)
@@ -275,6 +286,12 @@ export function useChat(conversationId: string | null, options: UseChatOptions =
         (chunk: ChatChunk) => {
           if (!ownsActiveStream()) return
           const code = chunk.code ?? 'UNKNOWN'
+          if (code.toLowerCase() === 'model_guide_conflict') {
+            options.onGuideConflict?.()
+            options.onRejected?.()
+            fail(modelError(code))
+            return
+          }
           if (options.modelChoice && (code.startsWith('MODEL_') || code.startsWith('model_'))) {
             const description = modelError(code)
             options.onModelError?.(description)
@@ -286,15 +303,18 @@ export function useChat(conversationId: string | null, options: UseChatOptions =
         endStream,
         (err, streamStarted) => {
           if (!ownsActiveStream()) return
-          if (options.modelChoice) {
-            options.onModelError?.(modelFailure(err))
+          if (err instanceof ModelError && err.code?.toLowerCase() === 'model_guide_conflict') {
+            options.onGuideConflict?.()
+            options.onRejected?.()
+          } else if (options.modelChoice || options.guideClient) {
+            if (options.modelChoice) options.onModelError?.(modelFailure(err))
             if (!streamStarted) options.onRejected?.()
           }
           if (streamStarted && activeStreamRef.current?.convId) {
             endStream()
             return
           }
-          fail(options.modelChoice ? modelFailure(err) : t('error.agent', { message: err.message }))
+          fail(options.modelChoice || options.guideClient ? modelFailure(err) : t('error.agent', { message: err.message }))
           setIsStreaming(false)
           const convId = activeStreamRef.current?.convId
           if (convId) clearPendingRequest(convId, clientRequestId)
@@ -302,12 +322,13 @@ export function useChat(conversationId: string | null, options: UseChatOptions =
           activeStreamRef.current = null
         },
         options.modelChoice,
+        options.guideClient,
       )
 
       // An abort closes the client transport. The server can still be running.
       ctrl.signal.addEventListener('abort', endStream, { once: true })
     },
-    [activeConversationId, hydrateFromServer, isStreaming, setMessages, options.modelChoice, options.onModelError, options.onRejected],
+    [activeConversationId, hydrateFromServer, isStreaming, setMessages, options.modelChoice, options.onModelError, options.onRejected, options.guideClient, options.onGuideReview, options.onGuideConflict],
   )
 
   const resolvePendingAction = useCallback(async (

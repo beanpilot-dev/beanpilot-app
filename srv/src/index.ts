@@ -88,8 +88,8 @@ if (!config.demo) {
       OR EXISTS (SELECT FROM personal_model_credentials)
       OR EXISTS (SELECT FROM conversations WHERE standalone_binding_id IS NOT NULL)`)).rowCount);
 }
+if (!config.demo) await sweepStandaloneProposals(true);
 if (config.standalone) {
-  await sweepStandaloneProposals(true);
   const { recoverStandaloneChat } = await import("./services/pending-action-history.js");
   await recoverStandaloneChat();
 }

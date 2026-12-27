@@ -44,13 +44,13 @@ const previewSchema = z.object({
 const inputFailure = z.object({
   status: z.literal("error"),
   error: z.object({
-    code: z.enum(["INVALID_ARGUMENTS", "UNSUPPORTED_CHANGE", "VALIDATION_FAILED", "PREPARATION_FAILED"]),
+    code: z.enum(["CONCURRENT_REVISION", "INVALID_ARGUMENTS", "UNSUPPORTED_CHANGE", "VALIDATION_FAILED", "PREPARATION_FAILED"]),
     details: z.object({ operation_index: z.number().int().min(0).max(24).optional() }).optional(),
   }),
 });
 
 export async function prepareStandaloneLedger(
-  userId: string, requestId: string, binding: DeploymentBinding, args: { operations: unknown[] },
+  userId: string, requestId: string, binding: DeploymentBinding, args: { operations: unknown[]; expected_head_sha?: string },
 ) {
   const response = await standaloneRequest(userId, requestId, "prepare_change_set", binding, args);
   const body: unknown = await response.json();
@@ -60,7 +60,7 @@ export async function prepareStandaloneLedger(
   const parsed = previewSchema.safeParse(body);
   if (!parsed.success) return null;
   const { action, review, branch, head_sha: baseHeadSha, base_head_sha } = parsed.data;
-  if (baseHeadSha !== base_head_sha || branch !== binding.branch
+  if ((args.expected_head_sha && args.expected_head_sha !== baseHeadSha) || baseHeadSha !== base_head_sha || branch !== binding.branch
     || !isDeepStrictEqual(action.display.review, review)
     || !isDeepStrictEqual(action.execution_spec.runtime_binding, {
       owner: userId, deployment: binding, base_head_sha, branch,

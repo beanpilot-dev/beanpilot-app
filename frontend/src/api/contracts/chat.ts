@@ -139,7 +139,10 @@ export interface ChatChunk {
   is_task_complete: boolean
   require_user_input: boolean
   content: string
-  type?: 'error' | 'fatal' | 'history_snapshot' | 'conversation_created' | 'conversation_title_updated' | 'activity' | 'run_status' | 'processing_state' | 'approval_required' | 'awaiting_approval' | 'pending_action'
+  review_id?: string
+  guide?: unknown
+  diff?: string
+  type?: 'guide_review' | 'guide_unchanged' | 'error' | 'fatal' | 'history_snapshot' | 'conversation_created' | 'conversation_title_updated' | 'activity' | 'run_status' | 'processing_state' | 'approval_required' | 'awaiting_approval' | 'pending_action'
   messages?: PersistedHistoryMessage[]
   structured_messages?: StructuredConversationMessage[]
   agent_runs?: AgentRunSummary[]

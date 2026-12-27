@@ -1,3 +1,4 @@
+import { guideCsrf, type GuideClient } from './guide'
 import { ModelError, type ModelSelection } from './models'
 import type { ChatChunk } from './contracts/chat'
 import { apiFetch, BASE, readErrorDetail } from './http'
@@ -12,13 +13,14 @@ export function streamChat(
   onDone: () => void,
   onError: (err: Error, streamStarted: boolean) => void,
   choice?: ModelSelection,
+  guide?: GuideClient,
 ): AbortController {
   const ctrl = new AbortController()
   let streamStarted = false
 
   apiFetch(`${BASE}/chat`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...(guide && { 'X-CSRF-Token': guideCsrf(guide.csrf) }) },
     body: JSON.stringify({
       message,
       context_id: contextId || undefined,
@@ -26,13 +28,15 @@ export function streamChat(
       client_request_id: clientRequestId,
       history_mode: 'incremental',
       model_choice: choice,
+      guide_client: guide ? true : undefined,
+      guide_consent: guide?.consent,
     }),
     signal: ctrl.signal,
     credentials: 'include',
   })
     .then(async (res) => {
       if (!res.ok || !res.body) {
-        if (choice) throw new ModelError((await res.json().catch(() => null))?.code)
+        if (choice || guide) throw new ModelError((await res.json().catch(() => null))?.code)
         const detail = await readErrorDetail(res)
         throw new Error(detail)
       }
@@ -64,7 +68,7 @@ export function streamChat(
           } catch { /* skip malformed */ }
         }
       }
-      if (choice) throw new ModelError('model_unavailable')
+      if (choice || guide) throw new ModelError('model_unavailable')
       onDone()
     })
     .catch((err) => { if (!ctrl.signal.aborted) onError(err, streamStarted) })

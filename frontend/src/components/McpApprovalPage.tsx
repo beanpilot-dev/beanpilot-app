@@ -1,8 +1,10 @@
+import { GuideReviewCard } from './GuideReviewCard'
+import { asGuideChange } from '../api/guide'
 import { Brand } from './Brand'
 import { useEffect, useState } from 'react'
 import { CheckCircle2, Clock, FileText } from 'lucide-react'
 import { ApiResponseError } from '../api/http'
-import { approveMcpProposal, getMcpProposal, rejectMcpProposal } from '../api/mcp'
+import { approveMcpProposal, getMcpProposal, rejectMcpProposal, undoMcpGuide } from '../api/mcp'
 import type { McpProposalReview } from '../api/contracts/mcp'
 import { t } from '../i18n'
 import { asRecord, failureState, operationTitle, proposalCopy, proposalState, reviewOperations, reviewValue } from './mcp-approval-review'
@@ -44,6 +46,7 @@ function requestFailure(reason: unknown): string | null {
 export function McpApprovalPage({ proposalId }: { proposalId: string }) {
   const [proposal, setProposal] = useState<McpProposalReview | null>(null)
   const [csrfToken, setCsrfToken] = useState('')
+  const [undoable, setUndoable] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [loadState, setLoadState] = useState<string | null>(null)
@@ -87,18 +90,33 @@ export function McpApprovalPage({ proposalId }: { proposalId: string }) {
     return () => { cancelled = true; window.clearTimeout(timer) }
   }, [proposal, proposalId, busy])
   const state = proposal ? proposalState(proposal) : loadState
-  const copy = state ? proposalCopy(state) : null
+  const memory = proposal?.action_type === 'guide_change'
+  const change = memory && asGuideChange(proposal?.review?.guide)
+  const copy = memory && state === 'active' ? { title: t('guide.review'), body: t('guide.reviewBody') }
+    : state ? proposalCopy(state) : null
   const operations = reviewOperations(proposal?.review ?? null)
   const diff = proposal?.review?.diff
   const sha = proposal?.operation?.receipt?.commit_sha
   const validated = asRecord(proposal?.review?.validation)?.status === 'validated'
   const files = Array.isArray(proposal?.review?.target_files) ? proposal.review.target_files.filter((file): file is string => typeof file === 'string') : []
+  const undo = async () => {
+    if (!proposal || !csrfToken || busy || !undoable || state !== 'succeeded') return
+    setBusy(true)
+    setUndoable(false)
+    try {
+      const result = await undoMcpGuide(proposal.id, csrfToken)
+      if (!/^[a-zA-Z0-9_-]+$/.test(result.proposal.id)) throw new Error()
+      window.location.assign('/approve/' + result.proposal.id)
+    } catch { setError(t('guide.undoError')) }
+    finally { setBusy(false) }
+  }
   const resolve = async (kind: 'approve' | 'reject') => {
     if (!proposal || !csrfToken || busy || proposalState(proposal) !== 'active') return
     setBusy(true); setError(null)
     try {
       const result = kind === 'approve' ? await approveMcpProposal(proposal.id, csrfToken) : await rejectMcpProposal(proposal.id, csrfToken)
       setLoadState(null)
+      setUndoable(kind === 'approve' && !!change && change.action !== 'clear')
       setProposal(result.proposal)
     } catch (reason) {
       // A lost response may follow a successful publish. Only retry the status read.
@@ -121,18 +139,28 @@ export function McpApprovalPage({ proposalId }: { proposalId: string }) {
           <p className="mcp-review__receipt"><CheckCircle2 size={16} aria-hidden="true" />
             {t('mcpApproval.commit')} <code>{sha}</code>
           </p>}
-        {proposal.review && <div className="mcp-review__section-heading"><h2>{t('mcpApproval.changes')} <span>{operations.length || '—'}</span></h2>
+        {memory && state === 'succeeded' && undoable &&
+          <button type="button" className="workspace-button" disabled={busy || !csrfToken} onClick={() => void undo()}>
+            {t('guide.undo')}
+          </button>}
+        {memory && state === 'active' && (change && typeof diff === 'string' && diff
+          ? <GuideReviewCard change={change} busy={busy || !csrfToken} canApprove={asRecord(proposal.review?.validation)?.status === 'CLEAN'}
+              onDecide={approve => void resolve(approve ? 'approve' : 'reject')}>
+              <details className="guide-diff" open={change.action === 'clear'}><summary>{t('mcpApproval.fullDiff')}</summary><LedgerDiff diff={diff} /></details>
+            </GuideReviewCard>
+          : <p role="alert">{t('mcpApproval.noReview')}</p>)}
+        {!memory && proposal.review && <div className="mcp-review__section-heading"><h2>{t('mcpApproval.changes')} <span>{operations.length || '—'}</span></h2>
           <span className={`mcp-review__validation${validated ? ' mcp-review__validation--passed' : ''}`}>{validated ? <CheckCircle2 size={15} aria-hidden="true" /> : <Clock size={15} aria-hidden="true" />}{validated ? t('mcpApproval.validated') : t('mcpApproval.validationUnknown')}</span>
         </div>}
-        {operations.length ? operations.map((operation, index) => <OperationReview key={index} operation={operation} />) : <p>{t('mcpApproval.noReview')}</p>}
-        {typeof diff === 'string' && diff && Array.isArray(proposal.review?.operations) && <LedgerDiff diff={diff} />}
+        {!memory && (operations.length ? operations.map((operation, index) => <OperationReview key={index} operation={operation} />) : <p>{t('mcpApproval.noReview')}</p>)}
+        {!memory && typeof diff === 'string' && diff && Array.isArray(proposal.review?.operations) && <LedgerDiff diff={diff} />}
         <details className="mcp-review__details"><summary>{t('mcpApproval.details')}</summary><dl>
           <div><dt>{t('mcpApproval.branch')}</dt><dd>{proposal.target.branch}</dd></div>
           <div><dt>{t('mcpApproval.revision')}</dt><dd><code>{proposal.target.base_head_sha}</code></dd></div>
           <div><dt>{t('mcpApproval.expires')}</dt><dd>{new Date(proposal.expires_at).toLocaleString()}</dd></div>
           {files.length > 0 && <div><dt>{t('mcpApproval.files')}</dt><dd>{files.map((file) => <code key={file}>{file}<br /></code>)}</dd></div>}
         </dl></details>
-        {state === 'active' && <><div className="mcp-review__actions">
+        {!memory && state === 'active' && <><div className="mcp-review__actions">
           <button className="workspace-button workspace-button--primary" disabled={busy || !csrfToken || !operations.length} onClick={() => void resolve('approve')}>{busy ? t('auth.pleaseWait') : t('mcpApproval.approve')}</button>
           <button className="workspace-button" disabled={busy || !csrfToken} onClick={() => void resolve('reject')}>{t('mcpApproval.reject')}</button>
         </div><p className="mcp-review__note">{t('mcpApproval.applyNote')}</p></>}

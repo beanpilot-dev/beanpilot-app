@@ -90,7 +90,7 @@ the loopback port, preserve Host including any public port, and overwrite
 `X-Forwarded-Proto` with `https`. Keep credentials and URLs out of proxy logs.
 
 Build from this checkout and Agent Core commit
-`a3c22b7f7d98b8a60bafb6feb9234e36291f100d`. **Before that commit is available
+`fcb288a51b6db35ed558cd215922a7d794b0c157`. **Before that commit is available
 upstream**, supply a separate local Git clone containing it. Once published,
 omit the export to fetch that exact commit from the public repository.
 The build uses `git archive` and ignores uncommitted Core files. Building
@@ -174,6 +174,23 @@ retiring them permanently.
    published receipt SHA with Git history. The client can retrieve it with
    `proposal_get` followed by `operation_get` on the same connection.
 
+## Remember a bookkeeping preference
+
+Ask your assistant to remember a convention such as “Record fuel separately
+and exclude it from the monthly summary.” A connected client calls
+`ledger_status` with `include_guide` set to true to read current preferences.
+For changes it needs both scopes above and calls `prepare_guide_change` with
+the latest `expected_head_sha`. Check the browser diff and approve it.
+Ask a new client to read the preferences again. An ordinary status call
+omits the text.
+
+The first approval creates a managed `LEDGER.md` in the configured write
+directory. Collaborators and MCP readers can read it. Never store secrets
+or statement details there. In chat, choose whether to share it with the
+selected model in the send scope. Turning this off does not revoke MCP
+access or erase earlier messages and Git history. An immediate undo needs
+a new approval. Recover a cleared document through Git history.
+
 ## Maintenance and recovery
 
 **Pause first.** Stop clients and other Git writers. Finish or reject pending
@@ -181,7 +198,7 @@ reviews and reconcile every dispatched operation with Git. A lost response
 may mean the commit landed. Never replay an uncertain publication. A restart
 expires pending bodies. Git stores ledger history. Agent Core's temporary
 copies disappear when its container stops. PostgreSQL retains the owner,
-binding, connections, dispatch evidence and receipts. Pending actions and
+binding, connections, consent fingerprints, dispatch evidence and receipts. Pending actions and
 review diffs live only in memory.
 Run one server per database without overlapping upgrades.
 

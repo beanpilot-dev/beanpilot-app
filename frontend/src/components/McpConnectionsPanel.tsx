@@ -1,3 +1,4 @@
+import { GuideHelp } from './GuideHelp'
 import { FormEvent, useCallback, useEffect, useRef, useState } from 'react'
 import { Check, Copy, KeyRound, Plus, RefreshCw, Trash2, Pencil, MoreHorizontal, Ban } from 'lucide-react'
 import { createMcpConnection, getMcpConnections, revokeMcpConnection, renameMcpConnection, deleteMcpConnection } from '../api/mcp'
@@ -222,6 +223,8 @@ export function McpConnectionsPanel({ status, standalone, access, onBackToOvervi
         </button>
       </div>
 
+      {detailed && ready && ledger.capabilities.tools.includes('prepare_guide_change') &&
+        <GuideHelp branch={ledger.binding?.branch} />}
       <div className="mcp-management__list-heading">
         <h3>{t('mcpConnections.existing')}</h3>
         <button className="mcp-management__refresh" type="button" onClick={() => { access.refresh(); void reload() }} disabled={loading || checking || busy}>

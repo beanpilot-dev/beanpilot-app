@@ -81,7 +81,7 @@ export default async function mcpConnectionRoutes(app: FastifyInstance): Promise
         capabilities: {
           developer_token: check.status === "ready", oauth: false,
           scopes: check.status !== "ready" ? [] : check.proposals ? proposalScopes : readScopes,
-          tools: check.status === "ready" ? standaloneTools(check.operations, check.proposals) : [],
+          tools: check.status === "ready" ? standaloneTools(check.operations, check.proposals, check.guide) : [],
         },
       };
     }
@@ -89,7 +89,7 @@ export default async function mcpConnectionRoutes(app: FastifyInstance): Promise
     const ready = !!target && !!config.ledgerRuntimeSecret.trim();
     const proposals = ready && hostedMcpProposalsAvailable();
     const tools: string[] = ready ? Object.values(mcpReadTools) : [];
-    if (proposals) tools.push("prepare_change_set", "proposal_get", "proposal_apply", "operation_get");
+    if (proposals) tools.push("prepare_change_set", "prepare_guide_change", "proposal_get", "proposal_apply", "operation_get");
     return {
       status: ready ? "ready" : "unavailable", request_id: requestId,
       binding: target && {

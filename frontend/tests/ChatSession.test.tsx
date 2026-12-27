@@ -24,10 +24,10 @@ vi.mock('../src/hooks/useChatCache', () => ({
 
 // Capture the callbacks for a single render. Transport, cache and hydration are
 // the external effects under test; React state transitions are tested separately.
-function chatSession(canSend = true) {
+function chatSession(canSend = true, options: Parameters<typeof useChat>[1] = {}) {
   let chat!: ReturnType<typeof useChat>
   function Session() {
-    chat = useChat('conversation', { canSend })
+    chat = useChat('conversation', { canSend, ...options })
     return null
   }
   renderToStaticMarkup(<Session />)
@@ -50,6 +50,31 @@ beforeEach(() => {
 })
 
 describe('chat session callbacks', () => {
+  it('keeps ephemeral memory review contents out of the conversation cache', () => {
+    vi.mocked(loadMessages).mockReturnValue([])
+    const onGuideReview = vi.fn()
+    chatSession(true, { onGuideReview }).sendMessage('remember')
+    const [request] = vi.mocked(streamChat).mock.calls
+    const guide = { action: 'add', created: true, deleted: false, after: 'Hidden review text' }
+    request[4]({ type: 'guide_review', content: '', require_user_input: true, is_task_complete: false,
+      review_id: 'pending', guide, diff: 'Hidden review diff' })
+    request[6]()
+    expect(onGuideReview).toHaveBeenCalledWith('conversation', { review_id: 'pending', guide, diff: 'Hidden review diff' })
+    expect(JSON.stringify(vi.mocked(saveMessages).mock.calls)).not.toContain('Hidden review')
+  })
+
+  it.each(['model_guide_conflict', 'MODEL_GUIDE_CONFLICT'])('restores a rejected draft on SSE %s', (code) => {
+    vi.mocked(loadMessages).mockReturnValue([])
+    const onGuideConflict = vi.fn()
+    const onRejected = vi.fn()
+    chatSession(true, { onGuideConflict, onRejected }).sendMessage('remember')
+    const [request] = vi.mocked(streamChat).mock.calls
+    request[5]({ type: 'error', content: '', require_user_input: false, is_task_complete: true, code })
+    request[6]()
+    expect(onGuideConflict).toHaveBeenCalledOnce()
+    expect(onRejected).toHaveBeenCalledOnce()
+  })
+
   it('allows explicit approval without sending a follow-up when only history is available', async () => {
     vi.mocked(confirmPendingAction).mockResolvedValue(receipt)
     const session = chatSession(false)

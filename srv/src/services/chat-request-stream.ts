@@ -14,6 +14,9 @@ import { logChatRequest } from "./chat-request-logging.js";
 import { validatedChatHistory } from "./chat-completion.js";
 import { createChatStreamState, processChatChunk } from "./chat-stream-events.js";
 import { checkStandaloneWorkspace } from "./standalone-runtime.js";
+import { resolveHostedMcpTarget } from "./mcp-connections.js";
+import { ModelError } from "./personal-vault.js";
+import { bindingFingerprint, guideConflict, remembered } from "./guide-consent.js";
 
 export async function* streamChatRequest(prepared: PreparedChatRequest, deps: ChatStreamDependencies): AsyncGenerator<ChatApplicationEvent> {
   const {
@@ -48,6 +51,21 @@ export async function* streamChatRequest(prepared: PreparedChatRequest, deps: Ch
         || await checkStandaloneWorkspace(input.userId, input.requestId, selection.binding) !== "ready") {
         throw new Error("Standalone workspace unavailable");
       }
+    }
+    const guide = input.guide;
+    if (guide && !config.standalone) {
+      const current = await resolveHostedMcpTarget(input.userId, {
+        requestId: input.requestId, workspaceId: workspace.id, repositoryId: guide.status.repositoryId,
+      });
+      if (!current || current.revision !== guide.status.configRevision
+        || (current.linked.repository.default_branch || "main") !== guide.status.branch
+        || current.ledger.entry_path !== ledger.entry_path
+        || current.ledger.sidecar_write_dir !== ledger.sidecar_write_dir
+        || current.ledger.sidecar_main_path !== ledger.sidecar_main_path) guideConflict();
+    }
+    if (guide?.persistent && (!selection || !guide.context.digest ||
+      !await remembered(selection, bindingFingerprint(guide.status), guide.recipient, guide.context.digest))) {
+      guideConflict();
     }
     const titleUpdate = !providedContextId
       ? deps.generateTitle({
@@ -88,6 +106,7 @@ export async function* streamChatRequest(prepared: PreparedChatRequest, deps: Ch
       api_key: prepared.selection?.source === "personal" ? "" : deps.apiKey(),
       selection: prepared.selection,
       query: message,
+      ...(guide && { guide_context: guide.context }),
       conversation: {
         id: contextId,
         workflow_id: prepared.workflow.id,
@@ -157,7 +176,7 @@ export async function* streamChatRequest(prepared: PreparedChatRequest, deps: Ch
       if (stop) break;
     }
 
-    const requiresUserInput = state.pendingActionSummaries.length > 0;
+    const requiresUserInput = state.pendingActionSummaries.length > 0 || !!state.guidePending;
     let terminalRun: AgentRunRecord;
     if (state.fatalAgentChunk) {
       const notice = await deps.appendConversationMessage({
@@ -239,7 +258,8 @@ export async function* streamChatRequest(prepared: PreparedChatRequest, deps: Ch
       require_user_input: false,
       content: `Error: Request failed. Reference ${input.requestId}.`,
       type: "fatal",
-      code: "SRV_DISPATCH_FAILED",
+      code: error instanceof ModelError && error.code === "model_guide_conflict"
+        ? "MODEL_GUIDE_CONFLICT" : "SRV_DISPATCH_FAILED",
       message: "Request failed",
       request_id: input.requestId,
     };

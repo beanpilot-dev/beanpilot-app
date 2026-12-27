@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { guideChangeSchema, projectGuide } from "../src/services/ledger-guide-contract.js";
 import {
   approvalRequiredResult,
   McpRuntimeError,
@@ -251,4 +252,22 @@ const approvalPayload = JSON.parse(approval.content[0]?.text ?? "null") as Recor
 assert.equal(approvalPayload.status, "approval_required");
 assert.equal(approvalPayload.approval_url, "https://app.example/approve/proposal_1");
 
+const status = { version: 1, state: "available", digest: "1".repeat(64) };
+const marked = { ...status, text: "private-fixture", extra: "untrusted" };
+assert.deepEqual(projectGuide(marked), status);
+assert.deepEqual(projectGuide(marked, true), { ...status, text: marked.text });
+assert.equal(projectGuide(undefined, true), undefined);
+assert.deepEqual(projectGuide({ ...marked, state: "absent" }, true), { version: 1, state: "absent" });
+for (const text of [undefined, "x".repeat(8193), "油".repeat(3000), "x\0y"]) {
+  assert.throws(() => projectGuide({ ...marked, text }, true));
+}
+const expected_head_sha = "b".repeat(40);
+const edit = { action: "replace", before: "a", after: "b", expected_head_sha };
+assert(guideChangeSchema.safeParse(edit).success);
+for (const invalid of [{ ...edit, before: undefined }, { ...edit, action: "clear" }, { ...edit, path: "other" },
+  { ...edit, expected_head_sha: "HEAD" }, { ...edit, after: "x\ny" }, { ...edit, after: "x".repeat(501) }]) {
+  assert(!guideChangeSchema.safeParse(invalid).success);
+}
+assert(prepareChangeSetInputSchema.safeParse({ operations: [canonicalTransaction], expected_head_sha }).success);
+assert(!prepareChangeSetInputSchema.safeParse({ operations: [canonicalTransaction], expected_head_sha: "HEAD" }).success);
 console.log("MCP gateway contract verification passed");

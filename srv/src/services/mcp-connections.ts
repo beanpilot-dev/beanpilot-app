@@ -31,7 +31,7 @@ export async function inspectStandaloneMcpConnection(connectionId: string, userI
   return {
     status: inspection.status,
     connectionId, userId, workspaceId: owner.workspace.id, resource: connection.resource,
-    binding: owner.binding, operations: inspection.operations, proposals: inspection.proposals, headSha: inspection.headSha,
+    binding: owner.binding, operations: inspection.operations, proposals: inspection.proposals, guide: inspection.guide, headSha: inspection.headSha,
   };
 }
 

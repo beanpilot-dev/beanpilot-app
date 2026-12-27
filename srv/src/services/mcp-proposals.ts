@@ -30,10 +30,14 @@ import { publishStandaloneLedger, standaloneFailure } from "./standalone-publica
 import { getStandaloneOwner } from "../db/standalone.js";
 import { invalidateExecutionToken } from "./github.js";
 import { config } from "../config.js";
-import { pendingBodies, STANDALONE_TTL_MS } from "../lib/standalone-proposal-memory.js";
+import { prepareGuide, publishGuide, guideChangeSchema, guideReviewSchema } from "./ledger-guide.js";
+import { ProposalMemory, pendingBodies, STANDALONE_TTL_MS } from "../lib/standalone-proposal-memory.js";
 import { hasLiveStandaloneBinding, retireStandaloneProposal, sweepStandaloneProposals } from "../db/standalone-proposals.js";
 import { recordWorkspaceActivity } from "../db/workspace-activity.js";
 
+// Only a short-lived sealed copy can support reversal. Never rebuild a
+// previous rule from the browser, logs, or the database.
+const reversible = new ProposalMemory();
 const ENVELOPE_VERSION = 1;
 const DEFAULT_ACTIVE_TTL_MS = 30 * 60 * 1000;
 const MAX_ACTIVE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -185,16 +189,17 @@ export class ProposalLifecycleService {
     validateObject(input.exactReview, MAX_REVIEW_BYTES, "proposal review");
     const createdAt = this.now();
     const expiresAt = input.expiresAt ?? new Date(createdAt.getTime() + DEFAULT_ACTIVE_TTL_MS);
-    const ttl = config.standalone ? STANDALONE_TTL_MS : MAX_ACTIVE_TTL_MS;
+    const memory = config.standalone || input.actionType === "guide_change";
+    const ttl = memory ? STANDALONE_TTL_MS : MAX_ACTIVE_TTL_MS;
     if (!Number.isFinite(expiresAt.getTime()) || expiresAt <= createdAt || expiresAt.getTime() > createdAt.getTime() + ttl) {
       throw new McpProposalError("INVALID_PROPOSAL", "Proposal expiry is outside the supported window", 400);
     }
-    if (config.standalone && (input.id !== undefined || input.actionType !== "change_set"
+    if (memory && (input.id !== undefined || !["change_set", "guide_change"].includes(input.actionType)
       || input.schemaVersion !== "ledger.v1" || !/^[a-f0-9]{40}$/.test(input.baseHeadSha))) {
       throw new McpProposalError("INVALID_PROPOSAL", "Invalid standalone proposal metadata", 400);
     }
     const proposalId = input.id ?? `mcpp_${randomBytes(16).toString("hex")}`;
-    const payloadDigest = sha256(canonicalJson(input.canonicalAction, config.standalone));
+    const payloadDigest = sha256(canonicalJson(input.canonicalAction, memory));
     const envelopeWithoutIntegrity: Omit<ProposalEnvelope, "proposal_id"> = {
       envelope_version: ENVELOPE_VERSION,
       owner_user_id: input.ownerUserId,
@@ -214,8 +219,8 @@ export class ProposalLifecycleService {
     };
     const envelope: ProposalEnvelope = { ...envelopeWithoutIntegrity, proposal_id: proposalId };
     const integrityDigest = sha256(canonicalJson(envelope));
-    const encryptedPayload = sealEnvelope(envelope, this.encryptionKey);
-    if (config.standalone) {
+    const encryptedPayload = sealEnvelope(envelope, memory ? pendingBodies.key : this.encryptionKey);
+    if (memory) {
       if (!input.issuerId) throw new McpProposalError("PROPOSAL_REVOKED", "Missing proposal credential");
       if (!pendingBodies.reserve(proposalId, encryptedPayload, expiresAt.getTime(), input.issuerId)) {
         throw new McpProposalError("PROPOSAL_CAPACITY", "Pending review capacity exhausted", 503);
@@ -235,13 +240,13 @@ export class ProposalLifecycleService {
       schemaVersion: input.schemaVersion,
       payloadDigest,
       integrityDigest,
-      encryptedPayload: config.standalone ? null : encryptedPayload,
-      encryptionKeyVersion: this.encryptionKeyVersion,
+      encryptedPayload: memory ? null : encryptedPayload,
+      encryptionKeyVersion: memory ? "process" : this.encryptionKeyVersion,
       expiresAt,
     }).catch((error: unknown) => {
-      if (!config.standalone) throw error;
+      if (!memory) throw error;
       pendingBodies.drop(proposalId);
-      throw new McpProposalError("PROPOSAL_REVOKED", "Standalone proposal could not be bound");
+      throw new McpProposalError("PROPOSAL_REVOKED", "Proposal could not be bound");
     });
     // Only return the review paired with the sealed action. The caller may
     // have mutated its input while the database write was pending.
@@ -262,8 +267,15 @@ export class ProposalLifecycleService {
     if (!snapshot) throw new McpProposalError("PROPOSAL_NOT_FOUND", "Proposal not found", 404);
     const { proposal: row, operation } = snapshot;
     if (row.state === "active" && row.expiresAt <= this.now()) {
-      if (config.standalone) await retireStandaloneProposal(row.id, "PROPOSAL_EXPIRED");
+      if (row.payloadStorage === "memory") await retireStandaloneProposal(row.id, "PROPOSAL_EXPIRED");
       throw new McpProposalError("PROPOSAL_EXPIRED", "Proposal has expired", 410);
+    }
+    if (!config.standalone && browser && row.actionType === "guide_change" && row.state === "active") {
+      const current = await resolveMcpConnectionForUser(row.connectionId, ownerUserId, { accessMode: "read" });
+      if (!current || current.workspaceId !== row.workspaceId || current.repositoryId !== row.repositoryId
+        || current.configRevision !== row.configRevision || current.branch !== row.branch) {
+        throw new McpProposalError("PROPOSAL_REVOKED", "Ledger configuration has changed");
+      }
     }
     if (config.standalone && browser && row.state === "active") {
       // Reuse the read-only warm-up as the live source check. Do not fetch
@@ -273,7 +285,7 @@ export class ProposalLifecycleService {
       await verifyOwnerSession(ownerUserId, browser.sessionId);
     }
     const review = await this.loadReview(row);
-    if (config.standalone && row.state === "active" && !review) {
+    if (row.payloadStorage === "memory" && row.state === "active" && !review) {
       const current = await getProposalSnapshot(proposalId, ownerUserId, connectionId);
       if (current) return this.toDto(current.proposal, null, current.operation);
     }
@@ -303,6 +315,8 @@ export class ProposalLifecycleService {
     }
     const existing = await getProposalForOwner(input.proposalId, input.ownerUserId);
     if (!existing) throw new McpProposalError("PROPOSAL_NOT_FOUND", "Proposal not found", 404);
+    const memory = existing.payloadStorage === "memory";
+    if (memory && !input.sessionId) throw new McpProposalError("PROPOSAL_REVOKED", "Owner session required", 403);
     const preview = await this.loadReview(existing);
     if (preview) {
       const verifyBinding = input.verifyBinding ?? this.verifyBinding;
@@ -311,7 +325,7 @@ export class ProposalLifecycleService {
           await verifyBinding(preview, input.requestId);
         } catch (error) {
           if (error instanceof McpProposalError && error.code === "PROPOSAL_REVOKED") {
-            if (config.standalone) pendingBodies.drop(existing.id);
+            if (memory) pendingBodies.drop(existing.id);
             await invalidateProposal({ proposalId: existing.id, ownerUserId: input.ownerUserId, reason: "PROPOSAL_REVOKED" });
           }
           throw error;
@@ -324,12 +338,12 @@ export class ProposalLifecycleService {
     const approved = await approveProposal({
       proposalId: input.proposalId,
       ownerUserId: input.ownerUserId,
-      idempotencyKey: config.standalone ? sha256(normalizedKey) : normalizedKey,
-      requestId: config.standalone ? sha256(input.requestId) : input.requestId,
+      idempotencyKey: memory ? sha256(normalizedKey) : normalizedKey,
+      requestId: memory ? sha256(input.requestId) : input.requestId,
     });
     if (!approved) throw new McpProposalError("PROPOSAL_NOT_FOUND", "Proposal not found", 404);
     if (!approved.operation) {
-      if (config.standalone) pendingBodies.drop(existing.id);
+      if (memory) pendingBodies.drop(existing.id);
       if (approved.proposal.state === "expired") throw new McpProposalError("PROPOSAL_EXPIRED", "Proposal has expired", 410);
       throw new McpProposalError("PROPOSAL_ALREADY_RESOLVED", "Proposal is no longer awaiting approval");
     }
@@ -345,22 +359,60 @@ export class ProposalLifecycleService {
         // operation_get; never turn that state into a client retry signal.
         if (!(error instanceof McpProposalError) || error.code !== "OPERATION_RECONCILIATION_REQUIRED") throw error;
       } finally {
-        if (config.standalone) pendingBodies.drop(existing.id);
+        if (memory) pendingBodies.drop(existing.id);
       }
     }
     const current = await getProposalSnapshot(input.proposalId, input.ownerUserId);
     if (!current?.operation) throw new McpProposalError("OPERATION_NOT_FOUND", "Operation not found", 500);
     const { operation } = current;
     return {
-      proposal: this.toDto(current.proposal, config.standalone ? null : preview?.exact_review ?? null, operation),
+      proposal: this.toDto(current.proposal, memory ? null : preview?.exact_review ?? null, operation),
       operation: toOperationDto(operation),
     };
+  }
+
+  async undo(ownerUserId: string, proposalId: string, requestId: string, sessionId: string) {
+    const snapshot = await getProposalSnapshot(proposalId, ownerUserId);
+    const commit = snapshot?.operation?.receipt?.commit_sha;
+    const body = reversible.read(proposalId);
+    const issuerId = reversible.issuer(proposalId);
+    if (!snapshot || snapshot.proposal.actionType !== "guide_change" || snapshot.operation?.state !== "succeeded"
+      || typeof commit !== "string" || !body || !issuerId) {
+      throw new McpProposalError("PREVIEW_REQUIRED", "No reversible memory change is available");
+    }
+    const row = snapshot.proposal;
+    const original = this.decryptAndVerify({ ...row, encryptedPayload: body });
+    const parsed = guideReviewSchema.safeParse(original.exact_review.guide);
+    if (!parsed.success || parsed.data.action === "clear") throw new McpProposalError("PREVIEW_REQUIRED", "Review the original change");
+    const { action, before, after } = parsed.data;
+    const inverse = guideChangeSchema.parse({
+      expected_head_sha: commit, action: action === "replace" ? "replace" : action === "add" ? "remove" : "add",
+      ...(before && { after: before }), ...(after && { before: after }),
+    });
+    if (config.standalone) await verifyOwnerSession(ownerUserId, sessionId);
+    const hosted = config.standalone ? undefined : await resolveMcpConnectionForUser(row.connectionId, ownerUserId, { accessMode: "read" });
+    if (hosted === null || (hosted && (hosted.repositoryId !== row.repositoryId || hosted.workspaceId !== row.workspaceId
+      || hosted.branch !== row.branch || hosted.configRevision !== row.configRevision))) {
+      throw new McpProposalError("PROPOSAL_REVOKED", "Connection is no longer available");
+    }
+    const preview = await prepareGuide(ownerUserId, requestId, {
+      workspaceId: row.workspaceId, repositoryId: row.repositoryId, branch: row.branch,
+      configRevision: row.configRevision, hosted,
+    }, inverse).catch(() => null);
+    if (!preview || !reversible.read(proposalId)) throw new McpProposalError("PREVIEW_REQUIRED", "Refresh the ledger and prepare a new change");
+    if (config.standalone) await verifyOwnerSession(ownerUserId, sessionId);
+    const result = await this.prepare({
+      ...preview, ownerUserId, issuerId, connectionId: row.connectionId, actionType: "guide_change", schemaVersion: "ledger.v1",
+      expiresAt: new Date(Math.min(row.expiresAt.getTime(), preview.expiresAt.getTime())),
+    });
+    reversible.drop(proposalId);
+    return result;
   }
 
   async reject(ownerUserId: string, proposalId: string): Promise<ProposalReviewDto> {
     const row = await rejectProposal({ proposalId, ownerUserId, reason: "USER_REJECTED" });
     if (!row) throw new McpProposalError("PROPOSAL_NOT_FOUND", "Proposal not found", 404);
-    if (config.standalone && row.state === "rejected") pendingBodies.drop(row.id);
+    if (row.payloadStorage === "memory" && row.state === "rejected") pendingBodies.drop(row.id);
     return this.get(ownerUserId, proposalId);
   }
 
@@ -415,17 +467,18 @@ export class ProposalLifecycleService {
       await completeOperation({ operationId: claimed.id, leaseId: claimed.leaseId!, state: "failed", failureCode: "RUNTIME_UNAVAILABLE" });
       throw new McpProposalError("RUNTIME_UNAVAILABLE", "Ledger runtime is unavailable", 503);
     }
-    if (config.standalone && !pendingBodies.read(proposal.id)) {
+    const memory = proposal.payloadStorage === "memory";
+    if (memory && !pendingBodies.read(proposal.id)) {
       await retireStandaloneProposal(proposal.id, "PREVIEW_REQUIRED");
       throw new McpProposalError("PREVIEW_REQUIRED", "Prepare a new preview");
     }
     const started = await markDispatchStarted(claimed.id, claimed.leaseId!,
-      pendingBodies.issuer(proposal.id), approval.sessionId);
-    if (!started && config.standalone) await retireStandaloneProposal(proposal.id, "PROPOSAL_REVOKED");
+      pendingBodies.issuer(proposal.id), approval.sessionId, memory);
+    if (!started && memory) await retireStandaloneProposal(proposal.id, "PROPOSAL_REVOKED");
     if (!started) throw new McpProposalError("OPERATION_RECONCILIATION_REQUIRED", "Operation requires reconciliation");
     // Marking can wait on another transaction. Re-check synchronously at the
     // handoff, even when the proposal was live at the start of the SQL call.
-    if (config.standalone && (!pendingBodies.read(proposal.id) || proposal.expiresAt <= this.now())) {
+    if (memory && (!pendingBodies.read(proposal.id) || proposal.expiresAt <= this.now())) {
       await completeOperation({ operationId: claimed.id, leaseId: claimed.leaseId!,
         state: "reconciliation_required", failureCode: "DISPATCH_OUTCOME_UNKNOWN" });
       throw new McpProposalError("OPERATION_RECONCILIATION_REQUIRED", "Review expired during handoff");
@@ -438,9 +491,14 @@ export class ProposalLifecycleService {
         approval: { ownerUserId: approval.ownerUserId, approvedAt: proposal.approvedAt?.toISOString() ?? this.now().toISOString(), requestId: approval.requestId },
       });
       if (result.outcome === "succeeded") {
-        const receipt = config.standalone ? standaloneReceipt(result.receipt) : safeReceipt(result.receipt);
+        const receipt = memory ? standaloneReceipt(result.receipt) : safeReceipt(result.receipt);
         const completed = await completeOperation({ operationId: claimed.id, leaseId: claimed.leaseId!, state: "succeeded", receipt });
         if (!completed) return;
+        if (proposal.actionType === "guide_change") {
+          const body = pendingBodies.read(proposal.id);
+          const issuer = pendingBodies.issuer(proposal.id);
+          if (body && issuer) reversible.reserve(proposal.id, body, proposal.expiresAt.getTime(), issuer);
+        }
         const persistedReceipt = completed.receipt ?? {};
         const commitSha = typeof persistedReceipt.commit_sha === "string" ? persistedReceipt.commit_sha : null;
         if (config.standalone || persistedReceipt.status !== "published") return;
@@ -460,9 +518,9 @@ export class ProposalLifecycleService {
         }
       } else if (result.outcome === "failed") {
         await completeOperation({ operationId: claimed.id, leaseId: claimed.leaseId!, state: "failed",
-          failureCode: config.standalone ? standaloneFailure(result.code) ?? "RUNTIME_FAILED" : safeCode(result.code) });
+          failureCode: memory ? standaloneFailure(result.code) ?? "RUNTIME_FAILED" : safeCode(result.code) });
       } else {
-        await completeOperation({ operationId: claimed.id, leaseId: claimed.leaseId!, state: "reconciliation_required", failureCode: config.standalone ? "DISPATCH_OUTCOME_UNKNOWN" : safeCode(result.code ?? "DISPATCH_OUTCOME_UNKNOWN") });
+        await completeOperation({ operationId: claimed.id, leaseId: claimed.leaseId!, state: "reconciliation_required", failureCode: memory ? "DISPATCH_OUTCOME_UNKNOWN" : safeCode(result.code ?? "DISPATCH_OUTCOME_UNKNOWN") });
       }
     } catch {
       await completeOperation({ operationId: claimed.id, leaseId: claimed.leaseId!, state: "reconciliation_required", failureCode: "DISPATCH_OUTCOME_UNKNOWN" });
@@ -471,7 +529,7 @@ export class ProposalLifecycleService {
   }
 
   private async loadReview(row: StoredProposal, dispatch = false): Promise<ProposalEnvelope | null> {
-    if (!config.standalone) return row.encryptedPayload ? this.decryptAndVerify(row) : null;
+    if (!config.standalone && row.actionType !== "guide_change") return row.encryptedPayload ? this.decryptAndVerify(row) : null;
     if (row.payloadStorage !== "memory" || row.encryptedPayload !== null) {
       throw new McpProposalError("PROPOSAL_INTEGRITY_FAILED", "Unexpected proposal storage");
     }
@@ -499,7 +557,7 @@ export class ProposalLifecycleService {
     if (!row.encryptedPayload) throw new McpProposalError("PROPOSAL_INTEGRITY_FAILED", "Proposal payload is no longer available");
     let envelope: ProposalEnvelope;
     try {
-      envelope = openEnvelope(row.encryptedPayload, this.encryptionKey);
+      envelope = openEnvelope(row.encryptedPayload, row.payloadStorage === "memory" ? pendingBodies.key : this.encryptionKey);
     } catch {
       throw new McpProposalError("PROPOSAL_INTEGRITY_FAILED", "Proposal integrity verification failed");
     }
@@ -624,8 +682,13 @@ async function prepareProposalReview(envelope: ProposalEnvelope): Promise<void> 
 async function dispatchToPrivateRuntime(input: RuntimeDispatchInput): Promise<RuntimeDispatchResult> {
   if (!config.ledgerRuntimeSecret) return { outcome: "failed", code: "RUNTIME_UNAVAILABLE" };
   const resolved = await resolveMcpConnectionForUser(input.envelope.connection_id, input.envelope.owner_user_id, { accessMode: "write" });
-  if (!resolved || resolved.branch !== input.envelope.branch || resolved.configRevision !== input.envelope.config_revision) {
+  if (!resolved || resolved.workspaceId !== input.envelope.workspace_id || resolved.repositoryId !== input.envelope.repository_id
+    || resolved.branch !== input.envelope.branch || resolved.configRevision !== input.envelope.config_revision) {
     return { outcome: "failed", code: "PROPOSAL_REVOKED" };
+  }
+  if (input.envelope.action_type === "guide_change") {
+    return publishGuide(resolved.userId, input.approval.requestId, input.operationId, { ...resolved, hosted: resolved },
+      input.envelope.base_head_sha, input.envelope.canonical_action);
   }
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 120_000);
@@ -676,6 +739,7 @@ async function dispatchToPrivateRuntime(input: RuntimeDispatchInput): Promise<Ru
 
 export function startMcpProposalMaintenance(service: ProposalLifecycleService, intervalMs = 60_000): () => void {
   const tick = async () => {
+    await sweepStandaloneProposals();
     await cleanupMcpProposals();
     await service.recoverQueued();
   };
