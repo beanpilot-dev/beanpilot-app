@@ -1,3 +1,4 @@
+import { config } from "../config.js";
 import { createHash } from "node:crypto";
 import { FastifyInstance } from "fastify";
 import { v4 as uuid } from "uuid";
@@ -44,6 +45,12 @@ declare module "fastify" {
 
 export default async function conversationRoutes(app: FastifyInstance) {
   app.addHook("preHandler", requireAuth);
+  if (config.standalone) app.addHook("preHandler", async (request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    if (request.method !== "GET" || request.routeOptions.url?.endsWith("/stats") || request.headers.authorization) {
+      return reply.code(404).send({ detail: "Not found" });
+    }
+  });
 
   // POST /conversations — create a new conversation
   app.post<{ Body: CreateBody }>("/conversations", async (request, reply) => {

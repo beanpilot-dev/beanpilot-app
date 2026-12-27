@@ -1,3 +1,5 @@
+import { config } from "../config.js";
+import { getPool } from "../db/pool.js";
 import { getConversation } from "../db/conversations.js";
 import { listRecentRuns } from "../db/agent-runs.js";
 import { readConversationTimeline } from "./conversation-history.js";
@@ -10,6 +12,7 @@ import {
   uiActionBlock,
 } from "../db/conversation-messages.js";
 import {
+  getPendingAction,
   PendingActionRecord,
   summarizePendingAction,
 } from "../db/workflows.js";
@@ -75,7 +78,9 @@ export async function appendPendingActionResolutionMessage(input: {
   text: string;
 }): Promise<void> {
   const messages = await listConversationMessages(input.action.conversation_id);
-  if (hasResolutionReceipt(messages, input.action.id)) return;
+  if (["active", "applying", "claimed"].includes(input.action.state)
+    || hasResolutionReceipt(messages, input.action.id)) return;
+  if (config.standalone) input = { ...input, text: terminalReceiptText(input.action) };
   await appendConversationMessage({
     conversationId: input.action.conversation_id,
     role: "assistant",
@@ -83,6 +88,31 @@ export async function appendPendingActionResolutionMessage(input: {
     content: input.text,
     source: "pending_action_resolution",
   });
+}
+
+// Recover a crash between recording an outcome and appending its receipt.
+// Never re-dispatch. A marked action with no outcome blocks new sends and
+// rebind, even if its preview has expired.
+export async function recoverStandaloneChat() {
+  const pool = getPool();
+  await pool.query(`UPDATE conversations
+      SET name=to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI "UTC"') || ' · ' || left(id,8)
+      WHERE standalone_binding_id IS NOT NULL AND name='Untitled conversation';
+    UPDATE pending_actions SET state='expired', resolved_at=NOW()
+      WHERE state IN ('active','claimed','applying') AND standalone_dispatched_at IS NULL;
+    UPDATE pending_actions SET reconciliation_required_at=COALESCE(reconciliation_required_at,NOW())
+      WHERE state='applying' AND standalone_dispatched_at IS NOT NULL;
+    UPDATE agent_runs SET status='failed', phase='failed', ended_at=NOW(), failure_code='RESTARTED'
+      WHERE status IN ('queued','running')`);
+  const missing = await pool.query(`SELECT p.id FROM pending_actions p
+    JOIN conversations c ON p.conversation_id=c.id AND c.standalone_binding_id IS NOT NULL
+    WHERE p.state IN ('expired','applied','discarded','failed','superseded')
+      AND NOT EXISTS (SELECT FROM conversation_messages m WHERE m.conversation_id=p.conversation_id
+        AND m.source='pending_action_resolution' AND m.blocks->0->'pending_action'->>'id'=p.id)`);
+  for (const { id } of missing.rows) {
+    const action = await getPendingAction(id);
+    if (action) await appendPendingActionResolutionMessage({ action, text: terminalReceiptText(action) });
+  }
 }
 
 export async function buildPendingActionResolutionHistory(conversationId: string, requestId: string) {
@@ -109,7 +139,7 @@ export function committedReceiptText(receipt: Record<string, unknown> | null): s
     receipt?.sha,
   );
   const lines = ["Review approved.", "BeanPilot committed the reviewed change after bean-check passed."];
-  if (sha) lines.push(`Git commit: ${sha.slice(0, 12)}`);
+  if (sha && (!config.standalone || /^[0-9a-f]{40}$/i.test(sha))) lines.push(`Git commit: ${sha.slice(0, 12)}`);
   return lines.join("\n");
 }
 

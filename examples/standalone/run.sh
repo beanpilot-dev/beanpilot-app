@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-readonly revision=ba7338f6ab961dc7a8322b0135588ce4c13c4d06
+readonly revision=a3c22b7f7d98b8a60bafb6feb9234e36291f100d
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 export BEANPILOT_HOME="${BEANPILOT_HOME:-$HOME/.beanpilot}"
 settings="$BEANPILOT_HOME/.env"
@@ -35,8 +35,20 @@ fi
 
 [[ -f $settings && ! -L $settings && -O $settings && $(stat -c %a "$settings") == 600 ]] ||
   fail 'Run init first or check ownership and mode 0600 of the private .env.'
+model_key="$BEANPILOT_HOME/model.key"
+if [[ ${1:-} == model-key ]]; then
+  # Never overwrite an existing deployment key, including a symlink.
+  tmp=$(mktemp "$BEANPILOT_HOME/.model-key-XXXXXXXX")
+  trap 'rm -f -- "$tmp"' EXIT
+  openssl rand 32 > "$tmp"
+  chmod 400 "$tmp"
+  ln -T "$tmp" "$model_key" || fail 'Existing or unavailable model.key. See the rotation procedure.'
+  exit
+fi
 kind=$(sed -n 's/^SOURCE_KIND=//p' "$settings")
 [[ $kind == local || $kind == ssh ]] || fail 'Invalid SOURCE_KIND.'
+models=$(sed -n 's/^BEANPILOT_PERSONAL_MODELS=//p' "$settings")
+[[ -z $models || $models == 0 || $models == 1 ]] || fail 'Invalid BEANPILOT_PERSONAL_MODELS.'
 # Prevent exported developer settings from overriding the installation.
 unset COMPOSE_PROJECT_NAME PORT APP_HOST PUBLIC_ORIGIN CORE_BUILD_DIR DB_SUFFIX \
   DB_PASSWORD BETTER_AUTH_SECRET LEDGER_RUNTIME_SECRET STANDALONE_SOURCE_ID \
@@ -51,6 +63,15 @@ if [[ $kind == ssh && ! -e $passwd_file ]]; then
     "$HOST_UID" "$HOST_GID" > "$passwd_file")
 fi
 compose=(docker compose --env-file "$settings" -f "$here/compose.yml" -f "$here/compose.$kind.yml")
+if [[ $models == 1 ]]; then
+  compose+=(-f "$here/compose.models.yml")
+  if [[ -f $model_key && ! -L $model_key && -O $model_key &&
+    $(stat -c %a "$model_key") =~ ^[46]00$ && $(stat -c %s "$model_key") == 32 ]]; then
+    compose+=(-f "$here/compose.model-key.yml")
+  else
+    echo 'Personal model dispatch unavailable. Check model.key ownership, size and mode.' >&2
+  fi
+fi
 if [[ ${1:-} == build ]]; then
   work=$(mktemp -d)
   trap 'rm -rf -- "$work"' EXIT

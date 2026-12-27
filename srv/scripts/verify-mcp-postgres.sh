@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 ./node_modules/.bin/tsc --noEmit --strict --target ES2022 --module ES2022 \
   --moduleResolution bundler --esModuleInterop --skipLibCheck scripts/verify-mcp-postgres.ts scripts/verify-mcp-cloud-setup.ts \
-  scripts/verify-ephemeral-storage.ts scripts/verify-standalone-owner.ts \
+  scripts/verify-ephemeral-storage.ts scripts/verify-standalone-owner.ts scripts/verify-personal-models.ts \
   scripts/verify-standalone-mcp.ts scripts/verify-standalone-retention.ts
 BEANPILOT_DEMO=1 ./node_modules/.bin/tsx scripts/verify-ephemeral-storage.ts
 
@@ -29,6 +29,7 @@ fixture_port="$(docker port "$fixture_name" 5432/tcp)"
 export MCP_SCHEMA_TEST_ADMIN_URL="postgresql://postgres:${fixture_password}@${fixture_port}/postgres"
 ./node_modules/.bin/tsx scripts/verify-mcp-postgres.ts fresh
 ./node_modules/.bin/tsx scripts/verify-mcp-postgres.ts upgrade
+PERSONAL_TEST_ADMIN_URL="$MCP_SCHEMA_TEST_ADMIN_URL" npm run verify:personal-models
 STANDALONE_TEST_ADMIN_URL="$MCP_SCHEMA_TEST_ADMIN_URL" npm run verify:standalone-owner
 STANDALONE_TEST_ADMIN_URL="$MCP_SCHEMA_TEST_ADMIN_URL" npm run verify:standalone-mcp
 STANDALONE_TEST_ADMIN_URL="$MCP_SCHEMA_TEST_ADMIN_URL" STANDALONE_TEST_CONTAINER="$fixture_name" npm run verify:standalone-retention

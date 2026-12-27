@@ -25,6 +25,14 @@ describe('application navigation', () => {
     expect(workspaceRouteRedirect({ kind: 'onboarding' }, 'revoked', 'completed')).toBe('/')
   })
 
+  it('keeps the connections route accessible during setup and ledger repair', () => {
+    const route = parseAppRoute('/mcp')
+    expect(route).toEqual({ kind: 'mcp' })
+    for (const status of ['ready', 'not_connected', 'revoked', null]) {
+      expect(workspaceRouteRedirect(route, status)).toBeNull()
+    }
+  })
+
   it('round-trips encoded conversation ids', () => {
     const path = conversationPath('conversation/with spaces')
 

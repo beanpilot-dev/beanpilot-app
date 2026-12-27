@@ -1,4 +1,4 @@
-import { isGuest } from './runtime'
+import { isGuest, setOwnerRuntime } from './runtime'
 import React from 'react'
 import ReactDOM from 'react-dom/client'
 import App from './App'
@@ -12,6 +12,7 @@ import { t } from './i18n'
 const root = ReactDOM.createRoot(document.getElementById('root')!)
 
 function renderApp(mode: AppMode) {
+  setOwnerRuntime(mode.mode === 'standalone')
   root.render(<React.StrictMode><App mode={mode} /></React.StrictMode>)
 }
 

@@ -50,6 +50,7 @@ const siteOrigin = "https://site.example.org";
 const issuer = "https://auth.example.test";
 const resource = "https://tools.example.test:9443/public/mcp";
 Object.assign(process.env, {
+  OPENAI_API_KEY: "synthetic", BEANPILOT_PERSONAL_MODELS: "0",
   NODE_ENV: "test", FRONTEND_URL: appOrigin + "/", SITE_URL: siteOrigin, BETTER_AUTH_URL: issuer + "/",
   BETTER_AUTH_TRUSTED_ORIGINS: appOrigin, BETTER_AUTH_SECRET: randomBytes(32).toString("base64url"),
   // Avoid the provider's PostgreSQL seed. Full OAuth runs in verify:mcp-postgres.
@@ -97,6 +98,29 @@ const preflight = (origin: string, url: string) => app.inject({ method: "OPTIONS
 try {
   const proxy = { host: "untrusted.test", "x-forwarded-host": "malicious.example", "x-forwarded-proto": "http" };
   assert.deepEqual((await app.inject({ method: "GET", url: "/app/mode", headers: proxy })).json(), { mode: "hosted" });
+  const flags = { showContextInspector: config.showContextInspector, enableChatAttachments: config.enableChatAttachments };
+  assert.deepEqual((await app.inject({ method: "GET", url: "/app/feature-flags" })).json(), flags);
+  const capabilities = () => app.inject({ method: "GET", url: "/app/capabilities", headers: { origin: appOrigin } });
+  const getSession = auth.api.getSession;
+  const mcpEnabled = config.mcpEnabled;
+  try {
+    Object.assign(auth.api, { getSession: async () => null });
+    assert.equal((await capabilities()).statusCode, 401);
+    Object.assign(auth.api, { getSession: async () => ({ user: { id: "fixture" }, session: { userId: "fixture" } }) });
+    for (const enabled of [false, true]) {
+      Object.assign(config, { mcpEnabled: enabled });
+      const result = await capabilities();
+      assert.equal(result.statusCode, 200);
+      assert.equal(result.headers["cache-control"], "no-store");
+      assert.deepEqual(result.json(), {
+        hasBuiltinModel: true, canApprove: true, canManageModels: false, hasModelSettings: false,
+        ...flags, canCreateConversation: true, canReadConversations: true, canManageConnections: enabled,
+      });
+    }
+  } finally {
+    Object.assign(auth.api, { getSession });
+    Object.assign(config, { mcpEnabled });
+  }
   assert.equal((await app.inject({ method: "GET", url: "/app/standalone-workspace", headers: proxy })).statusCode, 404);
   const info = await app.inject({ method: "GET", url: "/app/origins", headers: proxy });
   assert.deepEqual(info.json(), { appOrigin, siteOrigin });

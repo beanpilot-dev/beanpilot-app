@@ -90,7 +90,7 @@ the loopback port, preserve Host including any public port, and overwrite
 `X-Forwarded-Proto` with `https`. Keep credentials and URLs out of proxy logs.
 
 Build from this checkout and Agent Core commit
-`ba7338f6ab961dc7a8322b0135588ce4c13c4d06`. **Before that commit is available
+`a3c22b7f7d98b8a60bafb6feb9234e36291f100d`. **Before that commit is available
 upstream**, supply a separate local Git clone containing it. Once published,
 omit the export to fetch that exact commit from the public repository.
 The build uses `git archive` and ignores uncommitted Core files. Building
@@ -111,6 +111,53 @@ prompts privately for an email and an 8–128 character password. Save them
 securely. There is no email reset. Sign in at the configured origin. Confirm
 the branch and readiness. For a failed check verify the mount or SSH grant,
 branch, entry, sidecar include and `bean-check` result, then use **Check again**.
+
+## Optional personal model
+
+The default installation runs without a model, a model credential or an
+outbound model connection. To add browser chat, use the same compatible
+app and Core revision as above. The operator of this instance can access
+the messages and keys. Only enable this on a host you trust.
+
+1. Pause work and resolve outstanding approvals before restarting. Run
+   `bp down` with the current settings. Keep the database volume.
+2. Run `bp model-key` once. It creates a private, random 32-byte
+   `$BEANPILOT_HOME/model.key` for protecting credentials, mode 0400.
+   The command refuses to overwrite an existing file. Never enter a
+   provider key in this file, in Compose or in the private settings.
+3. Set `BEANPILOT_PERSONAL_MODELS=1` in the private settings. Run `bp build`
+   and `bp up -d --wait`. On an upgrade, run the migration step first.
+4. Open **Models & keys** in the sidebar. Select a provider and model.
+   Verify your key with a short, potentially billable test that contains
+   no ledger data. Save it, then confirm the new conversation default.
+   Check the recipient and sending scope before your first message. The
+   provider can receive accounts, balances, income, expenses, recent activity,
+   history, tool results and a separate title request with your first message.
+   Standalone chat has no attachments. Message bodies and generated titles
+   live in memory and disappear on restart or eviction. A pending review
+   expires on restart or within 30 minutes. Minimal receipts survive. If a
+   publication is unconfirmed, check Git before doing anything else. Do not
+   resubmit or rebind. Retain the database for operator reconciliation.
+   Changing the default leaves existing conversations on their prior model.
+
+The optional [Compose overlay](compose.models.yml) adds one outbound TLS
+tunnel. Allow the tunnel DNS and TCP 443 to `api.openai.com` and
+`api.deepseek.com`. It accepts CONNECT only to those exact destinations.
+The srv process verifies the provider certificate and adds the personal
+key. Its browser API binds to the UI network. The runtime network exposes
+only the limited model relay on srv port 9011. Core receives a short-lived
+grant. Only srv mounts the sealing key. No additional port is published.
+Keep the SSH-only network restricted to the configured Git host separately.
+
+For rotation, stop the project, move the old sealing key to protected
+storage and run `bp model-key` to generate a replacement. Recreate srv,
+then verify and save your provider key again. A missing, rotated or invalid
+file pauses personal dispatch. It leaves MCP, history and approval available.
+After restoring a missing original file, recreate srv to restore its mount.
+To disable the feature, pause work and run `bp down` **before** changing the
+setting to `0`. Run `bp up -d --wait` to return to the original network.
+Remove stored credentials in the UI and revoke them at the provider if
+retiring them permanently.
 
 ## Connect an assistant and verify a change
 
@@ -142,13 +189,13 @@ Run one server per database without overlapping upgrades.
 app checkout, private settings and SSH trust information separately. Protect
 the signing key in its own keystore. Keep the Git history even if you roll
 back the app. Freeze builds and image pulls during backup. In both the
-backup and restore shells define this check for all four running services.
+backup and restore shells define this check for all running services.
 If it fails, stop and resolve the tag mismatch before continuing.
 
 ```bash
 bp_image_ids() (
   set -eu
-  for service in db agent srv ui; do
+  for service in $(bp config --services); do
     container=$(bp ps -q "$service")
     ref=$(docker container inspect -f '{{.Config.Image}}' "$container")
     running=$(docker container inspect -f '{{.Image}}' "$container")
@@ -164,6 +211,7 @@ backup=/path/to/new/private-backup
 mkdir -m 700 "$backup"
 bp_image_ids > "$backup/images.txt" || exit 1
 bp stop ui srv agent
+if bp config --services | grep -qx model-egress; then bp stop model-egress; fi
 bp exec -T db pg_dump -U postgres -Fc beanpilot > "$backup/db.dump"
 mapfile -t refs < <(awk '{print $2}' "$backup/images.txt")
 docker image save -o "$backup/images.tar" "${refs[@]}"
@@ -193,7 +241,14 @@ while read -r service ref expected; do
 done < "$backup/images.txt"
 bp up -d --wait --no-build db
 bp exec -T db pg_restore -U postgres --exit-on-error --no-owner -d beanpilot < "$backup/db.dump"
+bp exec -T db psql -U postgres -d beanpilot -v ON_ERROR_STOP=1 \
+  -c 'UPDATE personal_model_credentials SET enabled = false'
 ```
+
+Keep the sealing key separate from database dumps and application images.
+Disable the restored rows before starting srv, including on an in-place
+or physical restore. Revalidate each provider key and explicitly select
+it after checking the restored owner, binding and recipients.
 
 For any replaced repository, even at the same address, set a fresh
 `STANDALONE_SOURCE_ID` from `cat /proc/sys/kernel/random/uuid` and repeat

@@ -74,6 +74,7 @@ try {
   await registerBrowserOrigins(app, config);
   await app.register(authRoutes);
   await app.register(appRoutes);
+  await app.register((await import("../src/routes/pending-actions.js")).default);
 
   step = "uninitialized and wrong deployment";
   const headers = { origin, host: new URL(origin).host, "x-request-id": "owner-check-001" };
@@ -84,6 +85,7 @@ try {
   const locale = (cookie: string) =>
     app.inject({ method: "PATCH", url: "/user/locale", headers: { ...headers, cookie }, payload: { locale: "zh-CN" } });
   assert.deepEqual((await read("/app/mode")).json(), { mode: "standalone", initialized: false });
+  assert.equal((await read("/app/capabilities")).statusCode, 401);
   assert.deepEqual((await read("/app/origins")).json(), { appOrigin: origin, siteOrigin: null });
   assert.deepEqual((await read("/api/auth/registration-status")).json(), { openRegistration: false });
   assert.equal((await read(workspaceUrl)).statusCode, 401);
@@ -166,6 +168,14 @@ try {
   const cookie = login.cookies.map(item => item.name + "=" + item.value).join("; ");
   assert(cookie);
   assert.equal((await read("/api/auth/get-session", cookie)).json().user.id, owner.userId);
+  const capabilities = await read("/app/capabilities", cookie);
+  assert.equal(capabilities.statusCode, 200);
+  assert.equal(capabilities.headers["cache-control"], "no-store");
+  assert.deepEqual(capabilities.json(), {
+    hasBuiltinModel: false, canApprove: true, canManageModels: false, hasModelSettings: false,
+    canCreateConversation: false, canReadConversations: false, canManageConnections: true,
+    showContextInspector: false, enableChatAttachments: false,
+  });
   assert.equal((await locale(cookie)).statusCode, 200);
   assert.equal(calls.length, beforeLogin);
   const check = async (expected: string) => {
@@ -216,6 +226,7 @@ try {
   const beforeOther = calls.length;
   assert.equal((await read("/api/auth/get-session", cookie)).json(), null);
   assert.equal((await read(workspaceUrl, cookie)).statusCode, 403);
+  assert.equal((await read("/app/capabilities", cookie)).statusCode, 403);
   assert.equal((await locale(cookie)).statusCode, 403);
   assert.equal((await db.query(`SELECT locale FROM "user" WHERE id='other'`)).rows[0].locale, null);
   assert.equal((await configureStandaloneOwner("rebind", other)).code, "invalid_credentials");
@@ -237,9 +248,64 @@ try {
   assert(!(await configureStandaloneOwner("rebind", credentials)).ok);
   assert.deepEqual((await getStandaloneOwner())?.binding, binding);
   response = Response.json({ ...clean, binding: next });
+  step = "session epoch, approval recovery and rebind";
+  const epoch = String(capabilities.headers["x-beanpilot-owner-epoch"]);
+  assert.match(epoch, /^[0-9a-f]{64}$/);
+  const stale = await app.inject({ method: "GET", url: "/app/capabilities",
+    headers: { ...headers, cookie: prior, "x-beanpilot-owner-epoch": epoch } });
+  assert.equal(stale.statusCode, 409);
+  assert.notEqual(stale.headers["x-beanpilot-owner-epoch"], epoch);
+  const { beginChatPublication, publicationPending } = await import("../src/db/standalone.js");
+  const { createConversationForWorkspace, getConversation } = await import("../src/db/conversations.js");
+  const { recoverStandaloneChat } = await import("../src/services/pending-action-history.js");
+  const actions = await import("../src/db/workflows.js");
+  const workspaceId = owner.workspace.id;
+  const scope = { workspaceId, userId: owner.userId };
+  const chat = await createConversationForWorkspace({ ...scope, name: "private-message-marker" });
+  const prepare = async (label: string) => {
+    const wf = await actions.createWorkflow({ workspaceId, conversationId: chat.id, protocolMode: "pending_action" });
+    const { action } = await actions.createPendingAction({ workflowId: wf.id, workspaceId, conversationId: chat.id,
+      actionType: "change_set", schemaVersion: "1", standaloneDigest: label, idempotencyKey: label,
+      expiresAt: new Date(Date.now() + 60_000), opaquePayload: { display: { diff: "private-diff-marker" } } });
+    const resolutionIdempotencyKey = "resolution-" + label;
+    const claim = await actions.claimPendingAction({ ...scope, actionId: action.id, resolutionIdempotencyKey });
+    assert(claim.action?.claim_id);
+    return { ...scope, binding, actionId: action.id, claimId: claim.action.claim_id, resolutionIdempotencyKey };
+  };
+  const before = await prepare("before");
+  const sent = await prepare("sent");
+  assert(!await beginChatPublication({ ...sent, binding: next }));
+  assert(await beginChatPublication(sent));
+  assert(!await beginChatPublication(sent));
+  for (const command of ["request-changes", "discard"]) {
+    const response = await app.inject({ method: "POST", url: "/pending-actions/" + sent.actionId + "/" + command,
+      headers: { ...headers, cookie: prior }, payload: {} });
+    assert.equal(response.statusCode, 409);
+    assert.equal(response.json().error.code, "PENDING_ACTION_CONFLICT");
+  }
+  assert.equal((await db.query("SELECT FROM conversation_messages WHERE conversation_id=$1", [chat.id])).rowCount, 0);
+  assert(!await beginChatPublication(before));
+  await recoverStandaloneChat();
+  assert.equal((await actions.getPendingAction(before.actionId))?.state, "expired");
+  assert((await actions.getPendingAction(sent.actionId))?.reconciliation_required_at);
+  assert(await publicationPending(workspaceId));
+  assert.equal((await configureStandaloneOwner("rebind", credentials)).code, "publication_unconfirmed");
+  await actions.resolvePendingActionApplied({ ...sent, receipt: { status: "published", commit_sha: "a".repeat(40) } });
+  assert(!await publicationPending(workspaceId));
+  await recoverStandaloneChat();
+  await recoverStandaloneChat();
+  const receipts = await db.query("SELECT blocks,content FROM conversation_messages WHERE conversation_id=$1", [chat.id]);
+  assert.equal(receipts.rowCount, 2);
+  assert(!JSON.stringify(receipts.rows).includes("private-"));
+  assert(JSON.stringify(receipts.rows).includes("a".repeat(12)));
+  await db.query(`INSERT INTO personal_model_credentials VALUES ($1,$2,'prior','openai','test','prior','',false)`,
+    [workspaceId, owner.userId]);
   assert((await configureStandaloneOwner("rebind", credentials)).ok);
+  assert.equal(await getConversation(chat.id), null);
+  assert.equal((await db.query("SELECT FROM personal_model_credentials")).rowCount, 0);
   assert.deepEqual((await getStandaloneOwner())?.binding, next);
   assert.equal((await read(workspaceUrl, prior)).statusCode, 401);
+  assert.equal((await read("/app/capabilities", prior)).statusCode, 401);
   // Simulate an in-flight request which authenticated just before rebind.
   const getSession = auth.api.getSession;
   const beforeRace = calls.length;

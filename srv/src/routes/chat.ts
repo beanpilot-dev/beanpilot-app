@@ -1,3 +1,5 @@
+import { config } from "../config.js";
+import { ModelError, modelStatus } from "../services/personal-vault.js";
 import { FastifyInstance } from "fastify";
 import { getOrCreateRequestId, requestLogContext } from "../lib/logging.js";
 import { requireAuth } from "../middleware/auth.js";
@@ -6,6 +8,7 @@ import { ChatRequestApplicationService } from "../services/chat-request.js";
 
 interface ChatBody {
   message: string;
+  model_choice?: unknown;
   context_id?: string;
   file_paths?: string[];
   client_request_id?: string;
@@ -21,7 +24,13 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
     { preHandler: rateLimit("chat") },
     async (request, reply) => {
       const requestId = getOrCreateRequestId(request, reply);
+      if (config.standalone && (!config.personalModels || (request.body.file_paths !== undefined &&
+        (!Array.isArray(request.body.file_paths) || request.body.file_paths.length !== 0))
+        || !request.body.model_choice || request.headers.authorization)) {
+        return reply.code(403).send({ code: "model_unavailable", request_id: requestId });
+      }
       const result = await chatRequests.handle({
+        modelChoice: request.body.model_choice,
         userId: request.user!.id,
         requestId,
         message: request.body.message,
@@ -31,6 +40,10 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
         incrementalHistory: request.body.history_mode === "incremental",
         logger: app.log,
         logContext: requestLogContext(request, requestId),
+      }).catch((error: unknown) => {
+        if (!(error instanceof ModelError)) throw error;
+        return { kind: "error" as const, statusCode: modelStatus[error.code],
+          body: { code: error.code, detail: error.code, request_id: requestId } };
       });
 
       if (result.kind === "error") {

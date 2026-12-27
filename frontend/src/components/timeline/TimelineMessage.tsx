@@ -68,6 +68,15 @@ function renderStructuredBlocks(message: Message, activeActionIds: Set<string>) 
   let renderedChangeSet = false
 
   return message.blocks?.flatMap((block) => {
+    // Standalone history deliberately retains only the action reference.
+    // Resolve the current preview at render time and never copy its diff into
+    // the historical block, which may outlive the review or its expiration.
+    if (!groupedActionIds.size && block.type === 'pending_action_summary' && isExecutablePendingAction(block.pending_action)) {
+      const current = message.pendingAction ?? message.pendingActions?.[0]
+      if (current?.id === block.pending_action.id) {
+        return [<PendingActionArtifact key={block.id} action={current} fallback={block.text} />]
+      }
+    }
     if (!shouldSuppressGroupedPendingActionBlock(block, groupedActionIds)) {
       return [<BlockRenderer key={block.id} block={block} activeActionIds={activeActionIds} />]
     }

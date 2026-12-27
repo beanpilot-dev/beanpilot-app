@@ -2,16 +2,29 @@ import { BarChart2, PanelRightClose, PanelRightOpen } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import type { Conversation } from '../api/contracts/chat'
 import { triggerCacheWarmup } from '../api/cache-warmup'
+import { modelSelection } from '../api/models'
+import { ModelControls } from '../components/ModelControls'
+import { useModels } from '../hooks/useModels'
 import { ChatInput } from '../components/ChatInput'
 import { InfoPane } from '../components/InfoPane'
 import { TimelineEntry } from '../components/TimelineEntry'
 import { useChat } from '../hooks/useChat'
+import type { ChatDrafts } from '../hooks/useChatDrafts'
 import { t } from '../i18n'
+import { isOwnerRuntime } from '../runtime'
 
 interface Props {
+  canSend: boolean
+  canApprove?: boolean
+  hasModelSettings?: boolean
+  onManageModels?: () => void
+  onModelChanged?: () => void
+  visible: boolean
+  drafts: ChatDrafts
   conversation: Conversation | null
   onBack: () => void
   onConversationCreated?: (conversation: Conversation) => void
+  onPendingCountChange?: () => void
   onConversationUpdated?: (conversation: Conversation) => void
   infoPanePinned: boolean
   onInfoPanePinnedChange: (pinned: boolean) => void
@@ -20,14 +33,29 @@ interface Props {
 }
 
 export function ChatView({
+  canSend: authorized,
+  canApprove = true,
+  hasModelSettings = false,
+  onManageModels,
+  onModelChanged,
+  visible,
+  drafts,
   conversation,
   onConversationCreated,
   onConversationUpdated,
+  onPendingCountChange,
   infoPanePinned,
   onInfoPanePinnedChange,
   showContextInspector,
   enableChatAttachments,
 }: Props) {
+  const conversationId = conversation?.id ?? null
+  const models = useModels(hasModelSettings && visible, conversationId)
+  const [fault, setFault] = useState('')
+  const choice = modelSelection(models.settings, conversationId)
+  const canSend = authorized && (!hasModelSettings || (!!choice && !fault))
+  const submitted = useRef<ReturnType<ChatDrafts['read']>>()
+  useEffect(() => { if (!visible) setFault('') }, [visible])
   const {
     messages,
     isStreaming,
@@ -38,12 +66,50 @@ export function ChatView({
     commit,
     requestChanges,
     editBeforeCommit,
-  } = useChat(conversation?.id ?? null, { onConversationCreated, onConversationUpdated })
+  } = useChat(conversationId, {
+    canSend,
+    modelChoice: choice,
+    onModelError: setFault,
+    onRejected() {
+      const current = drafts.read(conversationId)
+      if (submitted.current && !current.text && !current.pendingFiles.length && !current.uploading) {
+        drafts.update(conversationId, submitted.current)
+      }
+    },
+    onConversationCreated(created) {
+      if (conversationId === null) drafts.assignConversation(created.id)
+      onConversationCreated?.(created)
+    },
+    onConversationUpdated,
+  })
+  // A legacy conversation gets its first explicit binding on first send.
+  const wasStreaming = useRef(false)
+  useEffect(() => {
+    if (wasStreaming.current && !isStreaming) {
+      submitted.current = undefined
+      if (conversationId && (isOwnerRuntime() || choice?.revision === 'initial')) models.refresh()
+    }
+    wasStreaming.current = isStreaming
+  }, [isStreaming, conversationId, choice?.revision])
+
+  // The sidebar stays mounted on other pages. Refresh server counts when
+  // a review arrives or resolves, including during background recovery.
+  const previousCount = useRef(pendingProposalCount)
+  useEffect(() => {
+    // Confirm temporarily hides the card while the server still counts the
+    // claimed action. Wait for that operation to settle before dropping it.
+    if (isStreaming && pendingProposalCount < previousCount.current) return
+    if (previousCount.current === pendingProposalCount) return
+    previousCount.current = pendingProposalCount
+    onPendingCountChange?.()
+  }, [isStreaming, pendingProposalCount, onPendingCountChange])
+
   const [panelOpen, setPanelOpen] = useState(false)
   const panelTriggerRef = useRef<HTMLButtonElement>(null)
   const panelCloseRef = useRef<HTMLButtonElement>(null)
   const bottomRef = useRef<HTMLDivElement>(null)
   const timelineRef = useRef<HTMLDivElement>(null)
+  const scrollPosition = useRef<{ id: string | null; top: number }>()
 
   const closePanel = () => {
     setPanelOpen(false)
@@ -51,6 +117,10 @@ export function ChatView({
   }
 
   useEffect(() => {
+    if (!visible || !showContextInspector) {
+      setPanelOpen(false)
+      return
+    }
     if (!panelOpen) return
     panelCloseRef.current?.focus()
     const onKeyDown = (event: KeyboardEvent) => {
@@ -62,18 +132,27 @@ export function ChatView({
     }
     document.addEventListener('keydown', onKeyDown)
     return () => document.removeEventListener('keydown', onKeyDown)
-  }, [panelOpen])
+  }, [panelOpen, visible, showContextInspector])
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages])
 
   useEffect(() => {
-    timelineRef.current?.scrollTo({ top: timelineRef.current.scrollHeight, behavior: 'auto' })
-    triggerCacheWarmup()
-  }, [conversation?.id])
+    const timeline = timelineRef.current
+    if (!visible || !timeline) return
+    const previous = scrollPosition.current
+    timeline.scrollTo({
+      top: previous?.id === conversationId ? previous.top : timeline.scrollHeight,
+      behavior: 'auto',
+    })
+    if (canSend) triggerCacheWarmup()
+  }, [conversationId, visible, canSend])
 
   const touchStartX = useRef(0)
+  // Keep the stream owner mounted across workspace pages without leaving a
+  // hidden composer, focus target or overlay in the active page.
+  if (!visible) return null
   const onTouchStart = (e: React.TouchEvent) => { touchStartX.current = e.touches[0].clientX }
   const onTouchEnd = (e: React.TouchEvent) => {
     if (!showContextInspector) return
@@ -101,7 +180,11 @@ export function ChatView({
               {t('conversation.openSummary')}
             </button>
           )}
-          <div className="timeline" ref={timelineRef}>
+          <div className="timeline" ref={timelineRef} onScroll={({ currentTarget }) => {
+            const { scrollHeight, scrollTop, clientHeight } = currentTarget
+            scrollPosition.current = scrollHeight - scrollTop - clientHeight <= 1
+              ? undefined : { id: conversationId, top: scrollTop }
+          }}>
             <div className="timeline__inner">
               {messages.length === 0 && (
                 <div className="conversation-empty">
@@ -118,17 +201,31 @@ export function ChatView({
           </div>
 
           <div className="review-workspace__composer">
+            {hasModelSettings && <ModelControls settings={models.settings} conversationId={conversationId}
+              error={fault || models.error} attachments={enableChatAttachments} busy={isStreaming}
+              onManage={onManageModels} onRefresh={() => {
+                setFault('')
+                models.refresh()
+                onModelChanged?.()
+              }} />}
             <ChatInput
+              canSend={canSend}
+              drafts={drafts}
+              conversationId={conversationId}
               mode={inputMode}
-              onSend={sendMessage}
+              onSend={(text, files) => {
+                if (choice) submitted.current = drafts.read(conversationId)
+                sendMessage(text, files)
+              }}
               onCommit={commit}
               onRequestChanges={requestChanges}
               onDiscard={editBeforeCommit}
               onPrepare={triggerCacheWarmup}
               pendingProposalCount={pendingProposalCount}
               pendingProposalActionType={pendingProposalActionType}
-              disabled={isStreaming}
+              disabled={isStreaming || Boolean(models.settings?.publication_pending) || (hasPendingProposal && !canApprove)}
               enableAttachments={enableChatAttachments}
+              textOnlyAttachments={models.settings?.selected?.source === 'personal'}
             />
           </div>
         </div>

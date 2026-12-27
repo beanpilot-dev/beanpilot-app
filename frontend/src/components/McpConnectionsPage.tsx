@@ -1,40 +1,24 @@
-import { useEffect, useState } from 'react'
-import { getGitHubStatus } from '../api/workspace'
 import type { WorkspaceGitHubStatus } from '../api/contracts/workspace'
-import { useMcpLedger } from '../hooks/useMcpLedger'
+import type { LedgerAccess } from '../hooks/useMcpLedger'
 import { McpConnectionsPanel } from './McpConnectionsPanel'
 import { t } from '../i18n'
-import { WorkspaceHeader } from './WorkspaceHeader'
 
-export function McpConnectionsPage({ standalone, onSignOut }: { standalone: boolean; onSignOut: () => void }) {
-  const access = useMcpLedger(standalone, true)
-  const [status, setStatus] = useState<WorkspaceGitHubStatus | null>(null)
-  const [loading, setLoading] = useState(!standalone)
+interface Props {
+  standalone: boolean
+  status: WorkspaceGitHubStatus | null
+  access: LedgerAccess
+  onBackToOverview: () => void
+}
 
-  useEffect(() => {
-    if (standalone) return
-    let cancelled = false
-    void getGitHubStatus().then((result) => {
-      if (!cancelled) setStatus(result)
-    }).catch(() => {
-      if (!cancelled) setStatus(null)
-    }).finally(() => {
-      if (!cancelled) setLoading(false)
-    })
-    return () => { cancelled = true }
-  }, [standalone])
-
-  if (loading) return <div className="app-loading">{t('app.loading')}</div>
-
+export function McpConnectionsPage({ standalone, status, access, onBackToOverview }: Props) {
   const unavailable = access.check?.status !== 'denied' ? t('mcpConnections.disabled')
     : standalone ? t('owner.deniedHelp') : t('mcpConnections.unavailable')
   return <div className="workspace-home">
-    <WorkspaceHeader page="mcp" standalone={standalone} connections={!access.disabled} onNavigate={(path) => window.location.assign(path)}
-      onSignOut={onSignOut} />
     <main className="workspace-overview">
       {access.disabled
-        ? <p role="status">{unavailable} <a href="/">{t('mcpConnections.backToOverview')}</a></p>
-        : <McpConnectionsPanel standalone={standalone} status={status} access={access} detailed />}
+        ? <p role="status">{unavailable} <button type="button" className="mcp-management__overview-link"
+            onClick={onBackToOverview}>{t('mcpConnections.backToOverview')}</button></p>
+        : <McpConnectionsPanel standalone={standalone} status={status} access={access} onBackToOverview={onBackToOverview} />}
     </main>
   </div>
 }

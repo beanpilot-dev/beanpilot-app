@@ -71,6 +71,40 @@ export async function firstMessage(page, origin, api) {
   return id;
 }
 
+export async function leaveBeforeFirstId(page, origin, api) {
+  const conversations = async () => (await api("/conversations")).json();
+  const previous = new Set((await conversations()).map((item) => item.id));
+  await page.goto(origin + "/playground");
+  await expectDraft(page, origin);
+  const gate = Promise.withResolvers();
+  const endpoint = origin + "/api/chat";
+  await page.route(endpoint, async route => {
+    await gate.promise;
+    await route.continue();
+  }, { times: 1 });
+  await page.getByRole("textbox").fill(prompt);
+  try {
+    await Promise.all([page.waitForRequest(endpoint), page.getByRole("textbox").press("Enter")]);
+    await page.locator('.sidebar a[href="/mcp"]').click();
+    await page.locator(".mcp-management--detailed").waitFor();
+  } finally {
+    gate.resolve();
+  }
+  const response = await page.waitForResponse(endpoint);
+  assert(response.ok() && (await response.text()).trim().endsWith("data: [DONE]"));
+  const created = (await conversations()).filter((item) => !previous.has(item.id));
+  assert(created.length === 1);
+  const path = "/conversations/" + created[0].id;
+  await page.locator(`.sidebar [href="${path}"]`).waitFor();
+  assert(page.url() === origin + "/mcp");
+  await page.goBack();
+  await expectTranscript(page, origin + path);
+  await page.goForward();
+  await page.waitForURL(origin + "/mcp");
+  await page.locator(".sidebar__add").click();
+  await expectDraft(page, origin);
+}
+
 export async function navigateConversations(page, origin, id) {
   const url = origin + "/conversations/" + id;
   await page.getByRole("button", { name: "New conversation" }).click();
@@ -81,6 +115,21 @@ export async function navigateConversations(page, origin, id) {
   await expectDraft(page, origin);
   await page.locator(".sidebar").getByText(title, { exact: true }).click();
   await expectTranscript(page, url);
+
+  const start = await page.evaluate(() => performance.timeOrigin);
+  const input = page.getByRole("textbox");
+  await input.fill("Unsent draft");
+  await page.locator('.sidebar a[href="/mcp"]').click();
+  await page.locator(".mcp-management--detailed").waitFor();
+  await page.locator(".mcp-management__overview-link").click();
+  await page.locator(".workspace-overview__heading").waitFor();
+  await page.locator(".sidebar__add").click();
+  await expectDraft(page, origin);
+  await page.locator(".sidebar").getByText(title, { exact: true }).click();
+  await expectTranscript(page, url);
+  assert(await input.inputValue() === "Unsent draft");
+  assert(await page.evaluate(() => performance.timeOrigin) === start);
+  assert(await page.locator('.sidebar [aria-current="page"]').count() === 1);
 
   const [missing] = await Promise.all([
     page.waitForResponse(origin + "/api/conversations/missing"),
@@ -149,11 +198,18 @@ async function expectDiscarded(page) {
 export async function discardPreview(page, origin, id, actionId) {
   await page.goto(origin + "/conversations/" + id);
   await page.locator(".review-composer__commit").waitFor();
+  const row = page.locator(`.sidebar [href="/conversations/${id}"]`);
+  await row.locator(".sidebar__item__badge").waitFor();
   const [response] = await Promise.all([
     page.waitForResponse(origin + "/api/pending-actions/" + actionId + "/discard"),
     page.getByRole("button", { name: "Discard pending action" }).click(),
   ]);
   assert(response.ok() && (await response.json()).pending_action.state === "discarded");
+  await expectDiscarded(page);
+  await page.locator('.sidebar a[href="/mcp"]').click();
+  await page.locator(".mcp-management--detailed").waitFor();
+  await row.locator(".sidebar__item__badge").waitFor({ state: "detached" });
+  await row.click();
   await expectDiscarded(page);
 
   const snapshot = await reloadHistory(page, origin, id);

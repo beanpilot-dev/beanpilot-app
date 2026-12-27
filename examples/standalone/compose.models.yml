@@ -1,0 +1,32 @@
+# Optional model path. The browser listener and the grant-only relay bind to
+# different addresses. No public socket is added, even on the Docker host.
+services:
+  agent:
+    environment:
+      AGENT_MODEL_RELAY_URL: http://relay:9011/v1
+  srv:
+    networks:
+      runtime:
+        aliases: [relay]
+      model_access: {}
+    depends_on:
+      model-egress: {condition: service_started}
+    environment:
+      BEANPILOT_PERSONAL_MODELS: "1"
+      BEANPILOT_MODEL_RELAY_HOST: relay
+      BEANPILOT_MODEL_KEY_FILE: /run/model.key
+      NODE_USE_ENV_PROXY: "1"
+      HTTPS_PROXY: http://model-egress:8080
+      NO_PROXY: agent,control-api,127.0.0.1,localhost
+  model-egress:
+    build: ./model-egress
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    networks:
+      model_access:
+        aliases: [tunnel-internal]
+      model_outbound: {}
+networks:
+  model_access: {internal: true}
+  model_outbound: {}

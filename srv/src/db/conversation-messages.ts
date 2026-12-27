@@ -1,3 +1,5 @@
+import { config } from "../config.js";
+import { readBody, retainBody } from "../lib/standalone-chat-memory.js";
 import { and, count, desc, eq, gt, lt, max, min } from "drizzle-orm";
 import { v4 as uuid } from "uuid";
 import { getDb } from "./drizzle.js";
@@ -60,11 +62,14 @@ export async function appendConversationMessage(input: {
           conversationId: input.conversationId,
           sequence,
           role: input.role,
-          blocks: input.blocks,
-          content: input.content ?? null,
+          // Only the server-generated outcome and public action identifiers
+          // survive restart. Standalone previews and messages stay in memory.
+          blocks: config.standalone && input.source !== "pending_action_resolution" ? [] : input.blocks,
+          content: config.standalone ? null : input.content ?? null,
           source: input.source ?? null,
         })
         .returning();
+      if (config.standalone) retainBody(rows[0].id, input);
       return rowToConversationMessage(rows[0]);
     },
     { isolationLevel: "serializable" },
@@ -172,7 +177,9 @@ export function pendingActionSummaryBlock(
     id: uuid().replace(/-/g, ""),
     type: "pending_action_summary",
     text: text ?? null,
-    pending_action: pendingAction,
+    // Resolve live previews from the bounded review store. A transcript
+    // must not keep an independent copy of the exact diff or tool output.
+    pending_action: config.standalone ? { ...pendingAction, display_summary: {}, metadata: undefined } : pendingAction,
   };
 }
 
@@ -256,8 +263,8 @@ function rowToConversationMessage(row: typeof conversationMessages.$inferSelect)
     conversation_id: row.conversationId,
     sequence: row.sequence,
     role: row.role as ConversationRole,
-    blocks: row.blocks as ConversationBlock[],
-    content: row.content,
+    blocks: (config.standalone ? readBody(row.id)?.blocks : undefined) ?? row.blocks as ConversationBlock[],
+    content: (config.standalone ? readBody(row.id)?.content : undefined) ?? row.content,
     source: row.source,
     created_at: row.createdAt instanceof Date ? row.createdAt.toISOString() : row.createdAt,
     updated_at: row.updatedAt instanceof Date ? row.updatedAt.toISOString() : row.updatedAt,

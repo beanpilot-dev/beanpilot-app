@@ -33,7 +33,7 @@ function status(
 
 describe('workspace overview saved GitHub health', () => {
   function renderStatus(saved: WorkspaceGitHubStatus): string {
-    return renderToStaticMarkup(<WorkspaceOverview status={saved} onStatusChange={vi.fn()} onNavigate={vi.fn()} onSignOut={vi.fn()} />)
+    return renderToStaticMarkup(<WorkspaceOverview status={saved} onStatusChange={vi.fn()} access={{ checking: true, disabled: false, refresh: vi.fn() }} />)
   }
 
   it('shows the saved healthy state even after the backend freshness window expires', () => {

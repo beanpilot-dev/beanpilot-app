@@ -1,3 +1,5 @@
+import { config } from "../config.js";
+import { dropReview, readReview, storeReview } from "../lib/standalone-chat-reviews.js";
 import { createHash } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import { v4 as uuid } from "uuid";
@@ -160,13 +162,15 @@ export async function createPendingAction(input: {
   actionType: string;
   schemaVersion: string;
   idempotencyKey: string;
+  standaloneDigest?: string;
   opaquePayload: Record<string, unknown>;
   integrityDigest?: string | null;
   displaySummary?: Record<string, unknown>;
   baseHeadSha?: string | null;
   expiresAt: Date;
 }): Promise<{ action: PendingActionRecord; reused: boolean }> {
-  const payloadDigest = digestObject(input.opaquePayload);
+  if (config.standalone && !input.standaloneDigest) throw new Error("Sealed review required");
+  const payloadDigest = input.standaloneDigest ?? digestObject(input.opaquePayload);
   return withSerializableRetry(() => getDb().transaction(
     async (tx) => {
       const existing = await tx
@@ -180,10 +184,12 @@ export async function createPendingAction(input: {
       if (existing[0]) {
         return { action: rowToPendingAction(existing[0]), reused: true };
       }
+      const id = uuid().replace(/-/g, "");
+      if (config.standalone) storeReview({ ...input, id, payloadDigest }, input.opaquePayload);
       const rows = await tx
         .insert(pendingActions)
         .values({
-          id: uuid().replace(/-/g, ""),
+          id,
           workflowId: input.workflowId,
           conversationId: input.conversationId,
           workspaceId: input.workspaceId,
@@ -195,10 +201,10 @@ export async function createPendingAction(input: {
           protocolMode: "pending_action",
           state: "active",
           idempotencyKey: input.idempotencyKey,
-          opaquePayload: input.opaquePayload,
+          opaquePayload: config.standalone ? {} : input.opaquePayload,
           payloadDigest,
           integrityDigest: input.integrityDigest ?? null,
-          displaySummary: input.displaySummary ?? {},
+          displaySummary: config.standalone ? {} : input.displaySummary ?? {},
           baseHeadSha: input.baseHeadSha ?? null,
           expiresAt: input.expiresAt,
         })
@@ -515,6 +521,7 @@ export async function supersedeActivePendingActionsForWorkflow(input: {
         .returning();
       const actions = rows.map(rowToPendingAction);
       for (const action of actions) {
+        if (config.standalone) dropReview(action.id);
         await insertWorkflowEvent(tx, {
           workflowId: action.workflow_id,
           pendingActionId: action.id,
@@ -553,6 +560,7 @@ export async function expirePendingActions(now = new Date()): Promise<number> {
     .where(and(eq(pendingActions.state, "active"), sql`${pendingActions.expiresAt} <= ${now}`))
     .returning();
   for (const row of rows) {
+    if (config.standalone) dropReview(row.id);
     await appendWorkflowEvent({
       workflowId: row.workflowId,
       pendingActionId: row.id,
@@ -661,7 +669,10 @@ function setPendingActionTerminalState(input: {
       return action;
     },
     { isolationLevel: "serializable" },
-  ));
+  )).then(action => {
+    if (config.standalone && action) dropReview(action.id);
+    return action;
+  });
 }
 
 function enrichResolutionReceipt(
@@ -821,6 +832,8 @@ function rowToWorkflow(row: typeof workflows.$inferSelect): WorkflowRecord {
 }
 
 function rowToPendingAction(row: typeof pendingActions.$inferSelect): PendingActionRecord {
+  const body = config.standalone && ["active", "applying", "claimed"].includes(row.state)
+    ? readReview(row) : undefined;
   return {
     id: row.id,
     workflow_id: row.workflowId,
@@ -838,10 +851,10 @@ function rowToPendingAction(row: typeof pendingActions.$inferSelect): PendingAct
     claim_id: row.claimId,
     claim_attempt: row.claimAttempt,
     claimed_by_user_id: row.claimedByUserId,
-    opaque_payload: row.opaquePayload,
+    opaque_payload: body ?? row.opaquePayload,
     payload_digest: row.payloadDigest,
     integrity_digest: row.integrityDigest,
-    display_summary: row.displaySummary,
+    display_summary: (body?.display as Record<string, unknown> | undefined) ?? row.displaySummary,
     base_head_sha: row.baseHeadSha,
     result_receipt: row.resultReceipt ?? null,
     failure_code: row.failureCode,

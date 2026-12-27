@@ -4,10 +4,8 @@ import { ApiResponseError } from '../api/http'
 import { getGitHubStatus, getWorkspaceActivity, recheckGitHubStatus, resetGitHubIntegration, startGitHubConnect } from '../api/workspace'
 import type { WorkspaceActivityEvent, WorkspaceGitHubStatus } from '../api/contracts/workspace'
 import { McpConnectionsPanel } from './McpConnectionsPanel'
-import { isGuest } from '../runtime'
-import { useMcpLedger } from '../hooks/useMcpLedger'
+import type { LedgerAccess } from '../hooks/useMcpLedger'
 import { OwnerBinding } from './OwnerSetup'
-import { WorkspaceHeader } from './WorkspaceHeader'
 import { Dialog } from './Dialog'
 import { t } from '../i18n'
 
@@ -17,8 +15,7 @@ interface HostedBinding {
 }
 
 type Props = ({ standalone: true } | (HostedBinding & { standalone?: false })) & {
-  onNavigate: (path: '/' | '/playground') => void
-  onSignOut: () => void
+  access: LedgerAccess
 }
 
 type CheckState = 'checking' | 'complete' | 'failed'
@@ -52,11 +49,9 @@ function activityLabel(event: WorkspaceActivityEvent): string {
 
 export function WorkspaceOverview(props: Props) {
   const status = props.standalone ? null : props.status
-  const access = useMcpLedger(Boolean(props.standalone), !isGuest(), status?.github_check?.status)
+  const { access } = props
   return (
     <div className="workspace-home">
-      <WorkspaceHeader page="overview" standalone={props.standalone} connections={!access.disabled}
-        onNavigate={props.onNavigate} onSignOut={props.onSignOut} />
       <main className="workspace-overview">
         <div className="workspace-overview__heading">
           <p className="workspace-overview__eyebrow">{status?.workspace.name ?? t('owner.workspace')}</p>

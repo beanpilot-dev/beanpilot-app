@@ -22,6 +22,7 @@ export async function prepareChatRequest(input: ChatRequestApplicationInput, dep
   const clientRequestId = input.clientRequestId || null;
 
   const workspace = await deps.requireOwnerWorkspace(input.userId);
+  let selection: PreparedChatRequest["selection"];
   let conversation = providedContextId
     ? await deps.getConversation(contextId)
     : null;
@@ -35,7 +36,10 @@ export async function prepareChatRequest(input: ChatRequestApplicationInput, dep
       return preparationError(404, "Conversation not found", input.requestId);
     }
   } else {
-    conversation = await deps.createConversation(input.userId, TEMP_CONVERSATION_NAME);
+    selection = await deps.chooseModel?.(input.userId, contextId, false, input.modelChoice);
+    conversation = selection ? await deps.getConversation(contextId)
+      : await deps.createConversation(input.userId, TEMP_CONVERSATION_NAME);
+    if (!conversation) return preparationError(409, "Conversation unavailable", input.requestId);
     contextId = conversation.id;
     logChatRequest(input, "info", "chat.conversation.created", {
       workspace_id: workspace.id,
@@ -63,15 +67,29 @@ export async function prepareChatRequest(input: ChatRequestApplicationInput, dep
     return recoveredResult(contextId, activeRun, input, deps);
   }
 
+  if (providedContextId) selection = await deps.chooseModel?.(input.userId, contextId, true, input.modelChoice);
+  if (!config.enableChatAttachments && input.filePaths?.length) {
+    await discardChatAttachments(input.filePaths, config.uploadDir);
+    return preparationError(400, "Attachments are disabled", input.requestId);
+  }
+  const model = selection?.model ?? deps.model;
   let uploadedFiles: Awaited<ReturnType<typeof readChatAttachments>>;
   try {
-    uploadedFiles = await readChatAttachments(input.filePaths ?? [], config.uploadDir);
+    uploadedFiles = await readChatAttachments(input.filePaths ?? [], config.uploadDir, {
+      textOnly: selection?.source === "personal",
+    });
   } catch (error) {
     const reason = error instanceof ChatAttachmentError ? error.code : "INVALID_PATH";
     logChatRequest(input, "warn", "chat.attachment.rejected", {
       workspace_id: workspace.id,
       reason,
     });
+    if (reason === "TEXT_ONLY") {
+      const code = "model_text_attachments_only";
+      return { kind: "result", result: {
+        kind: "error", statusCode: 415, body: { code, detail: code, request_id: input.requestId },
+      } };
+    }
     return preparationError(400, "Uploaded file could not be processed", input.requestId);
   }
 
@@ -95,7 +113,7 @@ export async function prepareChatRequest(input: ChatRequestApplicationInput, dep
     conversationId: contextId,
     ...await deps.loadContextWindow(contextId),
     trigger: message,
-    model: deps.model,
+    model,
     promptVersion,
     ledgerHead,
   });
@@ -116,10 +134,11 @@ export async function prepareChatRequest(input: ChatRequestApplicationInput, dep
     },
     clientRequestId,
     requestId: input.requestId,
-    model: deps.model,
+    model,
     agentVersion: "srv-chat-dispatch",
     promptVersion,
     contextManifest: assembledContext.manifest,
+    selection,
   });
 
   if (runStart.reused) {
@@ -167,6 +186,7 @@ export async function prepareChatRequest(input: ChatRequestApplicationInput, dep
       providedContextId,
       message,
       uploadedFiles,
+      selection,
       workspace,
       conversation,
       priorForAgent: assembledContext.messages,

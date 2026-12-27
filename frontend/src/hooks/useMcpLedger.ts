@@ -26,7 +26,10 @@ export function canPropose(capabilities: McpCapabilities): boolean {
   return capabilities.scopes.includes('ledger:propose') && capabilities.tools.includes('prepare_change_set')
 }
 
-export async function loadMcpLedger(standalone: boolean, signal: AbortSignal): Promise<LedgerState> {
+export async function loadMcpLedger(standalone: boolean, signal: AbortSignal, canManageConnections = true): Promise<LedgerState> {
+  if (!canManageConnections) {
+    return { disabled: true, check: standalone ? await getStandaloneWorkspace(signal) : undefined }
+  }
   try {
     const ledger = await getMcpLedger(signal)
     const { status, binding, request_id } = ledger
@@ -46,7 +49,7 @@ export async function loadMcpLedger(standalone: boolean, signal: AbortSignal): P
   }
 }
 
-export function useMcpLedger(standalone: boolean, enabled: boolean, source?: string) {
+export function useMcpLedger(standalone: boolean, enabled: boolean, source?: string, canManageConnections = true) {
   const [state, setState] = useState<LedgerState>({})
   const [checking, setChecking] = useState(enabled)
   const [attempt, setAttempt] = useState(0)
@@ -58,7 +61,7 @@ export function useMcpLedger(standalone: boolean, enabled: boolean, source?: str
     void Promise.resolve().then(async () => {
       if (signal.aborted) return
       try {
-        const next = await loadMcpLedger(standalone, signal)
+        const next = await loadMcpLedger(standalone, signal, canManageConnections)
         if (!signal.aborted) setState(next)
       } catch (error) {
         const denied = error instanceof ApiResponseError && [401, 403].includes(error.status)
@@ -68,11 +71,11 @@ export function useMcpLedger(standalone: boolean, enabled: boolean, source?: str
       }
     })
     return () => controller.abort()
-  }, [standalone, enabled, source, attempt])
+  }, [standalone, enabled, source, canManageConnections, attempt])
   return {
     ...state,
     checking,
-    disabled: !enabled || Boolean(state.disabled) || state.check?.status === 'denied',
+    disabled: !enabled || !canManageConnections || Boolean(state.disabled) || state.check?.status === 'denied',
     refresh: () => setAttempt(value => value + 1),
   }
 }

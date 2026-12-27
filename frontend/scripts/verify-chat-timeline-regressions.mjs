@@ -143,8 +143,10 @@ const checks = [
       && hook.includes("mountedRef.current = false")
       && hook.includes("activeStreamRef.current = null")
       && hook.includes("const ownsActiveStream = () => ownsChatStream(")
-      && /const handleSelect = \(conv: Conversation\) => \{\s*setDraftKey/s.test(app)
-      && /const handlePopState = \(\) => \{\s*setDraftKey/s.test(app),
+      && app.includes("key={chat.instance}")
+      && app.includes("instance: (current?.instance ?? 0) + 1")
+      && app.includes("current && { ...current, conversation: conv }")
+      && app.includes("currentAppPath() === '/playground'"),
   },
   {
     name: "active run recovery is terminal-state driven beyond discovery timeout",

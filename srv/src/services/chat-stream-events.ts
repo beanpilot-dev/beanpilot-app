@@ -1,3 +1,4 @@
+import { chatPreview } from "./standalone-publication.js";
 import type { ChatUsageSummary } from "../db/usage-events.js";
 import { summarizePendingAction, type PendingActionSummary } from "../db/workflows.js";
 import {
@@ -80,7 +81,10 @@ export async function* processChatChunk(
   }
   const pendingAction = extractPendingActionChunk(chunk);
   if (pendingAction) {
+    const binding = prepared.selection?.binding;
+    const preview = binding && chatPreview(pendingAction.opaquePayload, binding, input.userId);
     const created = await deps.createPendingAction({
+      standaloneDigest: preview?.digest,
       workflowId: workflow.id,
       conversationId: contextId,
       workspaceId: workspace.id,
@@ -91,8 +95,8 @@ export async function* processChatChunk(
       opaquePayload: pendingAction.opaquePayload,
       integrityDigest: pendingAction.integrityDigest,
       displaySummary: pendingAction.displaySummary,
-      baseHeadSha: pendingAction.baseHeadSha,
-      expiresAt: pendingAction.expiresAt,
+      baseHeadSha: preview?.base ?? pendingAction.baseHeadSha,
+      expiresAt: preview?.expiresAt ?? pendingAction.expiresAt,
     });
     // The host has persisted a reviewable action, even if delivery is cancelled.
     state.approvalReadyMs ??= Math.floor(performance.now() - state.startedAt);

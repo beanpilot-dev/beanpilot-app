@@ -31,6 +31,7 @@ export { lastAssistantContent };
 export const TEMP_CONVERSATION_NAME = "Untitled conversation";
 
 export async function generateAndPersistTitle(input: {
+  selection?: import("../services/model-policy.js").ChatSelection;
   logger: Parameters<typeof logOperationalEvent>[0];
   logContext: Record<string, unknown>;
   requestId: string;
@@ -42,8 +43,9 @@ export async function generateAndPersistTitle(input: {
   const result = await dispatchConversationTitle({
     user_id: input.userId,
     request_id: input.requestId,
-    api_key: config.llmApiKey,
-    model: config.llmModel,
+    api_key: input.selection?.source === "personal" ? "" : config.llmApiKey,
+    selection: input.selection,
+    model: input.selection?.model ?? config.llmModel,
     query: input.query,
   }, {
     logger: input.logger,

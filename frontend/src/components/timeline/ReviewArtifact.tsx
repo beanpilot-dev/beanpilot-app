@@ -7,15 +7,18 @@ export function isDiffContent(content: string | undefined): boolean {
   return content.includes('@@ -') && content.includes('@@')
 }
 
-function splitDiff(content: string): { header: string[]; lines: string[] } {
-  const fenced = content.match(/```(?:diff)?\n([\s\S]*?)```/)
-  const source = fenced?.[1] ?? content
-  const lines = source.trim().split('\n')
-  const hunkIdx = lines.findIndex((line) => line.startsWith('@@'))
-  if (hunkIdx > 0) {
-    return { header: lines.slice(0, hunkIdx), lines: lines.slice(hunkIdx) }
-  }
-  return { header: [], lines }
+function splitDiff(content: string) {
+  // A sealed Git diff can contain literal Markdown fences inside a directive.
+  const source = content.match(/^```(?:diff)?\n([\s\S]*)\n```\s*$/)?.[1] ?? content
+  return source.split(/(?=^diff --git )/m).map((part) => {
+    const lines = part.replace(/\n$/, '').split('\n')
+    const hunk = lines.findIndex(line => line.startsWith('@@'))
+    const header = hunk > 0 ? lines.splice(0, hunk) : []
+    const path = ['+++ ', '--- '].map(prefix =>
+      header.find(line => line.startsWith(prefix))?.slice(4).split('\t')[0],
+    ).find(value => value && value !== '/dev/null')
+    return { header, lines, path: path?.replace(/^[ab]\//, '') }
+  })
 }
 
 export function DiffBlock({
@@ -29,61 +32,37 @@ export function DiffBlock({
   validation?: string | null
   footerNote?: string | null
 }) {
-  const { header, lines } = splitDiff(content)
-  const fileLabel = title ?? header.find((line) => line.startsWith('+++') || line.startsWith('---')) ?? header[0] ?? t('diff.fileFallback')
-
+  const files = splitDiff(content)
   return (
     <article className="review-artifact">
       <header className="review-artifact__header">
         <div>
           <span className="review-artifact__eyebrow">{t('agent.previewReady')}</span>
-          <code>{fileLabel.replace(/^[+-]{3}\s*/, '')}</code>
+          {title && <code>{title}</code>}
         </div>
       </header>
-      <div className="diff-block">
-        {header.length > 0 && (
-          <div className="diff-block__header">
-            {header.map((line, index) => (
-              <span key={`${line}-${index}`}>{line}</span>
-            ))}
+      {files.map(({ header, lines, path }, fileIndex) => (
+        <div className="diff-block" key={fileIndex}>
+          {header.length > 0 && (
+            <details className="diff-block__header" open={!path}>
+              <summary>{path ?? t('diff.fileFallback')}</summary>
+              <pre>{header.join('\n')}</pre>
+            </details>
+          )}
+          <div className="diff-block__lines">
+            {lines.map((line, index) => {
+              const prefix = line[0]
+              const kind = prefix === '+' ? 'add' : prefix === '-' ? 'remove' : prefix === ' ' ? 'ctx' : 'hunk'
+              return (
+                <div key={index} className={`diff-line diff-line--${kind}`}>
+                  <span className="diff-line__pfx">{kind === 'add' || kind === 'remove' ? prefix : ''}</span>
+                  <span className="diff-line__content">{kind === 'hunk' ? line : line.slice(1)}</span>
+                </div>
+              )
+            })}
           </div>
-        )}
-        <div className="diff-block__lines">
-          {lines.map((line, index) => {
-            const prefix = line[0]
-            if (prefix === '+') {
-              return (
-                <div key={`${line}-${index}`} className="diff-line diff-line--add">
-                  <span className="diff-line__pfx">+</span>
-                  <span className="diff-line__content">{line.slice(1)}</span>
-                </div>
-              )
-            }
-            if (prefix === '-') {
-              return (
-                <div key={`${line}-${index}`} className="diff-line diff-line--remove">
-                  <span className="diff-line__pfx">-</span>
-                  <span className="diff-line__content">{line.slice(1)}</span>
-                </div>
-              )
-            }
-            if (prefix === ' ') {
-              return (
-                <div key={`${line}-${index}`} className="diff-line diff-line--ctx">
-                  <span className="diff-line__pfx"></span>
-                  <span className="diff-line__content">{line.slice(1)}</span>
-                </div>
-              )
-            }
-            return (
-              <div key={`${line}-${index}`} className="diff-line diff-line--hunk">
-                <span className="diff-line__pfx"></span>
-                <span className="diff-line__content">{line}</span>
-              </div>
-            )
-          })}
         </div>
-      </div>
+      ))}
       <footer className="review-artifact__footer">
         <span><CheckCircle2 size={15} />{validation || t('agent.beanCheckPassed')}</span>
         <span>{footerNote || t('agent.confirmWillCommit')}</span>

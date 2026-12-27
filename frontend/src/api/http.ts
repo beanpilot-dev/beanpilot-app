@@ -1,9 +1,34 @@
-import { isGuest } from '../runtime'
+import { isGuest, isOwnerRuntime } from '../runtime'
 import { demoFetch } from './demo'
 
-export const apiFetch: typeof fetch = isGuest()
-  ? demoFetch
-  : (input, init) => globalThis.fetch(input, init)
+const ownerEpochHeader = 'x-beanpilot-owner-epoch'
+let ownerEpoch: string | null = null
+let staleOwner = false
+
+// Keep the first authenticated identity for the lifetime of this document.
+// A stale tab must never adopt the new cookie and submit its old drafts.
+export function ownerBindingKey(): string {
+  return ownerEpoch ?? 'standalone'
+}
+
+export const apiFetch: typeof fetch = isGuest() ? demoFetch : async (input, init) => {
+  if (!isOwnerRuntime()) return globalThis.fetch(input, init)
+  if (staleOwner) throw new Error('Owner session changed')
+  const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined))
+  if (ownerEpoch) headers.set(ownerEpochHeader, ownerEpoch)
+  const response = await globalThis.fetch(input, { ...init, headers, redirect: 'error' })
+  const epoch = response.headers.get(ownerEpochHeader)
+  if (staleOwner) throw new Error('Owner session changed')
+  // A rejected provider key also returns 401, with the original session tag.
+  if (ownerEpoch && (epoch ? ownerEpoch !== epoch : response.status === 401)) {
+    staleOwner = true
+    document.documentElement.inert = true
+    window.location.reload()
+    throw new Error('Owner session changed')
+  }
+  if (!ownerEpoch && epoch) ownerEpoch = epoch
+  return response
+}
 
 export const BASE = isGuest() ? '/api' : (import.meta.env.VITE_API_BASE ?? '/api')
 

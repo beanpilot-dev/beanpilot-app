@@ -1,3 +1,5 @@
+import { config } from "../config.js";
+import { getConversation } from "../db/conversations.js";
 import { FastifyInstance } from "fastify";
 import { resolveWorkspaceStorage } from "../services/workspace-storage.js";
 import { PendingActionApplicationService, requireClaimId, continuationFromAction } from "../services/pending-action-application.js";
@@ -51,6 +53,17 @@ const pendingActionApplication = new PendingActionApplicationService();
 export default async function pendingActionRoutes(app: FastifyInstance) {
   app.addHook("preHandler", requireAuth);
   app.addHook("preHandler", rateLimit("pendingAction"));
+  if (config.standalone) app.addHook("preHandler", async (request, reply) => {
+    // Core combines a standalone turn into one sealed change set.
+    const { id } = request.params as { id?: string };
+    const action = id ? await getPendingAction(id) : null;
+    const conversation = action && await getConversation(action.conversation_id);
+    if (request.headers.authorization || !conversation || conversation.user_id !== request.user!.id
+      || conversation.workspace_id !== request.standaloneOwner?.workspace.id) {
+      return reply.code(404).send({ detail: "Not found" });
+    }
+    reply.header("Cache-Control", "no-store");
+  });
 
   app.post<{ Params: { workflowId: string }; Body: ResolutionBody }>(
     "/workflows/:workflowId/confirm-all",
@@ -481,7 +494,8 @@ export default async function pendingActionRoutes(app: FastifyInstance) {
         reply.code(404);
         return { status: "error", error: { code: "NOT_FOUND", message: "Pending action not found", request_id: requestId } };
       }
-      if ((result.status === "discarded" || result.status === "already_resolved") && result.action.state === "discarded") {
+      if (result.action.state !== "discarded") return reply.code(409).send(resolutionConflict(requestId));
+      if (result.status === "discarded" || result.status === "already_resolved") {
         await appendPendingActionUserReceipt({
           action: result.action,
           actionKind: "cancel",
@@ -542,7 +556,8 @@ export default async function pendingActionRoutes(app: FastifyInstance) {
         reply.code(404);
         return { status: "error", error: { code: "NOT_FOUND", message: "Pending action not found", request_id: requestId } };
       }
-      if (result.status === "superseded" || result.action.state === "superseded") {
+      if (result.action.state !== "superseded") return reply.code(409).send(resolutionConflict(requestId));
+      if (result.status === "superseded" || result.status === "already_resolved") {
         await appendPendingActionUserReceipt({
           action: result.action,
           actionKind: "request_changes",
@@ -583,6 +598,11 @@ export default async function pendingActionRoutes(app: FastifyInstance) {
       };
     },
   );
+}
+
+function resolutionConflict(requestId: string) {
+  return { status: "error", error: { code: "PENDING_ACTION_CONFLICT",
+    message: "The review changed in another request. Refresh before continuing.", request_id: requestId } };
 }
 
 function safeResolutionKey(value: unknown): string | null {

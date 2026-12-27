@@ -5,3 +5,9 @@ export function isGuest(): boolean {
 
 export const appPath = (path: string) => isGuest() ? '/demo' + path : path
 export const currentAppPath = () => location.pathname.slice(appPath('').length) || '/'
+
+// Set once before React mounts. Owner chat never trusts a cached review
+// across a reload, a server restart or a binding change.
+let ownerRuntime = false
+export function setOwnerRuntime(value: boolean) { ownerRuntime = value }
+export function isOwnerRuntime() { return ownerRuntime }

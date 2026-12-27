@@ -129,6 +129,7 @@ function isSafeIdentifier(value: unknown): value is string {
 
 function isSensitiveKey(key: string, value: unknown): boolean {
   const normalized = key.toLowerCase().replace(/[-\s]/g, "_");
+  if (["key", "proof", "grant", "envelope", "credential"].includes(normalized)) return true;
   if (SAFE_DIAGNOSTIC_KEYS.has(normalized)) {
     return false;
   }

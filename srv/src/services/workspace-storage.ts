@@ -1,3 +1,6 @@
+import { getConversation } from "../db/conversations.js";
+import { modelScope } from "./model-policy.js";
+import type { DeploymentBinding } from "./standalone-runtime.js";
 import type { FastifyBaseLogger } from "fastify";
 import { config as runtime } from "../config.js";
 import { getLedgerConfig } from "../db/onboarding.js";
@@ -26,6 +29,7 @@ export type WorkspaceStorage = {
 } & (
   | { kind: "github"; repositoryId: string }
   | { kind: "ephemeral" }
+  | { kind: "standalone"; binding: DeploymentBinding }
 );
 
 // Only the server-owned workspace selects storage. Resolve credentials after
@@ -34,9 +38,23 @@ export async function resolveWorkspaceStorage(
   workspace: Workspace,
   context: StorageContext,
 ): Promise<WorkspaceStorage | null> {
-  // This transport requires a repository credential and layout. Standalone
-  // workspaces only use the authenticated private ledger protocol.
-  if (runtime.standalone || workspace.storage_kind === "standalone") return null;
+  if (runtime.standalone || workspace.storage_kind === "standalone") {
+    if (!runtime.standalone || workspace.storage_kind !== "standalone" || !context.conversationId) return null;
+    const scope = await modelScope(context.userId);
+    if (!scope.binding || scope.workspaceId !== workspace.id) return null;
+    const id = context.conversationId;
+    return {
+      kind: "standalone", binding: scope.binding,
+      // Never sent on the bound protocol. Core resolves its configured layout.
+      ledger: { entry_path: "", sidecar_main_path: "", sidecar_write_dir: "" },
+      async acquireRepository() {
+        const current = await getConversation(id);
+        if (!current || current.workspace_id !== scope.workspaceId || current.user_id !== scope.userId
+          || (await modelScope(context.userId)).bindingId !== scope.bindingId) return null;
+        return { url: "", token: "" };
+      },
+    };
+  }
   const workspaceId = workspace.id;
   const logContext = { ...context, workspaceId };
   if (workspace.integration_status !== "ready") {

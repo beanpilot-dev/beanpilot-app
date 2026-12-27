@@ -1,3 +1,4 @@
+import { modelBindingId } from "../services/model-catalog.js";
 import { randomUUID } from "node:crypto";
 import { hashPassword, verifyPassword } from "better-auth/crypto";
 import { and, eq, exists, gt, isNotNull, sql } from "drizzle-orm";
@@ -103,6 +104,13 @@ export async function configureStandaloneOwner(command: "init" | "rebind", input
         // create must either finish before this delete or see the new binding.
         await tx.select({ id: standaloneBindings.workspaceId }).from(standaloneBindings)
           .where(eq(standaloneBindings.workspaceId, owner.workspace.id)).for("update");
+        if (await publicationPending(owner.workspace.id, tx)) {
+          return { ok: false, code: "publication_unconfirmed" };
+        }
+        await tx.execute(sql`DELETE FROM personal_model_credentials WHERE workspace_id=${owner.workspace.id}`);
+        await tx.execute(sql`DELETE FROM model_selections WHERE workspace_id=${owner.workspace.id}`);
+        // A later A→B→A rebind must not resurrect old conversations.
+        await tx.execute(sql`UPDATE conversations SET standalone_binding_id=NULL WHERE workspace_id=${owner.workspace.id}`);
         const retired = await tx.delete(mcpConnections).where(and(
           eq(mcpConnections.workspaceId, owner.workspace.id), isNotNull(mcpConnections.standaloneSourceId),
         )).returning({ id: mcpConnections.id });
@@ -125,4 +133,33 @@ export async function configureStandaloneOwner(command: "init" | "rebind", input
     }
     return { ok: true, code: status };
   });
+}
+
+// Serialize the last authorization check with owner rebind. Keep the mark
+// until Git has a definite outcome, including across process restarts.
+export async function beginChatPublication(input: {
+  workspaceId: string; userId: string; actionId: string; claimId: string;
+  binding: NonNullable<Awaited<ReturnType<typeof getStandaloneOwner>>>["binding"];
+}) {
+  const { workspaceId, userId, binding } = input;
+  return getDb().transaction(async tx => {
+    const locked = await tx.execute(sql`SELECT 1 FROM standalone_bindings WHERE workspace_id=${workspaceId}
+      AND owner_user_id=${userId} AND source_id=${binding.source_id} AND branch=${binding.branch}
+      AND config_version=${binding.config_version} FOR UPDATE`);
+    if (!locked.rowCount || await publicationPending(workspaceId, tx)) return false;
+    const mark = await tx.execute(sql`UPDATE pending_actions SET standalone_dispatched_at=NOW()
+      WHERE id=${input.actionId} AND workspace_id=${workspaceId}
+      AND claimed_by_user_id=${userId} AND claim_id=${input.claimId} AND state='applying'
+      AND standalone_dispatched_at IS NULL AND expires_at>NOW()
+      AND EXISTS (SELECT 1 FROM conversations c WHERE c.id=pending_actions.conversation_id
+        AND c.workspace_id=${workspaceId} AND c.user_id=${userId}
+        AND c.standalone_binding_id=${modelBindingId(binding)})`);
+    return Boolean(mark.rowCount);
+  });
+}
+
+export async function publicationPending(workspaceId: string, db: Pick<Database, "execute"> = getDb()) {
+  const match = await db.execute(sql`SELECT 1 FROM pending_actions
+    WHERE workspace_id=${workspaceId} AND state='applying' AND standalone_dispatched_at IS NOT NULL`);
+  return Boolean(match.rowCount);
 }

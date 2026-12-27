@@ -1,3 +1,4 @@
+import { ModelError, type ModelSelection } from './models'
 import type { ChatChunk } from './contracts/chat'
 import { apiFetch, BASE, readErrorDetail } from './http'
 
@@ -10,6 +11,7 @@ export function streamChat(
   onErrorChunk: (chunk: ChatChunk) => void,
   onDone: () => void,
   onError: (err: Error, streamStarted: boolean) => void,
+  choice?: ModelSelection,
 ): AbortController {
   const ctrl = new AbortController()
   let streamStarted = false
@@ -23,12 +25,14 @@ export function streamChat(
       file_paths: filePaths,
       client_request_id: clientRequestId,
       history_mode: 'incremental',
+      model_choice: choice,
     }),
     signal: ctrl.signal,
     credentials: 'include',
   })
     .then(async (res) => {
       if (!res.ok || !res.body) {
+        if (choice) throw new ModelError((await res.json().catch(() => null))?.code)
         const detail = await readErrorDetail(res)
         throw new Error(detail)
       }
@@ -60,6 +64,7 @@ export function streamChat(
           } catch { /* skip malformed */ }
         }
       }
+      if (choice) throw new ModelError('model_unavailable')
       onDone()
     })
     .catch((err) => { if (!ctrl.signal.aborted) onError(err, streamStarted) })

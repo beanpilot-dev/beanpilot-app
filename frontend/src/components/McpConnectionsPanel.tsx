@@ -12,7 +12,7 @@ interface Props {
   status: WorkspaceGitHubStatus | null
   standalone?: boolean
   access: LedgerAccess
-  detailed?: boolean
+  onBackToOverview?: () => void
 }
 
 export function isMcpManagementReady(status: WorkspaceGitHubStatus | null): boolean {
@@ -35,7 +35,8 @@ export async function copyEndpointToClipboard(endpoint: string): Promise<boolean
   return true
 }
 
-export function McpConnectionsPanel({ status, standalone, access, detailed = false }: Props) {
+export function McpConnectionsPanel({ status, standalone, access, onBackToOverview }: Props) {
+  const detailed = Boolean(onBackToOverview)
   const [accessConnection, setAccessConnection] = useState<McpConnectionSummary | null>(null)
   const [connections, setConnections] = useState<McpConnectionSummary[]>([])
   const [csrfToken, setCsrfToken] = useState('')
@@ -191,7 +192,7 @@ export function McpConnectionsPanel({ status, standalone, access, detailed = fal
           <Heading id="mcp-management-title">{t('mcpConnections.title')}</Heading>
           <p>{t('mcpConnections.body')}</p>
         </div>
-        {detailed && <a className="mcp-management__overview-link" href="/">{t('mcpConnections.backToOverview')}</a>}
+        {detailed && <button type="button" className="mcp-management__overview-link" onClick={onBackToOverview}>{t('mcpConnections.backToOverview')}</button>}
       </div>
 
       {!githubReady && (

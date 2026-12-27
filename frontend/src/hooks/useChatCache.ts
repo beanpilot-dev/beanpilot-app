@@ -1,4 +1,4 @@
-import { isGuest } from '../runtime'
+import { isGuest, isOwnerRuntime } from '../runtime'
 import type { Message } from './chat-state'
 
 // Reloading a demo must drop transcripts, including in-flight messages.
@@ -8,14 +8,14 @@ const memoryCache = {
   setItem: (key: string, value: string) => { temporary.set(key, value) },
   removeItem: (key: string) => { temporary.delete(key) },
 }
-const chatCache = () => isGuest() ? memoryCache : localStorage
+const chatCache = () => isOwnerRuntime() ? null : isGuest() ? memoryCache : localStorage
 
 const STORAGE_KEY = (convId: string) => `chat_messages_${convId}`
 const PENDING_REQUEST_KEY = (convId: string) => `chat_pending_request_${convId}`
 
 function readMessages(convId: string): Message[] | null {
   try {
-    const raw = chatCache().getItem(STORAGE_KEY(convId))
+    const raw = chatCache()?.getItem(STORAGE_KEY(convId))
     return raw ? (JSON.parse(raw) as Message[]) : null
   } catch {
     return null
@@ -44,8 +44,8 @@ export function cachedRecovery(convId: string) {
 // interrupt the stream or prevent recovery from server history.
 function writeCache(key: string, value: unknown) {
   try {
-    if (value === null) chatCache().removeItem(key)
-    else chatCache().setItem(key, JSON.stringify(value))
+    if (value === null) chatCache()?.removeItem(key)
+    else chatCache()?.setItem(key, JSON.stringify(value))
   } catch {
     // Keep the in-memory conversation usable.
   }
@@ -61,7 +61,7 @@ export function savePendingRequest(convId: string, clientRequestId: string) {
 
 export function loadPendingRequestId(convId: string): string | null {
   try {
-    const raw = chatCache().getItem(PENDING_REQUEST_KEY(convId))
+    const raw = chatCache()?.getItem(PENDING_REQUEST_KEY(convId))
     if (!raw) return null
     const parsed = JSON.parse(raw) as { clientRequestId?: unknown }
     return typeof parsed.clientRequestId === 'string' ? parsed.clientRequestId : null

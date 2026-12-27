@@ -131,6 +131,7 @@ function dependencies(overrides: Partial<ChatRequestApplicationDependencies> = {
   const messages: ConversationMessageRecord[] = [];
   const base: ChatRequestApplicationDependencies = {
     ...defaultChatRequestApplicationDependencies,
+    chooseModel: async () => undefined,
     newContextId: () => "conversation-new",
     requireOwnerWorkspace: async () => workspace as never,
     createConversation: async () => conversation("conversation-new"),
@@ -219,6 +220,94 @@ async function collect(result: Awaited<ReturnType<ChatRequestApplicationService[
   const events: ChatApplicationEvent[] = [];
   for await (const event of result.events) events.push(event);
   return events;
+}
+
+const personal = {
+  userId: input.userId, workspaceId: workspace.id, source: "personal" as const, bindingId: "hosted",
+  provider: "openai", domain: "api.openai.com", model: "gpt-4o-mini", credential_version: "test", revision: "fixture",
+};
+
+{
+  const { standalone, ledgerRuntimeSecret } = config;
+  const originalFetch = globalThis.fetch;
+  const binding = { source_id: "sha256:" + "a".repeat(64), branch: "main", config_version: "sha256:" + "b".repeat(64) };
+  const dispatched: string[] = [];
+  const service = new ChatRequestApplicationService(dependencies({
+    chooseModel: async () => ({ ...personal, binding, bindingId: "standalone" }),
+    generateTitle: async () => { dispatched.push("title"); return null; },
+    dispatchChat: async function* () { dispatched.push("chat"); },
+  }));
+  try {
+    config.standalone = true;
+    config.ledgerRuntimeSecret = "synthetic";
+    for (const contextId of [undefined, input.contextId]) {
+      let payload;
+      globalThis.fetch = async (_, options) => {
+        payload = JSON.parse(String(options?.body));
+        return Response.json({
+          status: "ok", binding: { ...binding, source_id: "sha256:" + "c".repeat(64) },
+          preflight: { status: "CLEAN" }, capabilities: ["preflight"],
+        });
+      };
+      const events = await collect(await service.handle({ ...input, contextId }));
+      nodeAssert.equal(payload?.operation, "preflight");
+      nodeAssert.deepEqual(payload.binding, binding);
+      nodeAssert.equal(payload.query, undefined);
+      nodeAssert.ok(events.some(event => event.type === "fatal"));
+      nodeAssert.deepEqual(dispatched, [], "a changed runtime must receive neither title nor chat");
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    Object.assign(config, { standalone, ledgerRuntimeSecret });
+  }
+}
+
+{
+  const originalUploadDir = config.uploadDir;
+  const originalAttachments = config.enableChatAttachments;
+  const uploadDir = await mkdtemp(join(tmpdir(), "beanpilot-model-images-"));
+  const file = join(uploadDir, "generated.PNG");
+  const csv = join(uploadDir, "generated.csv");
+  const image = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const dispatched: string[] = [];
+  config.uploadDir = uploadDir;
+  try {
+    const service = new ChatRequestApplicationService(dependencies({
+      chooseModel: async (_user, _id, _existing, raw) => raw === "personal" ? personal : undefined,
+      dispatchChat: async function* (request) {
+        dispatched.push(request.uploaded_files![0].filename);
+        yield { type: "history_snapshot", messages: [{ role: "user", content: "hello" }, { role: "assistant", content: "Done" }] };
+      },
+    }));
+    Object.assign(config, { enableChatAttachments: false });
+    await writeFile(csv, "synthetic");
+    const disabled = await service.handle({ ...input, modelChoice: "personal", filePaths: [csv] });
+    assert(disabled.kind === "error" && disabled.statusCode === 400, "disabled attachments must not be sent");
+    await nodeAssert.rejects(stat(csv));
+    await writeFile(csv, "synthetic");
+    const builtinDisabled = await service.handle({ ...input, filePaths: [csv] });
+    assert(builtinDisabled.kind === "error" && builtinDisabled.statusCode === 400, "built-in attachments disabled");
+    await nodeAssert.rejects(stat(csv));
+    Object.assign(config, { enableChatAttachments: true });
+    await writeFile(file, image);
+    await writeFile(csv, "synthetic");
+    const rejected = await service.handle({ ...input, modelChoice: "personal", filePaths: [csv, file] });
+    assert(rejected.kind === "error", "personal models reject mixed image and text batches");
+    nodeAssert.equal(rejected.statusCode, 415);
+    nodeAssert.equal(rejected.body.code, "model_text_attachments_only");
+    nodeAssert.deepEqual(dispatched, []);
+    await nodeAssert.rejects(stat(file));
+    await nodeAssert.rejects(stat(csv));
+    await writeFile(file, image);
+    await writeFile(csv, "synthetic");
+    await collect(await service.handle({ ...input, filePaths: [file] }));
+    await collect(await service.handle({ ...input, modelChoice: "personal", filePaths: [csv] }));
+    nodeAssert.deepEqual(dispatched, ["generated.PNG", "generated.csv"]);
+  } finally {
+    Object.assign(config, { enableChatAttachments: originalAttachments });
+    config.uploadDir = originalUploadDir;
+    await rm(uploadDir, { recursive: true, force: true });
+  }
 }
 
 {
@@ -402,6 +491,8 @@ for (const [code, safeMessage] of [
 {
   const uploadDir = await mkdtemp(join(tmpdir(), "beanpilot-chat-request-"));
   const originalUploadDir = config.uploadDir;
+  const beforeEnabled = config.enableChatAttachments;
+  Object.assign(config, { enableChatAttachments: true });
   const uploadedPath = join(uploadDir, "generated.txt");
   await writeFile(uploadedPath, "date,amount\n2026-09-01,10.00\n");
   config.uploadDir = uploadDir;
@@ -436,6 +527,7 @@ for (const [code, safeMessage] of [
     nodeAssert.ok(!JSON.stringify(persistedMessage).includes(uploadedPath), "user message has no server path");
     await nodeAssert.rejects(stat(uploadedPath), "SaaS-side upload is removed after handoff");
   } finally {
+    Object.assign(config, { enableChatAttachments: beforeEnabled });
     config.uploadDir = originalUploadDir;
     await rm(uploadDir, { recursive: true, force: true });
   }

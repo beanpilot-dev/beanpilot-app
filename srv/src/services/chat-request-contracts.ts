@@ -1,3 +1,4 @@
+import type { chooseForChat, ChatSelection } from "./model-policy.js";
 import type {
   AgentRunRecord,
   getActiveRun,
@@ -29,6 +30,7 @@ export interface ChatRequestApplicationInput {
   userId: string;
   requestId: string;
   message: string;
+  modelChoice?: unknown;
   contextId?: string;
   filePaths?: string[];
   clientRequestId?: string;
@@ -43,7 +45,7 @@ export type ChatRequestApplicationResult =
   | {
     kind: "error";
     statusCode: number;
-    body: { detail: string; request_id: string };
+    body: { detail: string; code?: string; request_id: string };
   }
   | {
     kind: "stream";
@@ -52,6 +54,7 @@ export type ChatRequestApplicationResult =
   };
 
 export interface ChatRequestApplicationDependencies {
+  chooseModel?: typeof chooseForChat;
   newContextId(): string;
   requireOwnerWorkspace: typeof requireOwnerWorkspace;
   createConversation: typeof createConversation;
@@ -86,6 +89,7 @@ export interface PreparedChatRequest {
   uploadedFiles: Awaited<ReturnType<typeof readChatAttachments>>;
   workspace: Awaited<ReturnType<typeof requireOwnerWorkspace>>;
   conversation: Conversation;
+  selection?: ChatSelection;
   priorForAgent: Awaited<ReturnType<typeof assembleConversationContext>>["messages"];
   workflow: Awaited<ReturnType<typeof createWorkflow>>;
   run: AgentRunRecord;
@@ -94,7 +98,7 @@ export interface PreparedChatRequest {
 }
 
 export type ChatPreparationDependencies = Pick<ChatRequestApplicationDependencies,
-  | "newContextId" | "requireOwnerWorkspace" | "createConversation" | "getConversation"
+  | "chooseModel" | "newContextId" | "requireOwnerWorkspace" | "createConversation" | "getConversation"
   | "loadContextWindow" | "getRunByClientRequest" | "getActiveRun"
   | "startAgentRunWithMessage" | "markRunFailed" | "createWorkflow" | "resolveWorkspaceStorage"
   | "assembleConversationContext" | "buildRunEvents" | "model"

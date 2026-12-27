@@ -4,6 +4,7 @@ import { type SetStateAction, useCallback, useEffect, useRef, useState } from 'r
 import { useChatHydration } from './useChatHydration'
 import type { ChatChunk, Conversation, PendingActionResolutionResponse } from '../api/contracts/chat'
 import { confirmPendingAction, confirmWorkflowPendingActions, discardPendingAction, discardWorkflowPendingActions, requestPendingActionChanges, requestWorkflowPendingActionChanges } from '../api/pending-actions'
+import { modelError, modelFailure, type ModelSelection } from '../api/models'
 import { streamChat } from '../api/chat'
 import { triggerCacheWarmup } from '../api/cache-warmup'
 import {
@@ -28,6 +29,10 @@ import { createChatStreamBuffer } from './chat-stream-buffer'
 import { chatStreamUpdate, updateChatMessage } from './chat-stream-updates'
 
 interface UseChatOptions {
+  canSend?: boolean
+  modelChoice?: ModelSelection
+  onModelError?: (message: string) => void
+  onRejected?: () => void
   onConversationCreated?: (conversation: Conversation) => void
   onConversationUpdated?: (conversation: Conversation) => void
 }
@@ -50,6 +55,7 @@ export function useChat(conversationId: string | null, options: UseChatOptions =
   const bufferRef = useRef<ReturnType<typeof createChatStreamBuffer> | null>(null)
   const createdRef = useRef(options.onConversationCreated)
   const updatedRef = useRef(options.onConversationUpdated)
+  const canSendRef = useRef(options.canSend !== false)
   const preserveMessagesForCreatedId = useRef<string | null>(null)
   const activeConversationIdRef = useRef<string | null>(conversationId)
   const messagesRef = useRef(messages)
@@ -98,7 +104,8 @@ export function useChat(conversationId: string | null, options: UseChatOptions =
   useEffect(() => {
     createdRef.current = options.onConversationCreated
     updatedRef.current = options.onConversationUpdated
-  }, [options.onConversationCreated, options.onConversationUpdated])
+    canSendRef.current = options.canSend !== false
+  }, [options.onConversationCreated, options.onConversationUpdated, options.canSend])
 
   const { hydrateFromServer, invalidateHydration } = useChatHydration({
     conversationId,
@@ -135,8 +142,8 @@ export function useChat(conversationId: string | null, options: UseChatOptions =
     ? pendingProposals[0]?.workflow_id ?? null
     : null
   useEffect(() => {
-    if (primaryPendingProposal?.id) triggerCacheWarmup()
-  }, [primaryPendingProposal?.id])
+    if (options.canSend !== false && primaryPendingProposal?.id) triggerCacheWarmup()
+  }, [options.canSend, primaryPendingProposal?.id])
   const hasPendingProposal = pendingProposals.length > 0
   useEffect(() => {
     if (isStreaming || !activeConversationId) return
@@ -155,7 +162,7 @@ export function useChat(conversationId: string | null, options: UseChatOptions =
 
   const sendMessage = useCallback(
     (text: string, filePaths: string[] = []) => {
-      if (isStreaming) return
+      if (isStreaming || !canSendRef.current) return
 
       const clientRequestId = generateId()
       const userMsg: Message = { id: generateId(), role: 'user', content: text, clientRequestId }
@@ -268,28 +275,39 @@ export function useChat(conversationId: string | null, options: UseChatOptions =
         (chunk: ChatChunk) => {
           if (!ownsActiveStream()) return
           const code = chunk.code ?? 'UNKNOWN'
+          if (options.modelChoice && (code.startsWith('MODEL_') || code.startsWith('model_'))) {
+            const description = modelError(code)
+            options.onModelError?.(description)
+            fail(description)
+            return
+          }
           fail(t('error.agentWithCode', { message: chunk.message ?? t('error.generic'), code: `\`${code}\``, reference: chunk.request_id ?? '' }))
         },
         endStream,
         (err, streamStarted) => {
           if (!ownsActiveStream()) return
+          if (options.modelChoice) {
+            options.onModelError?.(modelFailure(err))
+            if (!streamStarted) options.onRejected?.()
+          }
           if (streamStarted && activeStreamRef.current?.convId) {
             endStream()
             return
           }
-          fail(t('error.agent', { message: err.message }))
+          fail(options.modelChoice ? modelFailure(err) : t('error.agent', { message: err.message }))
           setIsStreaming(false)
           const convId = activeStreamRef.current?.convId
           if (convId) clearPendingRequest(convId, clientRequestId)
           bufferRef.current = null
           activeStreamRef.current = null
         },
+        options.modelChoice,
       )
 
       // An abort closes the client transport. The server can still be running.
       ctrl.signal.addEventListener('abort', endStream, { once: true })
     },
-    [activeConversationId, hydrateFromServer, isStreaming, setMessages],
+    [activeConversationId, hydrateFromServer, isStreaming, setMessages, options.modelChoice, options.onModelError, options.onRejected],
   )
 
   const resolvePendingAction = useCallback(async (
@@ -348,7 +366,7 @@ export function useChat(conversationId: string | null, options: UseChatOptions =
           await hydrateFromServer(activeConversationId)
           if (!ownsApproval()) return
         }
-        if (revisionText.trim()) {
+        if (canSendRef.current && revisionText.trim()) {
           setIsStreaming(false)
           continuationStarted = true
           sendMessage(revisionText)
@@ -374,27 +392,28 @@ export function useChat(conversationId: string | null, options: UseChatOptions =
       const nextIntent = kind === 'confirm' && response.continuation?.continue_after_approval
         ? response.continuation.next_intent_summary.trim()
         : ''
-      if (nextIntent) {
+      if (canSendRef.current && nextIntent) {
         setIsStreaming(false)
         continuationStarted = true
         sendMessage(nextIntent)
         return
       }
-    } catch (err) {
+    } catch {
       if (!ownsApproval()) return
-      const message = err instanceof Error ? err.message : t('error.generic')
       setMessages((prev) =>
         prev.map((item) =>
           item.pendingActions?.some((action) => action.id === primaryPendingProposal.id) || item.pendingAction?.id === primaryPendingProposal.id
             ? {
                 ...item,
                 content: item.content || pendingActionText(item.pendingAction ?? primaryPendingProposal),
-                processing: { state: 'failed', ledgerMutationState: 'reverted_or_failed_safely', summary: message },
+                processing: { state: 'failed', title: 'Review outcome unknown' },
                 isStreaming: false,
               }
             : item,
         ),
       )
+      // Another tab may already have published. Only a receipt can settle it.
+      await hydrateFromServer(activeConversationId).catch(() => {})
     } finally {
       if (ownsApproval()) {
         approvalRef.current = null
@@ -409,6 +428,7 @@ export function useChat(conversationId: string | null, options: UseChatOptions =
     }
   }, [primaryPendingProposal, resolvePendingAction])
   const requestChanges = useCallback((text: string) => {
+    if (!canSendRef.current) return
     if (primaryPendingProposal) {
       void resolvePendingAction('request_changes', text)
       return

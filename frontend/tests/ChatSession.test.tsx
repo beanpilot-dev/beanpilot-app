@@ -24,10 +24,10 @@ vi.mock('../src/hooks/useChatCache', () => ({
 
 // Capture the callbacks for a single render. Transport, cache and hydration are
 // the external effects under test; React state transitions are tested separately.
-function chatSession() {
+function chatSession(canSend = true) {
   let chat!: ReturnType<typeof useChat>
   function Session() {
-    chat = useChat('conversation')
+    chat = useChat('conversation', { canSend })
     return null
   }
   renderToStaticMarkup(<Session />)
@@ -50,6 +50,16 @@ beforeEach(() => {
 })
 
 describe('chat session callbacks', () => {
+  it('allows explicit approval without sending a follow-up when only history is available', async () => {
+    vi.mocked(confirmPendingAction).mockResolvedValue(receipt)
+    const session = chatSession(false)
+    session.sendMessage('test')
+    session.commit()
+    await vi.waitFor(() => expect(saveMessages).toHaveBeenCalledOnce())
+    expect(confirmPendingAction).toHaveBeenCalledOnce()
+    expect(streamChat).not.toHaveBeenCalled()
+  })
+
   it('ignores snapshots, failures and completions from a superseded stream', () => {
     vi.mocked(loadMessages).mockReturnValue([])
     const chat = chatSession()

@@ -2,12 +2,15 @@ import Fastify, { type FastifyRequest } from "fastify";
 import multipart from "@fastify/multipart";
 import { registerBrowserOrigins } from "./lib/cors-origins.js";
 import { config, validateConfig } from "./config.js";
-import { checkDatabaseConnection, closePool, verifyDatabaseSchema } from "./db/pool.js";
+import { getPool, checkDatabaseConnection, closePool, verifyDatabaseSchema } from "./db/pool.js";
 import { seedDevelopmentDatabase } from "./db/seed.js";
 import { verifyDeploymentDatabase } from "./db/standalone.js";
 import { sweepStandaloneProposals } from "./db/standalone-proposals.js";
 import { pendingBodies } from "./lib/standalone-proposal-memory.js";
 import healthRoutes from "./routes/health.js";
+import { createRelay } from "./services/personal-relay.js";
+import personalModelRoutes from "./routes/personal-model.js";
+import modelSelectionRoutes from "./routes/model-selection.js";
 import appRoutes from "./routes/app.js";
 import authRoutes from "./routes/auth.js";
 import activationRoutes from "./routes/activation.js";
@@ -66,7 +69,7 @@ app.addHook("onError", async (request, _reply, error) => {
   const requestId = getOrCreateRequestId(request);
   logOperationalEvent(app.log, "error", "http.request.error", {
     ...httpContext(request, requestId),
-    ...(config.standalone ? { reason: "request_failed" } : safeError(error)),
+    ...(config.standalone || request.routeOptions.url?.startsWith("/models") ? { reason: "request_failed" } : safeError(error)),
   });
 });
 
@@ -78,7 +81,18 @@ if (!config.demo && !config.standalone) await app.register(multipart, { limits: 
 await checkDatabaseConnection();
 await verifyDatabaseSchema();
 await verifyDeploymentDatabase();
-if (config.standalone) await sweepStandaloneProposals(true);
+if (!config.demo) {
+  // Retain review and selection recovery when an operator disables personal models.
+  config.modelHistory.present = Boolean((await getPool().query(`
+    SELECT 1 WHERE EXISTS (SELECT FROM model_selections)
+      OR EXISTS (SELECT FROM personal_model_credentials)
+      OR EXISTS (SELECT FROM conversations WHERE standalone_binding_id IS NOT NULL)`)).rowCount);
+}
+if (config.standalone) {
+  await sweepStandaloneProposals(true);
+  const { recoverStandaloneChat } = await import("./services/pending-action-history.js");
+  await recoverStandaloneChat();
+}
 if (config.demo) {
   const { installGuestAccess } = await import("./guest.js");
   await installGuestAccess(app);
@@ -103,7 +117,7 @@ if (config.demo) {
   await app.register(inviteRequestRoutes);
   await app.register(authRoutes);
   await app.register(cacheWarmupRoutes);
-  await app.register(uploadRoutes);
+  if (config.enableChatAttachments) await app.register(uploadRoutes);
   await app.register(githubRoutes);
   await app.register(onboardingRoutes);
   await app.register(adminRoutes);
@@ -114,10 +128,16 @@ if (config.demo) {
 
 await app.register(healthRoutes);
 await app.register(appRoutes);
-if (!config.standalone) {
+if (!config.demo) {
+  await app.register(modelSelectionRoutes);
+  await app.register(personalModelRoutes);
+}
+if (!config.standalone || config.personalModels || config.modelHistory.present) {
   await app.register(conversationRoutes);
-  await app.register(chatRoutes);
+  if (!config.standalone || config.personalModels) await app.register(chatRoutes);
   await app.register(pendingActionRoutes);
+}
+if (!config.standalone) {
   await app.register(accountRoutes);
   await app.register(workspaceActivityRoutes);
 }
@@ -150,10 +170,12 @@ const activityMaintenance = setInterval(() => { void pruneActivity(); }, 60 * 60
 activityMaintenance.unref();
 
 // Graceful shutdown
+const relay = config.personalModels ? createRelay() : null;
 const shutdown = async () => {
   app.log.info("Shutting down...");
   stopMcpMaintenance();
   clearInterval(activityMaintenance);
+  await relay?.close();
   await closePool();
   await app.close();
   process.exit(0);
@@ -163,6 +185,7 @@ process.on("SIGTERM", shutdown);
 
 // Start
 try {
+  await relay?.listen({ port: 9011, host: process.env.BEANPILOT_MODEL_RELAY_HOST || "127.0.0.1" });
   await app.listen({ port: config.port, host: config.host });
   app.log.info(`SaaS backend listening at http://${config.host}:${config.port}`);
 } catch (err) {

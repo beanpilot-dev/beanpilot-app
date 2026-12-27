@@ -1,3 +1,7 @@
+import { beginChatPublication } from "../db/standalone.js";
+import { publishSealedAction, chatPreview, standaloneFailure } from "./standalone-publication.js";
+import { dropReview } from "../lib/standalone-chat-reviews.js";
+import type { ApplyPendingActionResponse } from "./agent.js";
 import type { FastifyBaseLogger } from "fastify";
 import {
   markClaimReconciliationRequired,
@@ -118,7 +122,7 @@ export class PendingActionApplicationService {
       action_type: input.action.action_type,
     });
 
-    const result = await deps.dispatchApplyPendingAction({
+    const dispatch = input.storage.kind === "standalone" ? applyBoundReview(input) : deps.dispatchApplyPendingAction({
       repo: { url: repo.url, token: repo.token },
       user_id: input.userId,
       request_id: input.requestId,
@@ -134,7 +138,8 @@ export class PendingActionApplicationService {
       requestId: input.requestId,
       userId: input.userId,
       conversationId: input.action.conversation_id,
-    }).catch(async (error) => {
+    });
+    const result = await dispatch.catch(async (error) => {
       await deps.markClaimReconciliationRequired({
         actionId: input.action.id,
         workspaceId: input.workspaceId,
@@ -222,6 +227,7 @@ export class PendingActionApplicationService {
     const rawRevision = typeof receipt?.commit_sha === "string"
       ? receipt.commit_sha
       : typeof receipt?.revision === "string" ? receipt.revision : null;
+    if (input.storage.kind === "standalone") return;
     if (receipt?.status !== "published") return;
     try {
       await this.dependencies.recordWorkspaceActivity({
@@ -341,4 +347,31 @@ function embeddedPendingActionId(payload: Record<string, unknown>): string | nul
 function embeddedIntegrityDigest(payload: Record<string, unknown>): string | null {
   const value = payload.digest;
   return typeof value === "string" && value ? value : null;
+}
+
+async function applyBoundReview(input: PendingActionApplicationInput): Promise<{
+  ok: boolean; data: ApplyPendingActionResponse; status: number;
+}> {
+  if (input.storage.kind !== "standalone") throw new Error("Invalid storage");
+  const { binding } = input.storage;
+  const { action } = input;
+  const rejected = (code: string) => ({
+    ok: false, status: 409,
+    data: { status: "error", publication_outcome: "not_published" as const, error: { code } },
+  });
+  const preview = chatPreview(action.opaque_payload, binding, input.userId);
+  if (action.payload_digest !== preview.digest || action.base_head_sha !== preview.base
+    || Date.parse(action.expires_at) <= Date.now()) return rejected("PREVIEW_REQUIRED");
+  if (!await beginChatPublication({ workspaceId: input.workspaceId, userId: input.userId,
+    actionId: action.id, claimId: requireClaimId(action), binding })) return rejected("PREVIEW_REQUIRED");
+  const result = await publishSealedAction(binding, action.id, input.requestId, {
+    owner_user_id: input.userId, branch: binding.branch, base_head_sha: preview.base,
+    payload_digest: preview.digest, canonical_action: action.opaque_payload,
+  });
+  dropReview(action.id);
+  if (result.outcome === "unknown") throw new Error("Unconfirmed publication");
+  if (result.outcome === "failed") return rejected(standaloneFailure(result.code) ?? "PREVIEW_REQUIRED");
+  return { ok: true, status: 200, data: { status: "ok", receipt: {
+    status: "published", commit_sha: result.receipt.commit_sha, operation_id: action.id,
+  } } };
 }

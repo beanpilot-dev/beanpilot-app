@@ -1,0 +1,8 @@
+services:
+  srv:
+    volumes:
+      - type: bind
+        source: ${BEANPILOT_HOME:?}/model.key
+        target: /run/model.key
+        read_only: true
+        bind: {create_host_path: false}

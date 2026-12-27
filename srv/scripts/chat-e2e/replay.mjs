@@ -5,7 +5,7 @@ import { mock } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import Fastify from "fastify";
 import { chromium } from "playwright";
-import { firstMessage, navigateConversations, lateTitle, discardPreview } from "./journeys.mjs";
+import { leaveBeforeFirstId, firstMessage, navigateConversations, lateTitle, discardPreview } from "./journeys.mjs";
 
 let phase = "configuration";
 function check(ok, label) {
@@ -20,9 +20,10 @@ const head = () => remote("rev-parse", "HEAD");
 
 async function replay() {
   const { DATABASE_URL, AGENT_CORE_URL, APPLY_URL } = process.env;
+  const withModels = process.env.BEANPILOT_PERSONAL_MODELS === "1";
   check(new URL(DATABASE_URL).hostname === "127.0.0.1" &&
     [AGENT_CORE_URL, APPLY_URL].every((url) => /^http:\/\/127\.0\.0\.1:\d+$/.test(url))
-    && AGENT_CORE_URL !== APPLY_URL, "fixture-urls");
+    && (withModels || AGENT_CORE_URL !== APPLY_URL), "fixture-urls");
   const initial = head();
   // The real routes, persistence, SSE and application services are under test.
   // Only GitHub credentials, trusted workspace config and session are substituted.
@@ -33,6 +34,8 @@ async function replay() {
         return { url: "local-fixture", token: "local-fixture" };
       },
       invalidateExecutionToken() {},
+      checkInstallationHealth() { throw new Error("unexpected-github-probe"); },
+      getMcpRepoToken() { throw new Error("unexpected-mcp-token"); },
     },
   });
   mock.module("../../dist/db/onboarding.js", {
@@ -64,6 +67,7 @@ async function replay() {
   const workspace = { id: "fixture", name: "Fixture", integrationStatus: "ready" };
   const barrier = Promise.withResolvers();
   let browser;
+  let relay;
 
   try {
     const db = getDb();
@@ -93,22 +97,36 @@ async function replay() {
       }
     };
     phase = "server";
-    for (const route of ["chat", "conversations", "pending-actions"]) {
+    if (withModels) {
+      const { createRelay } = await import("../../dist/services/personal-relay.js");
+      config.uploadDir = process.cwd() + "/uploads";
+      relay = createRelay();
+      await relay.listen({ path: process.cwd() + "/relay/models.sock" });
+      await app.register((await import("@fastify/multipart")).default);
+      for (const route of ["model-selection", "personal-model", "upload"]) {
+        await app.register((await import(`../../dist/routes/${route}.js`)).default, { prefix: "/api" });
+      }
+    }
+    for (const route of ["app", "chat", "conversations", "pending-actions"]) {
       await app.register((await import(`../../dist/routes/${route}.js`)).default, { prefix: "/api" });
     }
     app.get("/api/auth/get-session", async () => session);
     app.get("/api/github/status", async () => ({ workspace: { ...workspace, integration_status: "ready" } }));
-    app.get("/api/app/mode", async () => ({ mode: "hosted" }));
-    app.get("/api/app/feature-flags", async () => ({}));
+    app.get("/api/workspace/activity", async () => ({ events: [] }));
+    app.get("/api/mcp/ledger", async () => ({
+      status: "unavailable", binding: null, request_id: "fixture",
+      capabilities: { developer_token: false, oauth: false, tools: [], scopes: [] },
+    }));
+    app.get("/api/mcp/connections", async () => ({ connections: [], csrf_token: "" }));
     app.post("/api/cache/warm", async () => ({ status: "ok" }));
     const frontend = new URL("../../../frontend/dist/", import.meta.url);
     app.get("/assets/:name", async (request, reply) => {
       const { name } = request.params;
-      if (!/^[a-z0-9_-]+\.(js|css)$/i.test(name)) return reply.code(404).send();
-      return reply.type(name.endsWith(".css") ? "text/css" : "text/javascript")
+      if (!/^[a-z0-9_-]+\.(js|css|svg)$/i.test(name)) return reply.code(404).send();
+      return reply.type(name.endsWith(".svg") ? "image/svg+xml" : name.endsWith(".css") ? "text/css" : "text/javascript")
         .send(await readFile(new URL(`assets/${name}`, frontend)));
     });
-    for (const path of ["/playground", "/conversations/:id"]) {
+    for (const path of ["/", "/mcp", "/models", "/playground", "/conversations/:id"]) {
       app.get(path, async (_, reply) =>
         reply.type("text/html").send(await readFile(new URL("index.html", frontend))));
     }
@@ -119,6 +137,14 @@ async function replay() {
       body: payload && JSON.stringify(payload),
       signal: AbortSignal.timeout(timeout),
     });
+    if (withModels) {
+      phase = "personal-models";
+      const { modelJourneys } = await import("./models.mjs");
+      config.browserOrigins.add(origin);
+      browser = await chromium.launch();
+      await modelJourneys(browser, origin, head, getPool(), config, api, value => { phase = value; });
+      return;
+    }
     const history = async (id) => (await api(`/conversations/${id}/history`)).json();
     const create = async () => (await (await api("/conversations", { name: "Fixture" })).json()).id;
     const resolve = (id, action = "confirm") =>
@@ -255,12 +281,15 @@ async function replay() {
     phase = "concurrent-confirm";
     config.agentCoreUrl = APPLY_URL;
     const confirmUrl = origin + "/api/pending-actions/" + action + "/confirm";
+    const reviewBadge = page.locator('.sidebar [aria-current="page"] .sidebar__item__badge');
+    await reviewBadge.waitFor();
     const firstConfirmation = page.waitForResponse(confirmUrl);
     await page.locator(".review-composer__commit").click();
     const [browserResult, concurrent] = await Promise.all([firstConfirmation, resolve(action)]);
     const statuses = [browserResult.status(), concurrent.status];
     check(statuses.includes(200) && statuses.every((s) => [200, 409].includes(s)), "claim");
     check((await resolve(action)).ok && !(await history(id)).requires_user_input, "resolved");
+    if (browserResult.ok()) await reviewBadge.waitFor({ state: "detached" });
     const published = head();
     check(remote("rev-list", "--count", initial + "..HEAD") === "1", "publish-count");
     const changed = remote("diff", "--name-only", initial, published).split("\n");
@@ -295,6 +324,10 @@ async function replay() {
       titleGate.resolve();
       deps.generateTitle = generateTitle;
     }
+
+    phase = "background-first-message";
+    await leaveBeforeFirstId(page, origin, api);
+    check(dispatches === beforeDraft + 3 && head() === published, "background-no-side-effects");
 
     phase = "discard";
     const preview = await chat("fixture-import-discard");
@@ -371,6 +404,7 @@ async function replay() {
   } finally {
     barrier.resolve();
     await browser?.close();
+    await relay?.close();
     await app.close();
     await closePool();
   }
@@ -378,7 +412,7 @@ async function replay() {
 
 replay().catch((error) => {
   // Do not print browser diagnostics, ledger information, credentials or Git output.
-  const location = error.stack?.match(/(?:replay|journeys)\.mjs:\d+/)?.[0] ?? "?";
+  const location = error.stack?.match(/(?:replay|journeys|models)\.mjs:\d+/)?.[0] ?? "?";
   console.error(`Chat E2E failed in ${phase} at ${location} (${error.name})`);
   process.exitCode = 1;
 });

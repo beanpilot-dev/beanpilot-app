@@ -1,9 +1,13 @@
 import { Check, Paperclip, Send, X } from 'lucide-react'
-import { KeyboardEvent, useEffect, useRef, useState } from 'react'
+import { KeyboardEvent, useEffect, useRef, useSyncExternalStore } from 'react'
 import { uploadFile } from '../api/uploads'
+import type { ChatDrafts } from '../hooks/useChatDrafts'
 import { t } from '../i18n'
 
 interface Props {
+  canSend?: boolean
+  drafts: ChatDrafts
+  conversationId: string | null
   mode: 'input' | 'commit'
   onSend: (text: string, filePaths?: string[]) => void
   onCommit: () => void
@@ -13,15 +17,19 @@ interface Props {
   pendingProposalCount?: number
   pendingProposalActionType?: string | null
   enableAttachments?: boolean
+  textOnlyAttachments?: boolean
   disabled: boolean
 }
 
-export const ACCEPTED_ATTACHMENT_EXTENSIONS = [
+const TEXT_EXTENSIONS = [
   '.txt',
   '.csv',
   '.md',
   '.json',
   '.xml',
+] as const
+export const ACCEPTED_ATTACHMENT_EXTENSIONS = [
+  ...TEXT_EXTENSIONS,
   '.png',
   '.jpg',
   '.jpeg',
@@ -31,7 +39,12 @@ export const ACCEPTED_ATTACHMENT_EXTENSIONS = [
 export const ACCEPTED_ATTACHMENT_ACCEPT = ACCEPTED_ATTACHMENT_EXTENSIONS.join(',')
 export const MAX_ATTACHMENT_BYTES = 2 * 1024 * 1024
 
-export function isSupportedAttachmentFile(file: Pick<File, 'name' | 'size'>): boolean {
+function isTextFile(file: { name: string }): boolean {
+  return TEXT_EXTENSIONS.some(extension => file.name.toLowerCase().endsWith(extension))
+}
+
+export function isSupportedAttachmentFile(file: Pick<File, 'name' | 'size'>, textOnly = false): boolean {
+  if (textOnly && !isTextFile(file)) return false
   const dotIndex = file.name.lastIndexOf('.')
   const extension = dotIndex >= 0 ? file.name.slice(dotIndex).toLowerCase() : ''
   if (!ACCEPTED_ATTACHMENT_EXTENSIONS.includes(extension as (typeof ACCEPTED_ATTACHMENT_EXTENSIONS)[number])) {
@@ -43,12 +56,9 @@ export function isSupportedAttachmentFile(file: Pick<File, 'name' | 'size'>): bo
   return true
 }
 
-export function ChatInput({ mode, onSend, onCommit, onRequestChanges, onDiscard, onPrepare, pendingProposalCount = 0, pendingProposalActionType = null, enableAttachments = false, disabled }: Props) {
-  const [text, setText] = useState('')
-  const [uploading, setUploading] = useState(false)
-  const [uploadFailed, setUploadFailed] = useState(false)
-  const uploadingRef = useRef(false)
-  const [pendingFiles, setPendingFiles] = useState<{ name: string; path: string }[]>([])
+export function ChatInput({ drafts, conversationId, canSend = true, mode, onSend, onCommit, onRequestChanges, onDiscard, onPrepare, pendingProposalCount = 0, pendingProposalActionType = null, enableAttachments = false, textOnlyAttachments = false, disabled }: Props) {
+  const read = () => drafts.read(conversationId)
+  const { text, uploading, uploadFailed, pendingFiles } = useSyncExternalStore(drafts.subscribe, read, read)
   const fileRef = useRef<HTMLInputElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
@@ -62,18 +72,24 @@ export function ChatInput({ mode, onSend, onCommit, onRequestChanges, onDiscard,
       : textarea.scrollHeight
     textarea.style.height = `${boundedHeight}px`
     textarea.style.overflowY = Number.isFinite(maxHeight) && textarea.scrollHeight > maxHeight ? 'auto' : 'hidden'
-  }, [text])
+  }, [text, canSend])
+
+  if (!canSend && mode !== 'commit') return null
+
+  // Preserve old references across a model switch. Never silently send or
+  // drop an image that was selected for a different provider.
+  const incompatible = textOnlyAttachments && pendingFiles.some(file => !isTextFile(file))
+  const attachHint = textOnlyAttachments ? t('chat.attachTextHint') : t('chat.attachFileHint')
 
   const submit = () => {
     const trimmed = text.trim()
-    if (!trimmed || disabled || uploadingRef.current) return
+    if (!trimmed || disabled || read().uploading || incompatible) return
     if (mode === 'commit') {
       onRequestChanges(text)
     } else {
-      onSend(text, pendingFiles.map((f) => f.path))
+      onSend(text, enableAttachments ? pendingFiles.map((f) => f.path) : [])
     }
-    setText('')
-    setPendingFiles([])
+    drafts.clear(conversationId)
   }
 
   const onKeyDown = (e: KeyboardEvent) => {
@@ -82,19 +98,9 @@ export function ChatInput({ mode, onSend, onCommit, onRequestChanges, onDiscard,
 
   const onFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files ?? [])
-    if (!files.length || disabled || uploadingRef.current) return
-    uploadingRef.current = true
-    setUploading(true)
-    setUploadFailed(false)
-    try {
-      const results = await settleAttachmentUploads(files)
-      setPendingFiles((prev) => [...prev, ...results.files])
-      setUploadFailed(results.failed)
-    } finally {
-      uploadingRef.current = false
-      setUploading(false)
-      if (fileRef.current) fileRef.current.value = ''
-    }
+    if (!files.length || disabled || read().uploading) return
+    e.target.value = ''
+    await uploadDraftFiles(drafts, conversationId, files, textOnlyAttachments)
   }
 
   return (
@@ -113,35 +119,40 @@ export function ChatInput({ mode, onSend, onCommit, onRequestChanges, onDiscard,
           </div>
         </div>
       )}
-      {pendingFiles.length > 0 && (
+      {canSend && pendingFiles.length > 0 && (
         <div className="review-composer__files">
           {pendingFiles.map((f) => (
             <span key={f.path} className="review-composer__file-tag">
               {f.name}
-              <button onClick={() => setPendingFiles((p) => p.filter((x) => x.path !== f.path))}>&times;</button>
+              <button onClick={() => drafts.update(conversationId, {
+                pendingFiles: read().pendingFiles.filter((x) => x.path !== f.path),
+              })}>&times;</button>
             </span>
           ))}
         </div>
       )}
-      {uploadFailed && <div className="review-composer__error" role="alert">{t('chat.uploadFailed')}</div>}
-      <div className="review-composer__row">
+      {canSend && (uploadFailed || incompatible) && <div className="review-composer__error" role="alert">
+        {textOnlyAttachments ? t('model.textOnly') : t('chat.uploadFailed')}
+      </div>}
+      {canSend && <div className="review-composer__row">
         {mode === 'input' && enableAttachments && (
           <button
             className="review-composer__attach"
             onClick={() => fileRef.current?.click()}
             disabled={uploading || disabled}
-            title={t('chat.attachFileHint')}
-            aria-label={t('chat.attachFileHint')}
+            title={attachHint}
+            aria-label={attachHint}
           >
             <Paperclip size={16} />
           </button>
         )}
-        {enableAttachments && <input type="file" accept={ACCEPTED_ATTACHMENT_ACCEPT} ref={fileRef} onChange={onFileChange} className="visually-hidden" multiple />}
+        {enableAttachments && <input type="file" accept={textOnlyAttachments ? TEXT_EXTENSIONS.join(',') : ACCEPTED_ATTACHMENT_ACCEPT}
+          ref={fileRef} onChange={onFileChange} className="visually-hidden" multiple />}
         <textarea
           ref={textareaRef}
           className="review-composer__textarea"
           value={text}
-          onChange={(e) => setText(e.target.value)}
+          onChange={(e) => drafts.update(conversationId, { text: e.target.value })}
           onFocus={onPrepare}
           onKeyDown={onKeyDown}
           placeholder={mode === 'commit' ? t('chat.requestChange.placeholder') : t('chat.input.placeholder')}
@@ -151,14 +162,26 @@ export function ChatInput({ mode, onSend, onCommit, onRequestChanges, onDiscard,
         <button
           className="review-composer__send"
           onClick={submit}
-          disabled={!text.trim() || disabled || uploading}
+          disabled={!text.trim() || disabled || uploading || incompatible}
           title={mode === 'commit' ? t('chat.requestChange.send') : t('chat.send')}
         >
           <Send size={16} />
         </button>
-      </div>
+      </div>}
     </div>
   )
+}
+
+// Never retain File objects in the draft. A late response belongs to the
+// workspace and conversation that started the upload, even after navigation.
+export async function uploadDraftFiles(drafts: ChatDrafts, conversationId: string | null, files: File[], textOnly = false) {
+  drafts.update(conversationId, { uploading: true, uploadFailed: false })
+  const results = await settleAttachmentUploads(files, textOnly)
+  drafts.update(conversationId, {
+    pendingFiles: [...drafts.read(conversationId).pendingFiles, ...results.files],
+    uploading: false,
+    uploadFailed: results.failed,
+  })
 }
 
 function commitButtonLabel(count: number, actionType: string | null): string {
@@ -171,8 +194,8 @@ function commitButtonLabel(count: number, actionType: string | null): string {
   return t('commit.commitChange')
 }
 
-export async function settleAttachmentUploads(files: File[]): Promise<{ files: { name: string; path: string }[]; failed: boolean }> {
-  const supportedFiles = files.filter((file) => isSupportedAttachmentFile(file))
+export async function settleAttachmentUploads(files: File[], textOnly = false): Promise<{ files: { name: string; path: string }[]; failed: boolean }> {
+  const supportedFiles = files.filter((file) => isSupportedAttachmentFile(file, textOnly))
   const hadUnsupported = supportedFiles.length !== files.length
   const results = await Promise.allSettled(supportedFiles.map((file) => uploadFile(file)))
   return {

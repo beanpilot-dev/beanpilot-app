@@ -1,11 +1,15 @@
 export type AppRoute =
   | { kind: 'overview' }
+  | { kind: 'mcp' }
+  | { kind: 'models' }
   | { kind: 'playground' }
   | { kind: 'onboarding' }
   | { kind: 'admin' }
   | { kind: 'conversation'; conversationId: string }
 
 export function parseAppRoute(pathname: string): AppRoute {
+  if (pathname === '/models') return { kind: 'models' }
+  if (pathname === '/mcp') return { kind: 'mcp' }
   if (pathname === '/admin') return { kind: 'admin' }
   if (pathname === '/onboarding') return { kind: 'onboarding' }
   if (pathname === '/playground') return { kind: 'playground' }
@@ -30,7 +34,7 @@ export function workspaceRouteRedirect(
   setupStatus: string | null = null,
   preserveOnboardingReturn = false,
 ): '/' | '/onboarding' | null {
-  if (route.kind === 'admin' || workspaceStatus === null) return null
+  if (route.kind === 'admin' || route.kind === 'mcp' || workspaceStatus === null) return null
   if (route.kind === 'onboarding' && preserveOnboardingReturn) return null
   if (workspaceStatus === 'ready') {
     return route.kind === 'onboarding' ? '/' : null

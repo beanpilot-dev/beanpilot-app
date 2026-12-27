@@ -62,6 +62,8 @@ export async function ensureOnboardingWelcomeConversation(input: {
   repositoryId: string;
   locale?: string | null;
 }): Promise<WelcomeConversation | null> {
+  // A background walkthrough has no explicit model selection or disclosure.
+  if (config.personalModels || config.standalone) return null;
   const existing = await findConversationByMessageSourceForWorkspace(
     input.workspace.id,
     ONBOARDING_WELCOME_PROMPT_SOURCE,

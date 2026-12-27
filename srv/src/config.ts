@@ -78,6 +78,8 @@ export const config = {
   // LLM
   llmApiKey: (demo
     ? process.env.DEMO_MODEL_KEY : process.env.OPENAI_API_KEY)?.trim() || "",
+  modelHistory: { present: false } as { present: boolean },
+  personalModels: !demo && process.env.BEANPILOT_PERSONAL_MODELS === "1",
   llmModel: process.env.LLM_MODEL || "deepseek-chat",
 
   uploadDir: "/tmp/uploads",

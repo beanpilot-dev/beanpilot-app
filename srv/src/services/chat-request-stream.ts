@@ -1,3 +1,4 @@
+import { config } from "../config.js";
 import type { AgentRunRecord } from "../db/agent-runs.js";
 import { noticeBlock } from "../db/conversation-messages.js";
 import type { ChatUsageSummary } from "../db/usage-events.js";
@@ -12,6 +13,7 @@ import type {
 import { logChatRequest } from "./chat-request-logging.js";
 import { validatedChatHistory } from "./chat-completion.js";
 import { createChatStreamState, processChatChunk } from "./chat-stream-events.js";
+import { checkStandaloneWorkspace } from "./standalone-runtime.js";
 
 export async function* streamChatRequest(prepared: PreparedChatRequest, deps: ChatStreamDependencies): AsyncGenerator<ChatApplicationEvent> {
   const {
@@ -37,6 +39,16 @@ export async function* streamChatRequest(prepared: PreparedChatRequest, deps: Ch
   };
 
   try {
+    // Both dispatches carry private text. The owner record may still identify
+    // an earlier deployment after an operator changes the Core's origin.
+    const selection = prepared.selection;
+    if (config.standalone || selection?.binding) {
+      if (!config.standalone || selection?.source !== "personal" || !selection.binding
+        || selection.userId !== input.userId || selection.workspaceId !== workspace.id
+        || await checkStandaloneWorkspace(input.userId, input.requestId, selection.binding) !== "ready") {
+        throw new Error("Standalone workspace unavailable");
+      }
+    }
     const titleUpdate = !providedContextId
       ? deps.generateTitle({
         logger: input.logger,
@@ -46,6 +58,7 @@ export async function* streamChatRequest(prepared: PreparedChatRequest, deps: Ch
         workspaceId: workspace.id,
         conversationId: contextId,
         query: input.message,
+        selection: prepared.selection,
       }).catch((error) => {
         logChatRequest(input, "warn", "chat.title.background_failed", {
           workspace_id: workspace.id,
@@ -72,7 +85,8 @@ export async function* streamChatRequest(prepared: PreparedChatRequest, deps: Ch
       user_id: input.userId,
       request_id: input.requestId,
       agent_run_id: run.id,
-      api_key: deps.apiKey(),
+      api_key: prepared.selection?.source === "personal" ? "" : deps.apiKey(),
+      selection: prepared.selection,
       query: message,
       conversation: {
         id: contextId,
@@ -87,7 +101,7 @@ export async function* streamChatRequest(prepared: PreparedChatRequest, deps: Ch
         sidecar_main_path: ledger.sidecar_main_path,
         sidecar_write_dir: ledger.sidecar_write_dir,
       },
-      model: deps.model,
+      model: prepared.selection?.model ?? deps.model,
     };
 
     logChatRequest(input, "info", "chat.dispatch.start", {
@@ -302,7 +316,7 @@ async function persistUsage(
       conversationId: prepared.contextId,
       agentRunId: prepared.run.id,
       requestId: prepared.input.requestId,
-      model: deps.model,
+      model: prepared.selection?.model ?? deps.model,
       status,
       usage,
     });

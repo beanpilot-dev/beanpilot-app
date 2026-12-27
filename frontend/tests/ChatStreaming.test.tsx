@@ -6,6 +6,7 @@ import { getConversationHistory } from '../src/api/conversations'
 import { confirmPendingAction } from '../src/api/pending-actions'
 import type { AgentRunSummary, ChatChunk, ConversationHistory, PendingActionResolutionResponse } from '../src/api/contracts/chat'
 import { useChat } from '../src/hooks/useChat'
+import { useChatDrafts, type ChatDrafts } from '../src/hooks/useChatDrafts'
 import { cachedRecovery, loadMessages, loadPendingRequestId, saveMessages, savePendingRequest } from '../src/hooks/useChatCache'
 
 vi.mock('../src/api/conversations', () => ({ getConversationHistory: vi.fn(() => new Promise(() => {})) }))
@@ -76,6 +77,36 @@ afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllGlobals()
   vi.unstubAllEnvs()
+})
+
+describe('workspace draft lifetime', () => {
+  it('survives page renders, drops drafts across binding, user and session changes, and never persists them', () => {
+    let active!: ChatDrafts
+    function Workspace({ user, binding }: { user: string; binding: string | null }) {
+      active = useChatDrafts(user, binding)
+      return null
+    }
+    const visit = (user: string, binding: string | null) =>
+      act(() => root.render(<Workspace user={user} binding={binding} />))
+    visit('u', 'first')
+    active.update(null, { text: 'unsent' })
+    const old = active
+    visit('u', 'first')
+    expect(active.read(null).text).toBe('unsent')
+    visit('u', 'second')
+    old.update(null, { pendingFiles: [{ name: 'first.txt', path: '/generated/first' }] })
+    expect(active.read(null)).toMatchObject({ text: '', pendingFiles: [] })
+    visit('u', 'first')
+    expect(active.read(null)).toMatchObject({ text: '', pendingFiles: [] })
+    active.update('a', { text: 'unsent' })
+    visit('other', 'first')
+    expect(active.read('a').text).toBe('')
+    active.update('a', { text: 'unsent' })
+    act(() => root.render(null))
+    visit('other', 'first')
+    expect(active.read('a').text).toBe('')
+    expect(setItem).not.toHaveBeenCalled()
+  })
 })
 
 describe('streaming chat', () => {

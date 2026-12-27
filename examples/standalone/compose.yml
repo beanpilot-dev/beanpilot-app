@@ -41,11 +41,13 @@ services:
       data: {}
       runtime: {}
       api:
-        aliases: [saas-app]
+        aliases: [saas-app, control-api]
     depends_on:
       db: {condition: service_healthy}
       agent: {condition: service_healthy}
     environment:
+      # Bind the management API to the UI network only. Core shares runtime.
+      HOST: control-api
       BEANPILOT_STANDALONE: "1"
       AGENT_CORE_URL: http://agent:8000
       DATABASE_URL: postgresql://postgres:${DB_PASSWORD:?}@db:5432/beanpilot
@@ -54,7 +56,7 @@ services:
       BETTER_AUTH_URL: ${PUBLIC_ORIGIN:?}
       FRONTEND_URL: ${PUBLIC_ORIGIN:?}
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:9000/health').then(r=>process.exit(r.ok?0:1))"]
+      test: ["CMD", "node", "-e", "fetch('http://control-api:9000/health').then(r=>process.exit(r.ok?0:1))"]
       interval: 3s
       timeout: 3s
       retries: 30

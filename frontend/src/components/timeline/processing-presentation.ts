@@ -39,6 +39,7 @@ export type ProcessingTracePresentation = TechnicalTracePresentation | Processin
 function localizedProcessingLabel(processing: ProcessingState): string | null {
   const title = processing.title ?? processing.summary
   const labels: Record<string, string> = {
+    'Review outcome unknown': t('processing.reviewUnknown'),
     'Starting request': t('processing.starting'),
     'Syncing your ledger': t('processing.syncingWorkspace'),
     'Checking ledger health': t('processing.validatingLedger'),

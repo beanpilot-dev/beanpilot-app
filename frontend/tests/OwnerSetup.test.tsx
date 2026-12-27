@@ -3,6 +3,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { getAppMode, getStandaloneWorkspace } from '../src/api/app'
 import { ledgerStatuses } from '../src/api/contracts/app'
 
+vi.mock('../src/hooks/useWorkspaceCapabilities', () => ({
+  useWorkspaceCapabilities: () => ({
+    capabilities: {
+      canManageConnections: true, canCreateConversation: false, canReadConversations: false,
+      showContextInspector: false, enableChatAttachments: false,
+    },
+  }),
+}))
+
 const session = vi.hoisted(() => vi.fn())
 vi.mock('../src/lib/auth-client', () => ({ useSession: session, signIn: {}, signUp: {}, signOut: vi.fn() }))
 afterEach(() => {

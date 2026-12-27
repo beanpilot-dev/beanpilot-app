@@ -1,3 +1,4 @@
+import { chooseForChat } from "./model-policy.js";
 import { v4 as uuid } from "uuid";
 import { config } from "../config.js";
 import {
@@ -24,6 +25,7 @@ import { resolveWorkspaceStorage } from "./workspace-storage.js";
 import type { ChatRequestApplicationDependencies } from "./chat-request-contracts.js";
 
 export const defaultChatRequestApplicationDependencies: ChatRequestApplicationDependencies = {
+  chooseModel: chooseForChat,
   newContextId: () => uuid().replace(/-/g, ""),
   requireOwnerWorkspace,
   createConversation,

@@ -3,6 +3,18 @@ export interface AppFeatureFlags {
   enableChatAttachments: boolean
 }
 
+export interface WorkspaceCapabilities extends AppFeatureFlags {
+  canCreateConversation: boolean
+  canReadConversations: boolean
+  canManageConnections: boolean
+  hasModelSettings?: boolean
+  canManageModels?: boolean
+  hasBuiltinModel?: boolean
+  canApprove?: boolean
+  // Only for old servers where /mcp/ledger determined whether MCP was enabled.
+  legacyMcpDetection?: true
+}
+
 export interface AppOrigins {
   appOrigin: string
   siteOrigin: string | null

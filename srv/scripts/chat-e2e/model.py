@@ -1,6 +1,7 @@
 """Loopback-only OpenAI-compatible fixture for an isolated agent container."""
 
 import json
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from time import sleep, time
 
@@ -14,9 +15,15 @@ class Model(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        personal = os.getenv("CHAT_TEST_MODELS") == "1"
+        if personal:
+            # Retain counts only. No message, credential, tool body or response.
+            with open("/relay/builtin", "a", encoding="ascii") as counts:
+                counts.write("c" if body.get("stream") else "t")
         # First-message titles use a separate, tool-free JSON completion.
         if not body.get("stream") and not body.get("tools"):
             late = body["messages"][-1]["content"] == "fixture-late-title"
+            title = "上月结账记录" if personal else "Fixture conversation"
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
@@ -27,7 +34,7 @@ class Model(BaseHTTPRequestHandler):
                 "created": int(time()),
                 "choices": [{
                     "index": 0,
-                    "message": {"role": "assistant", "content": "Late title" if late else "Fixture conversation"},
+                    "message": {"role": "assistant", "content": "Late title" if late else title},
                     "finish_reason": "stop",
                 }],
             }).encode())

@@ -1,3 +1,5 @@
+import type { ChatSelection } from "./model-policy.js";
+import { issueGrant } from "./personal-relay.js";
 import { FastifyBaseLogger } from "fastify";
 import { invalidateExecutionToken } from "./github.js";
 import { config } from "../config.js";
@@ -25,6 +27,7 @@ export interface ChatConversationMeta {
 }
 
 export interface ChatRequest {
+  selection?: ChatSelection;
   repo: RepoInfo;
   user_id: string;
   request_id?: string | null;
@@ -98,6 +101,7 @@ export interface CacheWarmupResponse {
 }
 
 export interface ConversationTitleRequest {
+  selection?: ChatSelection;
   user_id: string;
   request_id?: string | null;
   api_key: string;
@@ -201,7 +205,9 @@ export async function* streamSSE(
   });
   const response = await fetch(url, {
     method: "POST",
+    redirect: "error",
     headers: {
+      ...(url.startsWith(config.agentCoreUrl + "/agent/v1/") && { "X-Agent-Core-Secret": config.ledgerRuntimeSecret }),
       "Content-Type": "application/json",
       Accept: "text/event-stream",
       ...requestIdHeader(logContext),
@@ -301,7 +307,9 @@ async function postJSON<T = unknown>(
   });
   const response = await fetch(url, {
     method: "POST",
+    redirect: "error",
     headers: {
+      ...(url.startsWith(config.agentCoreUrl + "/agent/v1/") && { "X-Agent-Core-Secret": config.ledgerRuntimeSecret }),
       "Content-Type": "application/json",
       Accept: "application/json",
       ...requestIdHeader(logContext),
@@ -341,7 +349,12 @@ export function dispatchChat(
   logContext: DispatchLogContext = {},
 ): AsyncGenerator<AgentChunk> {
   try {
-    return streamSSE(`${config.agentCoreUrl}/agent/chat`, req, logContext);
+    const { selection, ...body } = req;
+    if (selection?.source === "personal") return dispatchPersonalChat(body, selection, logContext);
+    if (config.standalone) throw new Error("Personal model required");
+    if (selection) return streamSSE(config.agentCoreUrl + "/agent/v1/builtin/chat",
+      { ...body, model: selection.model, builtin_domain: selection.domain }, logContext);
+    return streamSSE(`${config.agentCoreUrl}/agent/chat`, body, logContext);
   } catch (error) {
     logDispatch(logContext, "error", "agent.dispatch.failed", safeError(error));
     throw error;
@@ -400,14 +413,42 @@ export async function dispatchCacheWarmup(
 /**
  * dispatchConversationTitle: POST to agent-core /agent/conversation-title.
  */
+async function* dispatchPersonalChat(req: ChatRequest, selection: ChatSelection, context: DispatchLogContext) {
+  const { api_key: _unused, repo, ledger, uploaded_files, ...payload } = req;
+  const auth = await issueGrant({ ...selection, version: selection.credential_version,
+    conversationId: context.conversationId!, requestId: context.requestId!, purpose: "chat" });
+  try {
+    yield* streamSSE(config.agentCoreUrl + "/agent/v1/chat", {
+      ...payload, grant: auth.grant, provider: selection.provider,
+      ...(selection.binding ? { binding: selection.binding } : { repo, ledger, uploaded_files }),
+    }, context);
+  } finally { auth.release(); }
+}
+
 export async function dispatchConversationTitle(
   req: ConversationTitleRequest,
   logContext: DispatchLogContext = {},
 ) {
   try {
+    const { selection, ...body } = req;
+    if (selection?.source === "personal") {
+      const auth = await issueGrant({ ...selection, version: selection.credential_version,
+        conversationId: logContext.conversationId!, requestId: logContext.requestId!, purpose: "title" });
+      try {
+        return await postJSON<ConversationTitleResponse>(config.agentCoreUrl + "/agent/v1/conversation-title", {
+          user_id: req.user_id, request_id: req.request_id, query: req.query, model: selection.model,
+          provider: selection.provider, grant: auth.grant,
+          ...(selection.binding ? { binding: selection.binding } : {}),
+        }, logContext);
+      } finally { auth.release(); }
+    }
+    if (config.standalone) throw new Error("Personal model required");
+    if (selection) return await postJSON<ConversationTitleResponse>(
+      config.agentCoreUrl + "/agent/v1/builtin/conversation-title",
+      { ...body, model: selection.model, builtin_domain: selection.domain }, logContext);
     return await postJSON<ConversationTitleResponse>(
       `${config.agentCoreUrl}/agent/conversation-title`,
-      req,
+      body,
       logContext,
     );
   } catch (error) {

@@ -1,3 +1,4 @@
+import { isOwnerRuntime } from '../runtime'
 import { apiFetch, BASE } from './http'
 
 const CACHE_WARMUP_COOLDOWN_MS = 30_000
@@ -11,6 +12,7 @@ let cacheWarmupLastStarted = 0
 let cacheWarmupTimer: number | null = null
 
 export function triggerCacheWarmup(): void {
+  if (isOwnerRuntime()) return
   const now = Date.now()
   if (cacheWarmupInFlight || now - cacheWarmupLastStarted < CACHE_WARMUP_COOLDOWN_MS) {
     return

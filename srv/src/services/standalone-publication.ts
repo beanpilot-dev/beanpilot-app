@@ -1,7 +1,8 @@
+import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { STANDALONE_TTL_MS } from "../lib/standalone-proposal-memory.js";
-import type { RuntimeDispatchInput, RuntimeDispatchResult } from "./mcp-proposals.js";
+import { canonicalJson, type RuntimeDispatchInput, type RuntimeDispatchResult } from "./mcp-proposals.js";
 import { standaloneRequest, type DeploymentBinding } from "./standalone-runtime.js";
 
 const commit = z.string().regex(/^[0-9a-f]{40}$/);
@@ -99,11 +100,30 @@ export function standaloneFailure(code: string): string | undefined {
   }
 }
 
+export function chatPreview(action: Record<string, unknown>, binding: DeploymentBinding, owner: string) {
+  const value = previewSchema.shape.action.parse(action);
+  const review = reviewSchema.parse(value.display.review);
+  const base = review.base_head_sha;
+  if (review.owner !== owner || review.branch !== binding.branch || value.display.diff !== review.diff
+    || !isDeepStrictEqual(value.execution_spec.runtime_binding,
+      { owner, branch: binding.branch, deployment: binding, base_head_sha: base })) {
+    throw new Error("Review binding mismatch");
+  }
+  return { base, digest: "sha256:" + createHash("sha256").update(canonicalJson(action, true)).digest("hex"),
+    expiresAt: new Date(Math.min(Date.parse(value.expires_at), Date.now() + STANDALONE_TTL_MS)) };
+}
+
 export async function publishStandaloneLedger(input: RuntimeDispatchInput): Promise<RuntimeDispatchResult> {
   const { envelope, approval, operationId } = input;
+  const binding = { source_id: envelope.repository_id, branch: envelope.branch, config_version: envelope.config_revision };
+  return publishSealedAction(binding, operationId, approval.requestId, envelope);
+}
+
+export async function publishSealedAction(binding: DeploymentBinding, operationId: string, requestId: string,
+  envelope: Pick<RuntimeDispatchInput["envelope"], "owner_user_id" | "branch" | "base_head_sha" | "payload_digest" | "canonical_action">,
+): Promise<RuntimeDispatchResult> {
   const { owner_user_id, branch, base_head_sha, payload_digest, canonical_action } = envelope;
-  const binding = { source_id: envelope.repository_id, branch, config_version: envelope.config_revision };
-  const response = await standaloneRequest(owner_user_id, approval.requestId, "apply_sealed_plan", binding, {}, {
+  const response = await standaloneRequest(owner_user_id, requestId, "apply_sealed_plan", binding, {}, {
     execution_id: operationId, expected_head_sha: base_head_sha,
     sealed_action: { owner_user_id, branch, base_head_sha, payload_digest, canonical_action },
   });

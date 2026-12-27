@@ -1,3 +1,6 @@
+import { config } from "../config.js";
+import { retainBody } from "../lib/standalone-chat-memory.js";
+import { guardChatSelection, type ChatSelection } from "../services/model-policy.js";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { v4 as uuid } from "uuid";
 import { getDb } from "./drizzle.js";
@@ -142,6 +145,7 @@ export async function startAgentRun(input: {
 }
 
 export async function startAgentRunWithMessage(input: {
+  selection?: ChatSelection;
   conversationId: string;
   workflowId?: string | null;
   message: {
@@ -172,6 +176,7 @@ export async function startAgentRunWithMessage(input: {
       const active = await selectActiveRun(tx, input.conversationId);
       if (active) return { run: active, message: null, reused: false, activeConflict: active };
 
+      if (input.selection) await guardChatSelection(tx, input.conversationId, input.selection);
       const sequence = await nextMessageSequence(tx, input.conversationId);
       const messageRows = await tx
         .insert(conversationMessages)
@@ -180,14 +185,15 @@ export async function startAgentRunWithMessage(input: {
           conversationId: input.conversationId,
           sequence,
           role: input.message.role,
-          blocks: input.message.blocks,
-          content: input.message.content,
+          blocks: config.standalone ? [] : input.message.blocks,
+          content: config.standalone ? null : input.message.content,
           source: input.message.source,
         })
         .returning();
+      if (config.standalone) retainBody(messageRows[0].id, input.message);
       const message = rowToConversationMessage(messageRows[0]);
       const contextManifest = {
-        ...input.contextManifest,
+        ...(config.standalone ? {} : input.contextManifest),
         trigger_id: message.id,
         trigger_sequence: message.sequence,
         trigger_message_id: message.id,
@@ -269,6 +275,7 @@ export async function markRunFailed(input: {
 }
 
 export async function recordRunActivity(input: AgentRunActivityInput): Promise<void> {
+  if (config.standalone) return;
   await getDb()
     .insert(agentRunActivities)
     .values({

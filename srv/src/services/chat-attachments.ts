@@ -11,7 +11,7 @@ export interface AgentUploadedFile {
 }
 
 export class ChatAttachmentError extends Error {
-  constructor(readonly code: "INVALID_PATH" | "TOO_MANY_FILES" | "FILE_TOO_LARGE" | "UNSUPPORTED_FORMAT") {
+  constructor(readonly code: "INVALID_PATH" | "TOO_MANY_FILES" | "FILE_TOO_LARGE" | "UNSUPPORTED_FORMAT" | "TEXT_ONLY") {
     super("Chat attachment could not be processed");
     this.name = "ChatAttachmentError";
   }
@@ -70,6 +70,7 @@ export async function discardChatAttachments(
 export async function readChatAttachments(
   filePaths: string[],
   uploadDir: string,
+  options: { textOnly?: boolean } = {},
 ): Promise<AgentUploadedFile[]> {
   if (filePaths.length === 0) return [];
 
@@ -99,6 +100,11 @@ export async function readChatAttachments(
     }
     if (resolvedPaths.length > MAX_ATTACHMENT_COUNT) {
       throw new ChatAttachmentError("TOO_MANY_FILES");
+    }
+    // Check the entire set before reading any bytes. Rejected temporary
+    // uploads still follow the same deletion policy as all other failures.
+    if (options.textOnly && resolvedPaths.some(path => !TEXT_EXTENSIONS.has(safeUploadExtension(path).toLowerCase()))) {
+      throw new ChatAttachmentError("TEXT_ONLY");
     }
     for (const resolved of resolvedPaths) {
       const fileStat = await stat(resolved);

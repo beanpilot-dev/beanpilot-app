@@ -29,6 +29,19 @@ password="$(node -p 'crypto.randomBytes(32).toString("hex")')"
 db="$(docker run -d -p 127.0.0.1::5432 -e POSTGRES_PASSWORD="$password" postgres:16)"
 containers+=("$db")
 database="postgresql://postgres:$password@$(docker port "$db" 5432/tcp)/postgres"
+models="${CHAT_TEST_MODELS:-0}"
+[[ "$models" == 0 || "$models" == 1 ]] || { echo "Invalid CHAT_TEST_MODELS" >&2; exit 1; }
+model_env=()
+if [[ "$models" == 1 ]]; then
+  # Connect the preview container to the test relay through a private socket.
+  # The socket directory contains neither the backing key nor database secrets.
+  mkdir relay
+  cp "$here/relay-bridge.py" relay/
+  node -e 'require("node:fs").writeFileSync("master",crypto.randomBytes(32))'
+  runtime_secret="$(node -p 'crypto.randomBytes(32).toString("hex")')"
+  model_env+=(-e CHAT_TEST_MODELS=1 -e LEDGER_RUNTIME_SECRET="$runtime_secret" -e AGENT_MODEL_RELAY_URL=http://127.0.0.1:9011/v1
+    -v "$fixture/relay:/relay:z")
+fi
 start_agent() {
   local image="$1" role="$2" id url
   if ! docker image inspect "$image" >/dev/null 2>&1; then docker pull "$image" >/dev/null; fi
@@ -37,9 +50,10 @@ start_agent() {
   id="$(docker run -d -p 127.0.0.1::8000 --user "$(id -u):$(id -g)" \
     -e HOME=/tmp -e AGENT_MODE=local -e LOCAL_REPO_URL=/fixture.git \
     -e OPENAI_BASE_URL=http://127.0.0.1:8765/v1 -e LANGFUSE_ENABLED=false \
-    -e WORKSPACE_READ_FRESHNESS_SECONDS=0 \
+    -e WORKSPACE_READ_FRESHNESS_SECONDS=0 "${model_env[@]}" \
     -v "$fixture/remote.git:/fixture.git:z" -v "$fixture/model.py:/model.py:ro,z" \
     --entrypoint /bin/sh "$image" -ec '
+      if [ -f /relay/relay-bridge.py ]; then /app/.venv/bin/python /relay/relay-bridge.py & fi
       /app/.venv/bin/python /model.py &
       exec /app/.venv/bin/python -m agent_core.main --host 0.0.0.0 --port 8000')"
   containers+=("$id")
@@ -55,12 +69,19 @@ start_agent() {
   exit 1
 }
 start_agent "$base" PREVIEW_URL
-start_agent "$apply" APPLY_URL
+if [[ "$models" == 1 ]]; then
+  APPLY_URL="$PREVIEW_URL"
+else
+  start_agent "$apply" APPLY_URL
+fi
 docker exec "$db" pg_isready -U postgres >/dev/null
 env -i PATH="$PATH" HOME="$HOME" DATABASE_URL="$database" OPENAI_API_KEY=synthetic \
   BETTER_AUTH_SECRET="$(node -p 'crypto.randomBytes(32).toString("hex")')" \
+  BEANPILOT_PERSONAL_MODELS="$models" LEDGER_RUNTIME_SECRET="${runtime_secret:-}" \
+  BEANPILOT_MODEL_KEY_FILE="$fixture/master" ENABLE_CHAT_ATTACHMENTS="$([[ $models == 1 ]] && echo true || echo false)" \
+  CHAT_TEST_SCREENSHOTS="${CHAT_TEST_SCREENSHOTS:-}" \
   CHAT_TEST_PROVIDER_STALL="${CHAT_TEST_PROVIDER_STALL:-0}" \
   CHAT_TEST_PROVIDER_HEARTBEAT="${CHAT_TEST_PROVIDER_HEARTBEAT:-0}" \
-  LLM_MODEL=gpt-4o AGENT_CORE_URL="$PREVIEW_URL" APPLY_URL="$APPLY_URL" NODE_ENV=test \
+  LLM_MODEL=gpt-4o MCP_ENABLED=true AGENT_CORE_URL="$PREVIEW_URL" APPLY_URL="$APPLY_URL" NODE_ENV=test \
   GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
   node --experimental-test-module-mocks "$here/replay.mjs"

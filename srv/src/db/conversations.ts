@@ -1,3 +1,6 @@
+import { config } from "../config.js";
+import { modelScope } from "../services/model-policy.js";
+import { readBody, retainBody } from "../lib/standalone-chat-memory.js";
 import { desc, eq, and, sql } from "drizzle-orm";
 import { v4 as uuid } from "uuid";
 import { getDb } from "./drizzle.js";
@@ -20,7 +23,7 @@ function rowToConversation(row: typeof conversations.$inferSelect): Conversation
     id: row.id,
     user_id: row.userId,
     workspace_id: row.workspaceId,
-    name: row.name,
+    name: config.standalone ? readBody("title:" + row.id)?.content ?? row.name : row.name,
     tag: row.tag,
     account_whitelist: row.accountWhitelist as string[] | null,
     created_at: row.createdAt instanceof Date ? row.createdAt.toISOString() : row.createdAt,
@@ -91,15 +94,17 @@ async function insertConversationForWorkspace(input: {
   accountWhitelist?: string[] | null;
 }): Promise<Conversation> {
   const db = getDb();
+  const scope = config.standalone ? await modelScope(input.userId) : undefined;
   const rows = await db
     .insert(conversations)
     .values({
       id: input.id,
       userId: input.userId,
       workspaceId: input.workspaceId,
-      name: input.name,
-      tag: input.tag || null,
-      accountWhitelist: input.accountWhitelist?.length ? input.accountWhitelist : null,
+      standaloneBindingId: scope?.bindingId,
+      name: scope ? "Untitled conversation" : input.name,
+      tag: scope ? null : input.tag || null,
+      accountWhitelist: !scope && input.accountWhitelist?.length ? input.accountWhitelist : null,
     })
     .returning();
   return rowToConversation(rows[0]);
@@ -131,13 +136,14 @@ export async function updateConversationNameIfCurrent(
   const db = getDb();
   const rows = await db
     .update(conversations)
-    .set({ name: newName, updatedAt: sql`NOW()` })
+    .set({ name: config.standalone ? expectedName : newName, updatedAt: sql`NOW()` })
     .where(and(
       eq(conversations.id, id),
       eq(conversations.workspaceId, workspaceId),
       eq(conversations.name, expectedName),
     ))
     .returning();
+  if (config.standalone && rows[0]) retainBody("title:" + id, { blocks: [], content: newName });
   return rows[0] ? rowToConversation(rows[0]) : null;
 }
 
@@ -146,15 +152,21 @@ export async function getConversation(id: string): Promise<Conversation | null> 
   const row = await db.query.conversations.findFirst({
     where: eq(conversations.id, id),
   });
+  if (config.standalone && row) {
+    const scope = await modelScope(row.userId);
+    if (row.workspaceId !== scope.workspaceId || row.standaloneBindingId !== scope.bindingId) return null;
+  }
   return row ? rowToConversation(row) : null;
 }
 
 export async function listConversations(userId: string): Promise<Conversation[]> {
   const db = getDb();
+  const scope = config.standalone ? await modelScope(userId) : undefined;
   const rows = await db
     .select()
     .from(conversations)
-    .where(eq(conversations.userId, userId))
+    .where(and(eq(conversations.userId, userId), scope && eq(conversations.workspaceId, scope.workspaceId),
+      scope && eq(conversations.standaloneBindingId, scope.bindingId)))
     .orderBy(desc(conversations.createdAt));
   return rows.map(rowToConversation);
 }

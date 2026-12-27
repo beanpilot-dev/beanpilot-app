@@ -35,7 +35,8 @@ export async function registerBrowserOrigins(app: FastifyInstance, urls: PublicU
         origin: origin !== undefined,
         credentials,
         methods: credentials ? ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"] : ["POST"],
-        allowedHeaders: ["Content-Type", "Authorization", "MCP-Protocol-Version", "MCP-Method", "Accept", "Last-Event-ID", "X-Requested-With", "X-CSRF-Token"],
+        allowedHeaders: ["Content-Type", "Authorization", "MCP-Protocol-Version", "MCP-Method", "Accept", "Last-Event-ID", "X-Requested-With", "X-CSRF-Token", "X-BeanPilot-Owner-Epoch"],
+        exposedHeaders: credentials ? ["X-BeanPilot-Owner-Epoch"] : [],
       };
     },
   });

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { FastifyRequest, FastifyReply } from "fastify";
 import { fromNodeHeaders } from "better-auth/node";
 import { auth } from "../lib/auth.js";
@@ -54,6 +55,15 @@ export async function requireAuth(request: FastifyRequest, reply: FastifyReply) 
     if (!owner || owner.userId !== session.user.id || owner.userId !== session.session.userId) {
       logOperationalEvent(request.log, "warn", "standalone.owner.denied", { request_id: requestId });
       reply.code(403).send({ detail: "Owner session required", request_id: requestId });
+      return;
+    }
+    const epoch = createHash("sha256").update(JSON.stringify([
+      session.session.id, owner.userId, owner.workspace.id, owner.binding,
+    ])).digest("hex");
+    reply.header("X-BeanPilot-Owner-Epoch", epoch).header("Cache-Control", "no-store");
+    const previous = request.headers["x-beanpilot-owner-epoch"];
+    if (previous !== undefined && previous !== epoch) {
+      reply.code(409).send({ code: "model_conflict", request_id: requestId });
       return;
     }
     request.standaloneOwner = owner;

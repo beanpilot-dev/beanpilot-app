@@ -17,6 +17,7 @@ const payload = {
     url: "https://github.com/user/private-ledger.git",
   },
   api_key: "sk-secret",
+  model_access: { key: "test-key", proof: "test-proof", grant: "test-grant", envelope: "test-envelope" },
   account_whitelist: ["Expenses:Secret"],
   amount: "123.45 USD",
   safe_count: 2,
@@ -35,6 +36,7 @@ assert.deepEqual(redacted.repo, {
   url: "[REDACTED_FINANCIAL_CONTENT]",
 });
 assert.equal(redacted.api_key, "[REDACTED]");
+assert.deepEqual(Object.values(redacted.model_access), Array(4).fill("[REDACTED]"));
 assert.equal(redacted.account_whitelist, "[REDACTED_FINANCIAL_CONTENT]");
 assert.equal(redacted.amount, "[REDACTED_FINANCIAL_CONTENT]");
 assert.equal(redacted.safe_count, 2);
