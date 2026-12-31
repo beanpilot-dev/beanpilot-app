@@ -1,21 +1,16 @@
 #!/usr/bin/env bash
-# Run from a built SaaS checkout. Never source the development environment.
+# Run from a built App checkout. Never source the development environment.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 srv="$(cd "$here/../.." && pwd)"
-# The previous baseline predates native change sets and the management grant.
-# Pin the image config produced by Core build 52424022978, including the rootfs
-# layer hashes. Never substitute a mutable tag for the verified content.
-baseline=ghcr.io/beanpilot-dev/beanpilot-agent-core:sha-9e60d8e5d6c03b94b04f7ff593972d138ae2d2fc
-config_id=sha256:29034ace033a1a97d0bbe548f7a19e650ebd0eb78634818f6720f182cf2c97fe
-verified_id="$config_id"
-base="${CHAT_PREVIEW_IMAGE:-$baseline}"
+# CI builds the pinned Core from public source. Local checks can also compare two images.
+base="${CHAT_PREVIEW_IMAGE:?Set CHAT_PREVIEW_IMAGE to a trusted local Core image or pinned digest}"
 apply="${CHAT_APPLY_IMAGE:-$base}"
 fixture="$(mktemp -d)"
 cd "$fixture"
 containers=()
 cleanup() {
-  for id in "${containers[@]}"; do docker rm -f "$id" >/dev/null 2>&1 || true; done
+  for id in "${containers[@]}"; do docker rm -fv "$id" >/dev/null 2>&1 || true; done
   rm -rf -- "$fixture"
 }
 trap cleanup EXIT
@@ -61,17 +56,6 @@ start_agent() {
   local image="$1" role="$2" id url
   if ! docker image inspect "$image" >/dev/null 2>&1; then docker pull "$image" >/dev/null; fi
   image="$(docker image inspect --format '{{.Id}}' "$image")"
-  if [[ "$1" == "$baseline" && "$image" != "$verified_id" ]]; then
-    # Containerd stores may report the manifest ID as .Id. Check the
-    # referenced image config in the local archive before running it.
-    docker image save "$image" | tar -xOf - manifest.json | node -e '
-      const entries = JSON.parse(require("node:fs").readFileSync(0, "utf8"))
-      const hash = process.argv[1].slice(7)
-      if (entries.length !== 1 || ![hash + ".json", "blobs/sha256/" + hash].includes(entries[0].Config)) {
-        throw new Error("Unexpected Core image config")
-      }' "$config_id"
-    verified_id="$image"
-  fi
   printf '%s image %s\n' "$role" "$image"
   id="$(docker run -d -p 127.0.0.1::8000 --user "$(id -u):$(id -g)" \
     -e HOME=/tmp -e AGENT_MODE=local -e LOCAL_REPO_URL=/fixture.git \

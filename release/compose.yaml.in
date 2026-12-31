@@ -1,0 +1,235 @@
+# BeanPilot __VERSION__ · https://github.com/beanpilot-dev/beanpilot-app
+# Prepare an empty directory or a dedicated bare Git copy at ./ledger.git.
+# Local Git only, once: docker compose run --rm agent init
+# docker compose up -d --wait
+# docker compose exec srv beanpilot owner init
+# Set the options below in your shell or a private .env. Keep volumes across upgrades.
+x-ui: &ui "__UI_IMAGE__"
+x-srv: &srv "__SRV_IMAGE__"
+x-core: &core "__CORE_IMAGE__"
+x-origin: &origin "${PUBLIC_ORIGIN:-http://127.0.0.1:${PORT:-5298}}"
+x-private: &private
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs: ["/tmp:mode=1777"]
+
+services:
+  setup:
+    <<: *private
+    image: *srv
+    network_mode: none
+    command: [node, bootstrap.mjs]
+    environment:
+      STANDALONE_SOURCE_ID: "${STANDALONE_SOURCE_ID:-}"
+      LEDGER_UID: "${BEANPILOT_UID:-1000}"
+      LEDGER_GID: "${BEANPILOT_GID:-1000}"
+    volumes:
+      - db_secret:/run/beanpilot/db
+      - control_keys:/run/beanpilot/control
+      - runtime_keys:/run/beanpilot/runtime
+
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    depends_on:
+      setup: {condition: service_completed_successfully}
+    environment:
+      POSTGRES_DB: beanpilot
+      POSTGRES_PASSWORD_FILE: /run/beanpilot/db/password
+    command: [postgres, -c, log_statement=none, -c, log_min_error_statement=panic, -c, log_error_verbosity=terse]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - db_secret:/run/beanpilot/db:ro
+    networks: [data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "beanpilot"]
+      interval: 2s
+      timeout: 3s
+      retries: 45
+
+  migrate:
+    <<: *private
+    image: *srv
+    depends_on:
+      db: {condition: service_healthy}
+    entrypoint: [beanpilot]
+    command: [migrate]
+    environment:
+      BEANPILOT_STANDALONE: "1"
+      BETTER_AUTH_URL: *origin
+      FRONTEND_URL: *origin
+    networks: [data]
+    volumes:
+      - db_secret:/run/beanpilot/db:ro
+
+  agent:
+    <<: *private
+    image: *core
+    restart: unless-stopped
+    user: "${BEANPILOT_UID:-1000}:${BEANPILOT_GID:-1000}"
+    depends_on:
+      setup: {condition: service_completed_successfully}
+    networks: [runtime, "git${STANDALONE_SSH_URL:+-ssh}"]
+    environment:
+      AGENT_MODE: standalone
+      STANDALONE_BRANCH: "${STANDALONE_BRANCH:-main}"
+      STANDALONE_ENTRY_PATH: "${STANDALONE_ENTRY_PATH:-data/main.beancount}"
+      STANDALONE_SIDECAR_WRITE_DIR: "${STANDALONE_SIDECAR_WRITE_DIR:-data/agent_inc}"
+      STANDALONE_SSH_URL: "${STANDALONE_SSH_URL:-}"
+      AGENT_MODEL_RELAY_URL: http://relay:9011/v1
+    volumes:
+      - runtime_keys:/run/beanpilot/runtime:ro
+      - type: bind
+        source: "${BEANPILOT_GIT_DIR:-./ledger.git}"
+        target: /origin
+        read_only: ${BEANPILOT_GIT_READ_ONLY:-false}
+        bind: {create_host_path: false}
+      - type: volume
+        source: runtime_keys
+        target: /etc/passwd
+        read_only: true
+        volume: {subpath: passwd, nocopy: true}
+    entrypoint:
+      - /bin/sh
+      - -eu
+      - -c
+      - |
+        STANDALONE_SOURCE_ID=$$(cat /run/beanpilot/runtime/source)
+        export STANDALONE_SOURCE_ID
+        if [ "$$1" = init ]; then
+          test -z "$$STANDALONE_SSH_URL" || { echo 'Skip init for SSH.' >&2; exit 1; }
+          cd /origin
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+          contents=$$(ls -A)
+          if [ -z "$$contents" ]; then
+            test "$$STANDALONE_ENTRY_PATH" = data/main.beancount || {
+              echo 'Use the default entry when creating a new ledger.' >&2; exit 1; }
+            git check-ref-format --branch "$$STANDALONE_BRANCH" >/dev/null 2>&1
+            git init -q --bare --initial-branch="$$STANDALONE_BRANCH"
+            work=$$(mktemp -d)
+            mkdir -p "$$work/data"
+            printf '%s\n' 'option "title" "BeanPilot"' > "$$work/data/main.beancount"
+            git --git-dir=. --work-tree="$$work" add -- data/main.beancount
+            git --git-dir=. --work-tree="$$work" -c user.name=BeanPilot -c user.email=owner@localhost commit -q -m 'Initialize ledger'
+          fi
+          test "$$(git --git-dir=. rev-parse --is-bare-repository 2>/dev/null)" = true || {
+            echo 'Expected an empty directory or a dedicated bare Git repository.' >&2; exit 1; }
+          result=0
+          marker=$$(git --git-dir=. config --local --no-includes --get-all beanpilot.sourceId 2>/dev/null) || result=$$?
+          if [ "$$result" = 1 ]; then
+            git --git-dir=. config --local --no-includes beanpilot.sourceId "$$STANDALONE_SOURCE_ID"
+          elif [ "$$result" != 0 ] || [ "$$marker" != "$$STANDALONE_SOURCE_ID" ]; then
+            echo 'Cannot register this origin. Check the existing source identity.' >&2
+            exit 1
+          fi
+          echo 'Ledger registered.'
+          exit 0
+        fi
+        test "$$1" = serve
+        if [ -n "$$STANDALONE_SSH_URL" ]; then
+          /app/.venv/bin/python -c 'import os,sys; sys.exit(0 if os.statvfs("/origin").f_flag & os.ST_RDONLY and set(os.listdir("/origin")) == {"server.pub","deploy.pub","signing.sock"} else "Use only the dedicated read-only SSH directory.")'
+          export STANDALONE_SSH_HOST_KEY=/origin/server.pub
+          export STANDALONE_SSH_PUBLIC_KEY=/origin/deploy.pub
+          export STANDALONE_SSH_AGENT_SOCKET=/origin/signing.sock
+        else
+          export STANDALONE_REPO_PATH=/origin
+        fi
+        LEDGER_RUNTIME_SECRET=$$(cat /run/beanpilot/runtime/secret)
+        export LEDGER_RUNTIME_SECRET
+        exec /app/.venv/bin/python -m agent_core.main --host 0.0.0.0 --port 8000
+      - beanpilot-origin
+    command: [serve]
+    healthcheck:
+      test: ["CMD", "/app/.venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 3s
+      timeout: 4s
+      retries: 30
+
+  srv:
+    <<: *private
+    image: *srv
+    restart: unless-stopped
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      agent: {condition: service_healthy}
+    entrypoint: [beanpilot]
+    command: [serve]
+    networks:
+      data: {}
+      runtime:
+        aliases: [relay]
+      api:
+        aliases: [saas-app, control-api]
+      model_access: {}
+    volumes:
+      - db_secret:/run/beanpilot/db:ro
+      - control_keys:/run/beanpilot/control:ro
+      - runtime_keys:/run/beanpilot/runtime:ro
+    environment:
+      HOST: control-api
+      BEANPILOT_STANDALONE: "1"
+      BEANPILOT_RETAIN_TOOL_DETAILS: "${BEANPILOT_RETAIN_TOOL_DETAILS:-1}"
+      MCP_ENABLED: "${MCP_ENABLED:-true}"
+      AGENT_CORE_URL: http://agent:8000
+      BETTER_AUTH_URL: *origin
+      FRONTEND_URL: *origin
+      BEANPILOT_PERSONAL_MODELS: "${BEANPILOT_PERSONAL_MODELS:-0}"
+      BEANPILOT_MODEL_RELAY_HOST: relay
+      BEANPILOT_MODEL_KEY_FILE: /run/beanpilot/control/model.key
+      BEANPILOT_MODEL_COMPAT_DOMAINS: "${BEANPILOT_MODEL_COMPAT_DOMAINS:-}"
+      BEANPILOT_MODEL_PROVIDER: "${BEANPILOT_MODEL_PROVIDER:-}"
+      BEANPILOT_MODEL_ID: "${BEANPILOT_MODEL_ID:-}"
+      BEANPILOT_MODEL_SET_DEFAULT: "${BEANPILOT_MODEL_SET_DEFAULT:-0}"
+      NODE_USE_ENV_PROXY: "1"
+      HTTPS_PROXY: http://model-egress:8080
+      NO_PROXY: agent,control-api,127.0.0.1,localhost
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://control-api:9000/health').then(r=>process.exit(r.ok?0:1))"]
+      interval: 3s
+      timeout: 4s
+      retries: 30
+
+  model-egress:
+    <<: *private
+    profiles: [models]
+    image: *srv
+    command: [node, dist/services/connect.mjs]
+    user: node
+    restart: unless-stopped
+    environment:
+      BEANPILOT_MODEL_COMPAT_DOMAINS: "${BEANPILOT_MODEL_COMPAT_DOMAINS:-}"
+    networks:
+      model_access:
+        aliases: [tunnel-internal]
+      model_outbound: {}
+
+  ui:
+    image: *ui
+    restart: unless-stopped
+    depends_on:
+      srv: {condition: service_healthy}
+    networks: [api, web]
+    environment:
+      BEANPILOT_APP_HOST: "${APP_HOST:-127.0.0.1}"
+    ports: ["127.0.0.1:${PORT:-5298}:80"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO /dev/null --header \"Host: $$BEANPILOT_APP_HOST\" http://127.0.0.1/api/health"]
+      interval: 3s
+      timeout: 4s
+      retries: 20
+
+volumes:
+  pgdata:
+  db_secret:
+  control_keys:
+  runtime_keys:
+networks:
+  data: {internal: true}
+  runtime: {internal: true}
+  git: {internal: true}
+  git-ssh: {}
+  api: {internal: true}
+  model_access: {internal: true}
+  model_outbound: {}
+  web: {}

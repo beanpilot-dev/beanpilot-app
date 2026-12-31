@@ -1,0 +1,186 @@
+name: Product release
+run-name: Release BeanPilot ${{ inputs.version }}
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Stable product version (vMAJOR.MINOR.PATCH)
+        type: string
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: beanpilot-product-release
+  cancel-in-progress: false
+
+env:
+  VERSION: ${{ inputs.version }}
+
+jobs:
+  guard:
+    if: github.repository == 'beanpilot-dev/beanpilot-app' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Require an unused version, current protected main and tested Core
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ $VERSION =~ ^v(0|[1-9][0-9]{0,5})(\.(0|[1-9][0-9]{0,5})){2}$ ]]
+          test "$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq 'select(.protected).commit.sha')" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$VERSION" --jq length)" = 0
+          core=$(<release/core-revision)
+          [[ $core =~ ^[0-9a-f]{40}$ ]]
+          repo=beanpilot-dev/bean-agent-core
+          gh api "repos/$repo/branches/main" | jq -e '.protected' >/dev/null
+          gh api "repos/$repo/actions/workflows/agent-core-ci.yml/runs?head_sha=$core&branch=main&event=push&status=success" |
+            jq -e --arg rev "$core" 'any(.workflow_runs[]; .head_sha == $rev and .conclusion == "success")' >/dev/null
+
+  checks:
+    needs: guard
+    uses: ./.github/workflows/checks.yml
+
+  build:
+    needs: [guard, checks]
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, arch: amd64}
+          - {os: ubuntu-24.04-arm, arch: arm64}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    outputs:
+      ui_amd64: ${{ steps.stage.outputs.ui_amd64 }}
+      srv_amd64: ${{ steps.stage.outputs.srv_amd64 }}
+      core_amd64: ${{ steps.stage.outputs.core_amd64 }}
+      ui_arm64: ${{ steps.stage.outputs.ui_arm64 }}
+      srv_arm64: ${{ steps.stage.outputs.srv_arm64 }}
+      core_arm64: ${{ steps.stage.outputs.core_arm64 }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Build all components and test a standalone installation
+        run: bash release/build.sh
+      - id: stage
+        name: Stage tested images
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          printf %s "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          unset REGISTRY_TOKEN
+          bash release/registry.sh stage "${{ matrix.arch }}"
+
+  indexes:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      ui: ${{ steps.index.outputs.ui }}
+      srv: ${{ steps.index.outputs.srv }}
+      core: ${{ steps.index.outputs.core }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - id: index
+        name: Join matching native image digests
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+          BUILDS: ${{ toJSON(needs.build.outputs) }}
+        run: |
+          printf %s "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          unset REGISTRY_TOKEN
+          bash release/registry.sh join
+
+  install:
+    needs: indexes
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Pull anonymously and install from the single file
+        env:
+          UI_DIGEST: ${{ needs.indexes.outputs.ui }}
+          SRV_DIGEST: ${{ needs.indexes.outputs.srv }}
+          CORE_DIGEST: ${{ needs.indexes.outputs.core }}
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$RUNNER_TEMP/anonymous"
+          mkdir "$DOCKER_CONFIG"
+          bash release/registry.sh bundle
+          docker compose --profile models -f "$RUNNER_TEMP/product/compose.yaml" pull --quiet
+          python3 release/smoke.py "$RUNNER_TEMP/product/compose.yaml"
+
+  publish:
+    needs: [indexes, install]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      packages: write
+    env:
+      UI_DIGEST: ${{ needs.indexes.outputs.ui }}
+      SRV_DIGEST: ${{ needs.indexes.outputs.srv }}
+      CORE_DIGEST: ${{ needs.indexes.outputs.core }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Include exact, separately licensed source archives
+        run: |
+          mkdir -p "$RUNNER_TEMP/product"
+          bash release/checkout-core.sh "$RUNNER_TEMP/product/core"
+          git archive --format=tar.gz --prefix=beanpilot-app/ \
+            --output="$RUNNER_TEMP/product/beanpilot-app.tar.gz" "$GITHUB_SHA"
+      - name: Check that the selected commit and version are still current
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq 'select(.protected).commit.sha')" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$VERSION" --jq length)" = 0
+      - name: Preserve the tested multi-platform digests under stable tags
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          printf %s "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          unset REGISTRY_TOKEN
+          bash release/registry.sh tag
+      - name: Release the one-file installer, manifest and sources
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq 'select(.protected).commit.sha')" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$VERSION" --jq length)" = 0
+          dir="$RUNNER_TEMP/product"
+          {
+            echo "Install [compose.yaml](https://github.com/$GITHUB_REPOSITORY/releases/download/$VERSION/compose.yaml) with the [self-hosting guide](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/README.md#self-host)."
+            echo
+            echo "Linux amd64 and arm64. The manifest identifies each component and the Compose checksum."
+            echo
+            echo "- [Application](https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA)"
+            echo "- [Agent Core](https://github.com/beanpilot-dev/bean-agent-core/tree/$(<release/core-revision))"
+            echo "- [Build and install checks](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+          } > "$dir/notes.md"
+          gh release create "$VERSION" --target "$GITHUB_SHA" --title "BeanPilot $VERSION" \
+            --notes-file "$dir/notes.md" "$dir/compose.yaml" "$dir/beanpilot.json" \
+            "$dir/beanpilot-app.tar.gz" "$dir/bean-agent-core.tar.gz"

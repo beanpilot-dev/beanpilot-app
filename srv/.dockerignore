@@ -9,3 +9,6 @@
 !src/email-templates/*.html
 !drizzle/*.sql
 !drizzle/meta/*.json
+!install/beanpilot
+!install/bootstrap.mjs
+!install/connect.mjs

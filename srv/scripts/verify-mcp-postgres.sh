@@ -14,9 +14,9 @@ BEANPILOT_DEMO=1 ./node_modules/.bin/tsx scripts/verify-ephemeral-storage.ts
 # A new loopback-only PostgreSQL container; never uses application credentials.
 fixture_name="beanpilot-mcp-schema-${RANDOM}-$$"
 fixture_password="$(node -e 'process.stdout.write(require("crypto").randomBytes(32).toString("hex"))')"
-trap 'docker rm -f "$fixture_name" >/dev/null 2>&1 || true' EXIT
-docker run -d --name "$fixture_name" -p 127.0.0.1::5432 \
-  -e POSTGRES_PASSWORD="$fixture_password" postgres:16 >/dev/null
+fixture_id=$(docker run -d --name "$fixture_name" -p 127.0.0.1::5432 \
+  -e POSTGRES_PASSWORD="$fixture_password" postgres:16)
+trap 'docker rm -fv "$fixture_id" >/dev/null 2>&1 || true' EXIT
 fixture_ready=false
 for attempt in {1..30}; do
   if docker exec "$fixture_name" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; then

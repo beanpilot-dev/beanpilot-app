@@ -13,6 +13,9 @@ RUN npm ci --omit=dev
 COPY --from=build /app/dist ./dist/
 COPY drizzle/ ./drizzle/
 COPY src/email-templates/ ./dist/email-templates/
+COPY --chmod=0555 install/beanpilot /usr/local/bin/beanpilot
+COPY --chmod=0444 install/bootstrap.mjs ./bootstrap.mjs
+COPY --chmod=0444 install/connect.mjs ./dist/services/connect.mjs
 
 ENV NODE_ENV=production
 EXPOSE 9000

@@ -4,6 +4,7 @@ import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { mock } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import Fastify from "fastify";
 import { postgresFixture } from "./postgres-fixture.js";
@@ -586,6 +587,7 @@ try {
       queued.push(item);
     }
     let active = 0, peak = 0, aborted = 0;
+    const reading = new Set<AbortSignal>();
     const completed = queued[4];
     modelStream = (body, signal) => {
       if (body.conversation.id === completed.contextId) {
@@ -594,6 +596,8 @@ try {
       return new Response(new ReadableStream({
         start(controller) {
           peak = Math.max(peak, ++active);
+          // Fill the queue. The first pull confirms the reader consumed a heartbeat.
+          controller.enqueue(Buffer.from(": keep-alive\n\n"));
           const heartbeat = setInterval(() => controller.enqueue(Buffer.from(": keep-alive\n\n")), 20);
           signal.addEventListener("abort", () => {
             clearInterval(heartbeat);
@@ -602,23 +606,48 @@ try {
             controller.error(signal.reason);
           }, { once: true });
         },
+        pull() { reading.add(signal); },
       }));
     };
-    const eventually = async (check: () => Promise<boolean>) => {
+    const eventually = async (phase: string, check: () => Promise<boolean>) => {
       for (let i = 0; i < 200; i++) {
         if (await check()) return;
         await delay(25);
       }
+      stage = `follow-up ${phase} (calls=${transportCalls}, active=${active}, aborted=${aborted})`;
       assert.fail("Worker did not make progress");
     };
-    const worker = createFollowupWorker(app.log, 1000);
+    // The worker's deadline includes database preparation. Start the four real
+    // stream timers together so slow setup cannot expire a run before dispatch.
+    const timeoutMs = 1000;
+    const worker = createFollowupWorker(app.log, timeoutMs);
     const published = publishCount;
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    const deadlines: AbortController[] = [];
+    const clock = mock.method(AbortSignal, "timeout", (ms: number) => {
+      if (ms !== timeoutMs || deadlines.length >= 4) return timeout(ms);
+      const deadline = new AbortController();
+      deadlines.push(deadline);
+      return deadline.signal;
+    });
     try {
       worker.start();
       for (let i = 0; i < 4; i++) worker.wake();
-      await eventually(async () => (await listRecentRuns(completed.contextId))[0].status === "succeeded");
-      await eventually(async () => aborted === 4);
-    } finally { await worker.stop(); }
+      await eventually("first heartbeats", async () => reading.size === 4);
+      assert.equal(deadlines.length, 4);
+      assert.equal(active, 4);
+      assert.equal(transportCalls, 4);
+      for (const deadline of deadlines) {
+        const timer = timeout(timeoutMs);
+        timer.addEventListener("abort", () => deadline.abort(timer.reason), { once: true });
+      }
+      await eventually("fifth answer", async () => (await listRecentRuns(completed.contextId))[0].status === "succeeded");
+      await eventually("timeouts", async () => aborted === 4);
+      for (const signal of reading) assert.equal(signal.reason?.name, "TimeoutError");
+    } finally {
+      clock.mock.restore();
+      await worker.stop();
+    }
     assert.equal(peak, 4);
     assert.equal(publishCount, published);
     assert.equal((await listConversationMessages(completed.contextId)).at(-1)?.content, "Fifth answer");
@@ -627,7 +656,7 @@ try {
     const longRun = createFollowupWorker(app.log);
     longRun.start();
     try {
-      await eventually(async () => active === 1);
+      await eventually("shutdown setup", async () => active === 1);
     } finally { await longRun.stop(); }
     assert.equal(aborted, 5);
     assert.equal(transportCalls, 6);

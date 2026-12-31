@@ -145,28 +145,20 @@ if [[ -n $source_repo ]]; then
 else
   [[ $source_kind != local ]] || fail 'This lock requires BEANPILOT_CORE_SOURCE with the saved commit.'
   source_kind=release
+  if [[ -z $revision ]]; then
+    pin_file="$here/../../release/core-revision"
+    [[ -f $pin_file && ! -L $pin_file ]] || fail 'Missing or invalid release/core-revision.'
+    revision=$(python3 -I -c '
+import re, sys
+pin = sys.stdin.buffer.read(42)  # 40 hex digits, optional LF and one byte to detect extra input.
+if not re.fullmatch(rb"[0-9a-f]{40}\n?", pin):
+    sys.exit(1)
+print(pin[:40].decode("ascii"))' < "$pin_file" 2>/dev/null) || fail 'Invalid release/core-revision.'
+  fi
   source_repo="$work/source"
   core_git init -q "$source_repo" || fail 'Cannot initialize the temporary Core checkout.'
-  ref=$revision
-  if [[ -z $ref ]]; then
-    # target_commitish can name a moving branch. Resolve the published tag itself.
-    tag=$(env -i PATH="$PATH" curl -q -fs --max-time 30 --max-filesize 1048576 \
-      -H 'Accept: application/vnd.github+json' \
-      https://api.github.com/repos/beanpilot-dev/bean-agent-core/releases/latest |
-      python3 -I -c '
-import json, re, sys
-r = json.load(sys.stdin)
-if r.get("draft") is not False or r.get("prerelease") is not False:
-    sys.exit(1)
-if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}", r["tag_name"]):
-    sys.exit(1)
-print(r["tag_name"])' 2>/dev/null) ||
-      fail 'No stable Core release available. Use a matching local BEANPILOT_CORE_SOURCE or retry later.'
-    ref="refs/tags/$tag"
-    core_git check-ref-format "$ref" || fail 'Invalid Core release tag.'
-  fi
   core_git -C "$source_repo" fetch -q --depth=1 --no-tags --no-recurse-submodules \
-    https://github.com/beanpilot-dev/bean-agent-core.git "$ref" ||
+    https://github.com/beanpilot-dev/bean-agent-core.git "$revision" ||
     fail 'Cannot fetch the selected Core revision. Supply a matching local BEANPILOT_CORE_SOURCE.'
   ref=FETCH_HEAD
 fi
@@ -208,7 +200,7 @@ if [[ $models == 1 ]]; then
   # Include only the reviewed provider registry and the tunnel itself.
   export EGRESS_BUILD_DIR="$work/model-egress"
   mkdir "$EGRESS_BUILD_DIR"
-  cp "$here/model-egress/Dockerfile" "$here/model-egress/connect.mjs" \
+  cp "$here/model-egress/Dockerfile" "$here/../../srv/install/connect.mjs" \
     "$here/../../srv/src/services/model-providers.json" "$EGRESS_BUILD_DIR/"
   echo '  model-egress: {build: "${EGRESS_BUILD_DIR:?}"}' >> "$work/build.yml"
 fi

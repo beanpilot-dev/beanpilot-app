@@ -1,8 +1,11 @@
-# Run BeanPilot with your own ledger
+# Build BeanPilot from source
+
+For most installations, use the [single-file Docker Compose setup](../../README.md#self-host).
+This advanced guide builds the app and Agent Core from source.
 
 One Linux host runs the web app, one srv process, one Agent Core process and
 a dedicated PostgreSQL 16 database. Only the web app publishes a port. You
-need Git, Bash, OpenSSL, curl, Python 3, tar, flock, Docker Engine with
+need Git, Bash, OpenSSL, Python 3, tar, flock, Docker Engine with
 BuildKit and matching host UIDs, recent Docker Compose with `--wait`,
 and an MCP client. SSH also needs
 OpenSSH. No model, email service, GitHub App or hosted account is required.
@@ -102,32 +105,27 @@ binding. Terminate TLS at a proxy on the same host, forward all paths to
 the loopback port, preserve Host including any public port, and overwrite
 `X-Forwarded-Proto` with `https`. Keep credentials and URLs out of proxy logs.
 
-Use the [Agent Core](https://github.com/beanpilot-dev/bean-agent-core)
-revision tested with this checkout. From the app root, create a separate
-clone in an unused directory, then select the commit.
+On the first build, `bp build` fetches the exact
+[Agent Core](https://github.com/beanpilot-dev/bean-agent-core) commit in
+this app checkout's [release/core-revision](../../release/core-revision).
+Fresh builds also download base images and dependencies.
+
+**Optional local development.** To build from a trusted local Core checkout,
+replace the example path below with its absolute path. For a new installation or an explicit
+update the launcher uses that checkout's committed `HEAD` and ignores local edits.
 
 ```bash
-git clone --no-checkout https://github.com/beanpilot-dev/bean-agent-core.git ../bean-agent-core
-git -C ../bean-agent-core checkout --detach 1994720a8faad90ef50b52e6a9b7b97ad4661196
-export BEANPILOT_CORE_SOURCE="$(cd ../bean-agent-core && pwd)"
+export BEANPILOT_CORE_SOURCE="$HOME/src/bean-agent-core"
 ```
-
-If you already have this revision in a dedicated checkout, select it there
-and export its absolute path. Repeat the export in new shells before
-building. The launcher reads committed files from Git and ignores local
-edits. Fresh builds download base images and dependencies.
-
-Without a local checkout or a saved pin, the launcher tries the
-[latest stable Core release](https://github.com/beanpilot-dev/bean-agent-core/releases).
-If there is no compatible release, the build stops. The commands above
-work independently of the release feed.
 
 The launcher checks the Core tool catalog against this app before building
 and verifies the generated catalog inside the image. A successful build
 saves the full commit ID in `$BEANPILOT_HOME/core.lock` with mode 0600.
 Keep that file with your private settings. Subsequent builds reuse that
-commit. For a local pin, supply a checkout containing it on each build.
-Starting the services uses the matching local images and skips release lookup.
+commit even when the app checkout changes. For a local pin, export
+`BEANPILOT_CORE_SOURCE` in each new shell before building and make sure
+the checkout contains the saved commit. Service restarts use the matching
+local images.
 
 ```bash
 bp build
@@ -359,12 +357,11 @@ git -C "$BEANPILOT_HOME/ledger.git" bundle create "$backup/ledger.bundle" --all
 Older installations without a lock retain their original local image names
 until the first successful build. Back them up before upgrading.
 
-**Upgrade.** Back up, run `bp down` without `-v` and switch to a compatible
-app checkout. Select the Core revision in the
-[startup instructions](#start-and-sign-in), export `BEANPILOT_CORE_SOURCE`
-and run `bp build --update-core`. To select a compatible stable release
-when available, unset `BEANPILOT_CORE_SOURCE` before that command.
-A failed lookup, catalog check or build
+**Upgrade.** Back up, run `bp down` without `-v` and switch to the new
+app checkout. Unset `BEANPILOT_CORE_SOURCE` and run `bp build --update-core`
+to select the commit in the new checkout's `release/core-revision`.
+For local development, set `BEANPILOT_CORE_SOURCE` before the same command
+to select that checkout's `HEAD`. A failed pin check, fetch, catalog check or build
 keeps the existing lock. Each build uses a separate image tag even if the
 Core commit is unchanged. Check the saved images before removing unused
 builds. After success, repeat database and agent startup,

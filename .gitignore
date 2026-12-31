@@ -11,3 +11,7 @@ dist/
 .playwright*/
 test-results/
 coverage/
+__pycache__/
+.ruff_cache/
+ledger.git/
+provider.key

@@ -1,0 +1,18 @@
+#!/bin/sh
+# Load private file-backed settings for both the server and local owner commands.
+set -eu
+cd /app
+test "${BEANPILOT_STANDALONE:-}" = 1 || exit 1
+db_password=$(cat /run/beanpilot/db/password)
+export DATABASE_URL="postgresql://postgres:$db_password@db:5432/beanpilot"
+if [ "$1" = migrate ]; then
+  exec node dist/db/migrate.js
+fi
+BETTER_AUTH_SECRET=$(cat /run/beanpilot/control/session)
+LEDGER_RUNTIME_SECRET=$(cat /run/beanpilot/runtime/secret)
+export BETTER_AUTH_SECRET LEDGER_RUNTIME_SECRET
+case "$1" in
+  serve) exec node dist/index.js ;;
+  owner) shift; exec node dist/db/owner.js "$@" ;;
+  *) echo 'Usage: beanpilot owner init|rebind|model-import' >&2; exit 2 ;;
+esac

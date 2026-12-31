@@ -1,5 +1,6 @@
 name: Check application
 on:
+  workflow_call:
   pull_request:
   push:
     branches: [main]
@@ -44,3 +45,16 @@ jobs:
           npm ci --prefix srv/scripts/chat-e2e --ignore-scripts
           bash -n examples/guest/run.sh
           bash -n examples/standalone/run.sh
+          for script in release/*.sh; do bash -n "$script"; done
+          python3 -m unittest discover -s release
+          docker compose -f release/compose.yaml.in config --quiet
+      - name: Replay browser approvals with the pinned Core
+        timeout-minutes: 12
+        run: |
+          bash release/checkout-core.sh "$RUNNER_TEMP/core"
+          image=$(docker build -q "$RUNNER_TEMP/core")
+          test "$(docker run --rm --network none "$image" \
+            /app/.venv/bin/python -m agent_core.services.ledger_tools --sha256)" = "$(<"$RUNNER_TEMP/core/ledger-tools.sha256")"
+          cd srv/scripts/chat-e2e
+          ./node_modules/.bin/playwright install --with-deps chromium --only-shell
+          CHAT_PREVIEW_IMAGE="$image" CHAT_TEST_FOLLOWUPS=1 bash run.sh

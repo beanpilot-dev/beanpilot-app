@@ -7,7 +7,9 @@ if (( $# > 1 )) || [[ -n ${1:-} && $1 != --verify ]]; then
   echo 'Usage: bash examples/guest/run.sh [--verify]' >&2
   exit 2
 fi
-readonly revision=1994720a8faad90ef50b52e6a9b7b97ad4661196
+revision=$(<release/core-revision)
+[[ $revision =~ ^[0-9a-f]{40}$ ]] || exit 1
+readonly revision
 export TRIAL_PORT="${TRIAL_PORT:-5297}"
 if [[ ! $TRIAL_PORT =~ ^[1-9][0-9]{3,4}$ ]] || (( TRIAL_PORT < 1024 || TRIAL_PORT > 65535 )); then
   echo 'Choose a loopback port between 1024 and 65535.' >&2
