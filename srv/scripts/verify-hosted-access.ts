@@ -6,27 +6,22 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import Fastify from "fastify";
-import pg from "pg";
+import { parsePostgresAdminUrl, postgresFixture } from "./postgres-fixture.js";
 
 const { STANDALONE_TEST_ADMIN_URL: dbUrl, FIXTURE_HEAD: head, AGENT_CORE_URL: runtime } = process.env;
-assert(dbUrl && new URL(dbUrl).hostname === "127.0.0.1" && runtime && /^http:\/\/127\.0\.0\.1:\d+$/.test(runtime));
+assert(dbUrl && parsePostgresAdminUrl(dbUrl).hostname === "127.0.0.1" && runtime && /^http:\/\/127\.0\.0\.1:\d+$/.test(runtime));
 assert(head && /^[0-9a-f]{40}$/.test(head));
-const admin = new pg.Pool({ connectionString: dbUrl });
-const database = "hosted_runtime_" + randomBytes(10).toString("hex");
+const testDatabase = postgresFixture(dbUrl, "hosted_runtime");
 const origin = "https://app.example.test";
 const app = Fastify({ logger: false, disableRequestLogging: true });
 const network = globalThis.fetch;
 let close: (() => Promise<void>) | undefined;
-let created = false;
-const keyPath = join(tmpdir(), database + ".pem");
+const keyPath = join(tmpdir(), "hosted_runtime_" + randomBytes(10).toString("hex") + ".pem");
 let keyCreated = false;
 const webhookSecret = randomBytes(32).toString("hex");
 let step = "bootstrap";
 try {
-  await admin.query('CREATE DATABASE "' + database + '"');
-  created = true;
-  const target = new URL(dbUrl);
-  target.pathname = "/" + database;
+  const target = await testDatabase.create();
   await writeFile(keyPath, generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({
     type: "pkcs8", format: "pem",
   }), { mode: 0o600, flag: "wx" });
@@ -39,9 +34,9 @@ try {
     OPENAI_API_KEY: "synthetic", BEANPILOT_BUILTIN_DOMAIN: "model.example.test",
     MCP_ENABLED: "true", MCP_PUBLIC_BASE_URL: origin + "/api/mcp", MCP_PROPOSAL_ENCRYPTION_KEY: randomBytes(32).toString("hex"),
   });
-  await (await import("../src/db/migrate.js")).migrateDatabase();
   const pool = await import("../src/db/pool.js");
   close = pool.closePool;
+  await (await import("../src/db/migrate.js")).migrateDatabase();
   const db = pool.getPool();
   const { auth } = await import("../src/lib/auth.js");
   const { acquireGitHubRepository, getMcpRepoToken, getWorkspaceSetupRepoWithLog } = await import("../src/services/github.js");
@@ -522,7 +517,13 @@ try {
     revocation = authEvent(21).then(response => response.statusCode);
     await delay(80);
     await blocker.query("COMMIT");
-  } finally { await blocker.query("ROLLBACK"); blocker.release(); }
+  } finally {
+    try {
+      await blocker.query("ROLLBACK");
+    } finally {
+      blocker.release();
+    }
+  }
   assert.equal(await revocation, 202);
   assert.equal(await currentHostedLedger(scope()), null);
   assert.equal(await acquireGitHubRepository(repo(), scope()), null);
@@ -540,16 +541,15 @@ try {
   for (const { name } of tables.rows) {
     assert.equal((await db.query(`SELECT 1 FROM public.${name} t WHERE to_json(t)::text ~ $1 LIMIT 1`, [containsCredential.source])).rowCount, 0);
   }
-  console.log("Hosted read-first access passed: scoped tokens, cached reads, explicit tour, install, adoption, downgrade and empty Git.");
 } catch (error) {
   const line = error instanceof Error ? /verify-hosted-access\.ts:(\d+)/.exec(error.stack ?? "")?.[1] : null;
   console.error("Hosted fixture failed", { step, line });
   process.exitCode = 1;
 } finally {
   globalThis.fetch = network;
-  if (keyCreated) await unlink(keyPath);
-  await app.close();
-  await close?.();
-  if (created) await admin.query('DROP DATABASE "' + database + '" WITH (FORCE)');
-  await admin.end();
+  await testDatabase.close({
+    app, closePool: close,
+    removeFiles: keyCreated ? () => unlink(keyPath) : undefined,
+  });
 }
+if (!process.exitCode) console.log("Hosted read-first access passed: scoped tokens, cached reads, explicit tour, install, adoption, downgrade and empty Git.");

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import Fastify from "fastify";
-import pg from "pg";
+import { postgresFixture } from "./postgres-fixture.js";
 import type { ChatReviewTarget } from "../src/services/approval-preview.js";
 import type { AgentChunk, ChatRequest } from "../src/services/agent.js";
 import type { ChatSelection } from "../src/services/model-policy.js";
@@ -15,21 +15,16 @@ import { approvalDetail, queryDetail, toolActivity } from "./tool-detail-fixture
 
 const adminUrl = process.env.STANDALONE_TEST_ADMIN_URL;
 if (!adminUrl) throw new Error("STANDALONE_TEST_ADMIN_URL required. Refusing the application database.");
-const admin = new pg.Pool({ connectionString: adminUrl });
-const name = "approval_followups_" + randomBytes(10).toString("hex");
+const testDatabase = postgresFixture(adminUrl, "approval_followups");
 const dir = await mkdtemp(join(tmpdir(), "approval-followups-"));
 const standalone = process.argv.includes("--standalone");
 const app = Fastify({ logger: false, disableRequestLogging: true });
 const network = globalThis.fetch;
-let created = false;
 let close: (() => Promise<void>) | undefined;
 let stage = "bootstrap";
 let successMessage = "";
 try {
-  await admin.query(`CREATE DATABASE "${name}"`);
-  created = true;
-  const url = new URL(adminUrl);
-  url.pathname = "/" + name;
+  const url = await testDatabase.create();
   const origin = "https://app.example.test";
   const keyPath = join(dir, "synthetic.pem");
   if (!standalone) {
@@ -770,19 +765,9 @@ try {
   throw new Error(`Approval follow-up check failed at ${stage} (${error instanceof Error ? error.name : "error"} ${line ?? ""} ${numeric})`);
 } finally {
   globalThis.fetch = network;
-  // Pool.end() may resolve before idle sockets disconnect. Let PostgreSQL wait for them.
-  for (const [resource, release] of [
-    ["app", () => app.close()],
-    ["pool", () => close?.()],
-    ["database", () => created && admin.query(`DROP DATABASE "${name}"`)],
-    ["admin", () => admin.end()],
-    ["fixture directory", () => rm(dir, { recursive: true, force: true })],
-  ] as const) {
-    try { await release(); }
-    catch {
-      console.error("Approval follow-up cleanup failed", resource);
-      process.exitCode = 1;
-    }
-  }
+  await testDatabase.close({
+    app, closePool: close,
+    removeFiles: () => rm(dir, { recursive: true, force: true }),
+  });
 }
 if (!process.exitCode) console.log(successMessage);

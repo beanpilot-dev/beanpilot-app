@@ -1,19 +1,17 @@
 /** Isolated PostgreSQL and Fastify verification for GitHub webhook delivery. */
 import assert from "node:assert/strict";
-import { createHmac, generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
+import { createHmac, generateKeyPairSync, randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import pg from "pg";
+import { parsePostgresAdminUrl, postgresFixture } from "./postgres-fixture.js";
 
 const adminUrl = process.env.GITHUB_WEBHOOK_TEST_ADMIN_URL;
 if (!adminUrl) throw new Error("GITHUB_WEBHOOK_TEST_ADMIN_URL is required; refusing to use the application database");
-const adminTarget = new URL(adminUrl);
+const adminTarget = parsePostgresAdminUrl(adminUrl);
 if (!adminTarget.pathname.endsWith("/postgres")) throw new Error("GITHUB_WEBHOOK_TEST_ADMIN_URL must target the PostgreSQL admin database");
 
-const admin = new pg.Pool({ connectionString: adminUrl });
-const databaseName = `github_webhook_${process.pid}_${Date.now()}_${randomBytes(3).toString("hex")}`;
-let databaseCreated = false;
+const testDatabase = postgresFixture(adminUrl, "github_webhook");
 let closeTestPool: (() => Promise<void>) | null = null;
 let app: import("fastify").FastifyInstance | null = null;
 const tempDir = await mkdtemp(join(tmpdir(), "github-webhook-test-"));
@@ -21,10 +19,7 @@ const privateKeyPath = join(tempDir, "app.pem");
 const webhookSecret = "isolated-github-webhook-test-secret";
 
 try {
-  await admin.query(`CREATE DATABASE "${databaseName}"`);
-  databaseCreated = true;
-  const target = new URL(adminUrl);
-  target.pathname = `/${databaseName}`;
+  const target = await testDatabase.create();
   process.env.DATABASE_URL = target.toString();
   process.env.NODE_ENV = "test";
   process.env.BETTER_AUTH_SECRET = "github-webhook-isolated-test-secret-0123456789";
@@ -37,10 +32,9 @@ try {
   const keyPair = generateKeyPairSync("rsa", { modulusLength: 2048 });
   await writeFile(privateKeyPath, keyPair.privateKey.export({ type: "pkcs8", format: "pem" }));
 
-  const { migrateDatabase } = await import("../src/db/migrate.js");
-  await migrateDatabase();
   const { closePool, getPool } = await import("../src/db/pool.js");
   closeTestPool = closePool;
+  await (await import("../src/db/migrate.js")).migrateDatabase();
   const testPool = getPool();
   const [{ default: Fastify }, { default: webhookRoutes }, schema, { getDb }] = await Promise.all([
     import("fastify"),
@@ -270,16 +264,13 @@ try {
   assert.equal((await deliver("installation", "deleted", failed.githubInstallationId)).statusCode, 202);
   assert.equal((await row<{ integration_status: string }>("workspaces", "id", failed.workspaceId)).integration_status, "revoked");
 
-  await app.close();
-  app = null;
-  console.log("GitHub webhook integration checks passed: raw signature and malformed body rejection, uninstall/suspend idempotency, unavailable and healthy unsuspend, stale deliveries, repository add/remove verification, and guarded workspace transitions.");
 } finally {
-  if (app) await app.close();
-  if (closeTestPool) await closeTestPool();
-  if (databaseCreated) await admin.query(`DROP DATABASE IF EXISTS "${databaseName}" WITH (FORCE)`);
-  await admin.end();
-  await rm(tempDir, { recursive: true, force: true });
+  await testDatabase.close({
+    app, closePool: closeTestPool,
+    removeFiles: () => rm(tempDir, { recursive: true, force: true }),
+  });
 }
+if (!process.exitCode) console.log("GitHub webhook integration checks passed: raw signature and malformed body rejection, uninstall/suspend idempotency, unavailable and healthy unsuspend, stale deliveries, repository add/remove verification, and guarded workspace transitions.");
 
 function jsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });

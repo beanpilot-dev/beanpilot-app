@@ -6,19 +6,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Fastify from "fastify";
 import pg from "pg";
+import { postgresFixture } from "./postgres-fixture.js";
 
 const adminUrl = process.env.GITHUB_RECONNECT_TEST_ADMIN_URL;
 if (!adminUrl) throw new Error("GITHUB_RECONNECT_TEST_ADMIN_URL required; refusing application database");
-const admin = new pg.Pool({ connectionString: adminUrl });
-const name = `github_reconnect_${process.pid}_${randomBytes(5).toString("hex")}`;
+const testDatabase = postgresFixture(adminUrl, "github_reconnect");
 const temp = await mkdtemp(join(tmpdir(), "github-reconnect-"));
 let pool: pg.Pool | undefined;
 let closePool: (() => Promise<void>) | undefined;
 let app: ReturnType<typeof Fastify> | undefined;
 const originalFetch = globalThis.fetch;
 try {
-  await admin.query(`CREATE DATABASE "${name}"`);
-  const target = new URL(adminUrl); target.pathname = `/${name}`;
+  const target = await testDatabase.create();
   process.env.DATABASE_URL = target.toString();
   process.env.BETTER_AUTH_URL = process.env.FRONTEND_URL = "http://localhost:3000";
   process.env.GITHUB_APP_ID = "123";
@@ -447,10 +446,11 @@ try {
   assert.equal((await selection()).repo_id, "902");
   assert.equal((await selection()).integration_status, "failed");
   assert.equal(await identityProof(), null);
-  console.log("PASS: GitHub callback proof, ownership, concurrent claims, reinstallation, atomic rollback, reset, delayed deliveries and grant retirement");
 } finally {
   globalThis.fetch = originalFetch;
-  await app?.close(); await closePool?.(); await pool?.end();
-  await admin.query(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`); await admin.end();
-  await rm(temp, { recursive: true, force: true });
+  await testDatabase.close({
+    app, closePool, testPool: pool,
+    removeFiles: () => rm(temp, { recursive: true, force: true }),
+  });
 }
+if (!process.exitCode) console.log("PASS: GitHub callback proof, ownership, concurrent claims, reinstallation, atomic rollback, reset, delayed deliveries and grant retirement");

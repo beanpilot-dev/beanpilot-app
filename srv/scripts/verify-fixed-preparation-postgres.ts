@@ -2,14 +2,14 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import pg from "pg";
+import { postgresFixture } from "./postgres-fixture.js";
 const adminUrl = process.env.FIXED_COST_TEST_ADMIN_URL;
 if (!adminUrl) throw new Error("Disposable database URL required");
-const admin = new pg.Pool({ connectionString: adminUrl });
-const name = `fixed_cost_${process.pid}_${randomBytes(5).toString("hex")}`;
+const testDatabase = postgresFixture(adminUrl, "fixed_cost");
+let app: import("fastify").FastifyInstance | undefined;
 let fixture: pg.Pool | undefined, close: (() => Promise<void>) | undefined;
 try {
-  await admin.query(`CREATE DATABASE "${name}"`);
-  const url = new URL(adminUrl); url.pathname = `/${name}`;
+  const url = await testDatabase.create();
   process.env.DATABASE_URL = url.toString();
   process.env.BETTER_AUTH_URL = process.env.FRONTEND_URL = 'http://localhost:3000';
   process.env.MCP_PUBLIC_BASE_URL = 'http://localhost:3000/api/mcp';
@@ -82,19 +82,16 @@ try {
   const originalWarm = lifecycle.warmReview.bind(lifecycle);
   let preparationCompleted!: Promise<void>;
   lifecycle.warmReview = (...args) => { preparationCompleted = (async()=>{await new Promise<void>(resolve=>{releaseReview=resolve}); await originalWarm(...args);})(); return preparationCompleted; };
-  const app = Fastify({logger:false});
+  app = Fastify({logger:false});
   const routes = (await import('../src/routes/mcp-proposals.js')).default;
   await app.register(routes,{lifecycle});
-  try {
-    const response = await app.inject({method:'GET',url:'/mcp/proposals/fixture-proposal'});
-    assert.equal(response.statusCode,200); assert.equal(applied,0);
-    assert.equal(typeof releaseReview,'function'); releaseReview(); await preparationCompleted; assert.equal(warm,2);
-  } finally { await app.close(); }
+  const response = await app.inject({method:'GET',url:'/mcp/proposals/fixture-proposal'});
+  assert.equal(response.statusCode,200); assert.equal(applied,0);
+  assert.equal(typeof releaseReview,'function'); releaseReview(); await preparationCompleted; assert.equal(warm,2);
   lifecycle.warmReview = originalWarm;
   await lifecycle.reject('owner',prepared.proposal.id);
   await lifecycle.warmReview('owner',prepared.proposal.id); assert.equal(warm,2);assert.equal(applied,0);
-  console.log('PASS: atomic health revocation guards, exact token authorization revisions, owned active read-only proposal preparation.');
 } finally {
-  await close?.(); await fixture?.end();
-  await admin.query(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);await admin.end();
+  await testDatabase.close({ app, closePool: close, testPool: fixture });
 }
+if (!process.exitCode) console.log('PASS: atomic health revocation guards, exact token authorization revisions, owned active read-only proposal preparation.');

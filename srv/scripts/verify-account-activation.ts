@@ -1,22 +1,18 @@
 /** Real PostgreSQL, Fastify routes and Better Auth; no external email delivery. */
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import Fastify from "fastify";
+import Fastify, { type FastifyInstance, type LightMyRequestResponse } from "fastify";
 import pg from "pg";
+import { postgresFixture } from "./postgres-fixture.js";
 
 const adminUrl = process.env.AUTH_FLOW_TEST_ADMIN_URL;
 if (!adminUrl) throw new Error("AUTH_FLOW_TEST_ADMIN_URL required; refusing application database");
-const admin = new pg.Pool({ connectionString: adminUrl });
-const database = `account_activation_${process.pid}_${randomBytes(5).toString("hex")}`;
-let created = false;
+const testDatabase = postgresFixture(adminUrl, "account_activation");
 let pool: pg.Pool | undefined;
 let closePool: (() => Promise<void>) | undefined;
-let app: ReturnType<typeof Fastify> | undefined;
+let app: FastifyInstance | undefined;
 try {
-  await admin.query(`CREATE DATABASE "${database}"`);
-  created = true;
-  const target = new URL(adminUrl);
-  target.pathname = `/${database}`;
+  const target = await testDatabase.create();
   Object.assign(process.env, {
     DATABASE_URL: target.toString(),
     BETTER_AUTH_URL: "http://localhost:9000",
@@ -52,7 +48,7 @@ try {
   await app.register(inviteRoutes, {
     now: () => fakeNow,
     resendCooldownMs: 60_000,
-    sendActivationEmail: async (email, token) => {
+    sendActivationEmail: async (email: string, token: string) => {
       if (failNextSend) {
         failNextSend = false;
         throw new Error("smtp_send_failed");
@@ -250,7 +246,7 @@ try {
   assert.equal((await app.inject({ method: "POST", url: "/api/auth/request-password-reset", headers,
     payload: { email: "absent@example.test", redirectTo } })).statusCode, 200);
   for (const unsafe of ["https://site.example.test/", "//untrusted.test", "/\\untrusted.test"]) {
-    const denied = await app.inject({ method: "POST", url: "/api/auth/request-password-reset", headers,
+    const denied: LightMyRequestResponse = await app.inject({ method: "POST", url: "/api/auth/request-password-reset", headers,
       payload: { email: "absent@example.test", redirectTo: unsafe } });
     assert.equal(denied.statusCode, 403);
   }
@@ -287,11 +283,7 @@ try {
       payload: { email: "registered@example.test", password: newPassword } });
     assert.equal(login.statusCode, 200);
   } finally { emailOptions.sendResetPassword = originalSend; }
-  console.log("Account activation, invitation, cookies and neighboring auth regressions passed.");
 } finally {
-  await app?.close();
-  await closePool?.();
-  await pool?.end();
-  if (created) await admin.query(`DROP DATABASE "${database}" WITH (FORCE)`);
-  await admin.end();
+  await testDatabase.close({ app, closePool, testPool: pool });
 }
+if (!process.exitCode) console.log("Account activation, invitation, cookies and neighboring auth regressions passed.");

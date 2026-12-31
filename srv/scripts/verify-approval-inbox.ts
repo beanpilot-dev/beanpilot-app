@@ -2,27 +2,22 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import Fastify from "fastify";
-import pg from "pg";
+import { postgresFixture } from "./postgres-fixture.js";
 import type { ChatReviewTarget } from "../src/services/approval-preview.js";
 import { approvalInput, seedApprovalOwner } from "./approval-fixture.js";
 
 const url = process.env.STANDALONE_TEST_ADMIN_URL;
 if (!url) throw new Error("STANDALONE_TEST_ADMIN_URL required. Refusing the application database.");
-const admin = new pg.Pool({ connectionString: url });
-const name = "approval_inbox_" + randomBytes(10).toString("hex");
+const testDatabase = postgresFixture(url, "approval_inbox");
 const standalone = process.argv.includes("--standalone");
 const mode = standalone ? "standalone" : "hosted";
 const app = Fastify({ logger: false, disableRequestLogging: true });
 const network = globalThis.fetch;
 let outbound = 0;
-let created = false;
 let close: (() => Promise<void>) | undefined;
 let step = "bootstrap";
 try {
-  await admin.query(`CREATE DATABASE "${name}"`);
-  created = true;
-  const targetUrl = new URL(url);
-  targetUrl.pathname = "/" + name;
+  const targetUrl = await testDatabase.create();
   const origin = "https://app.example.test";
   Object.assign(process.env, {
     NODE_ENV: "test", BEANPILOT_DEMO: "0", BEANPILOT_STANDALONE: standalone ? "1" : "0",
@@ -509,18 +504,6 @@ try {
   process.exitCode = 1;
 } finally {
   globalThis.fetch = network;
-  // Pool.end() may resolve before idle sockets disconnect. Let PostgreSQL wait for them.
-  for (const [resource, release] of [
-    ["app", () => app.close()],
-    ["pool", () => close?.()],
-    ["database", () => created && admin.query(`DROP DATABASE "${name}"`)],
-    ["admin", () => admin.end()],
-  ] as const) {
-    try { await release(); }
-    catch {
-      console.error(mode, "approval inbox cleanup failed", resource);
-      process.exitCode = 1;
-    }
-  }
+  await testDatabase.close({ app, closePool: close });
 }
 if (!process.exitCode) console.log(mode, "approval inbox checks passed");

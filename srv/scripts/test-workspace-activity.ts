@@ -1,22 +1,18 @@
 /** Isolated PostgreSQL test for workspace activity ownership, dedupe and retention. */
 import assert from "node:assert/strict";
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import pg from "pg";
+import { postgresFixture } from "./postgres-fixture.js";
 
 const adminUrl = process.env.WORKSPACE_ACTIVITY_TEST_ADMIN_URL;
 if (!adminUrl) throw new Error("WORKSPACE_ACTIVITY_TEST_ADMIN_URL is required; refusing to use the application database");
 
-const admin = new pg.Pool({ connectionString: adminUrl });
-const databaseName = `workspace_activity_${process.pid}_${Date.now()}_${randomBytes(3).toString("hex")}`;
+const testDatabase = postgresFixture(adminUrl, "workspace_activity");
 let testPool: pg.Pool | null = null;
 let closeTestPool: (() => Promise<void>) | null = null;
-let databaseCreated = false;
 
 try {
-  await admin.query(`CREATE DATABASE "${databaseName}"`);
-  databaseCreated = true;
-  const target = new URL(adminUrl);
-  target.pathname = `/${databaseName}`;
+  const target = await testDatabase.create();
   process.env.DATABASE_URL = target.toString();
   process.env.FRONTEND_URL = "http://localhost:3000";
   process.env.BETTER_AUTH_URL = "http://localhost:3000";
@@ -94,10 +90,6 @@ try {
   const afterAgeCleanup = await testPool.query<{ count: string }>("SELECT COUNT(*)::text AS count FROM workspace_activity WHERE workspace_id = $1", [workspaceId]);
   assert.equal(Number(afterAgeCleanup.rows[0]?.count), 1, "retention removes rows older than 90 days");
 } finally {
-  if (closeTestPool) await closeTestPool();
-  if (testPool) await testPool.end();
-  if (databaseCreated) await admin.query(`DROP DATABASE IF EXISTS "${databaseName}" WITH (FORCE)`);
-  await admin.end();
+  await testDatabase.close({ closePool: closeTestPool, testPool });
 }
-
-console.log("Workspace activity owner isolation, idempotence, redaction and retention verified.");
+if (!process.exitCode) console.log("Workspace activity owner isolation, idempotence, redaction and retention verified.");
