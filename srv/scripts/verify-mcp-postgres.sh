@@ -4,22 +4,25 @@ cd "$(dirname "$0")/.."
 ./node_modules/.bin/tsc --noEmit --strict --target ES2022 --module ESNext --resolveJsonModule \
   --moduleResolution bundler --esModuleInterop --skipLibCheck scripts/verify-mcp-postgres.ts scripts/verify-mcp-cloud-setup.ts \
   scripts/verify-ephemeral-storage.ts scripts/verify-standalone-owner.ts scripts/verify-personal-models.ts \
+  scripts/verify-postgres-fixture.ts scripts/test-mcp-connection-management.ts scripts/test-mcp-proposal-lifecycle.ts \
   scripts/verify-standalone-mcp.ts scripts/verify-standalone-retention.ts scripts/verify-shared-ledger-runtime.ts \
   scripts/verify-hosted-conversations.ts scripts/verify-hosted-access.ts \
   scripts/verify-approval-inbox.ts scripts/verify-approval-followups.ts \
   scripts/verify-github-reconnect.ts scripts/verify-onboarding-oauth-invite.ts \
   scripts/test-github-health-recovery.ts scripts/test-workspace-activity.ts scripts/verify-github-webhooks.ts
+bash scripts/test-docker-fixture.sh
+./node_modules/.bin/tsx scripts/verify-postgres-fixture.ts
 BEANPILOT_DEMO=1 ./node_modules/.bin/tsx scripts/verify-ephemeral-storage.ts
 
 # A new loopback-only PostgreSQL container; never uses application credentials.
 fixture_name="beanpilot-mcp-schema-${RANDOM}-$$"
 fixture_password="$(node -e 'process.stdout.write(require("crypto").randomBytes(32).toString("hex"))')"
-fixture_id=$(docker run -d --name "$fixture_name" -p 127.0.0.1::5432 \
-  -e POSTGRES_PASSWORD="$fixture_password" postgres:16)
-trap 'docker rm -fv "$fixture_id" >/dev/null 2>&1 || true' EXIT
+source scripts/docker-fixture.sh
+POSTGRES_PASSWORD="$fixture_password" start_fixture --name "$fixture_name" \
+  -p 127.0.0.1::5432 -e POSTGRES_PASSWORD postgres:16
 fixture_ready=false
 for attempt in {1..30}; do
-  if docker exec "$fixture_name" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; then
+  if docker exec "$fixture_id" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; then
     fixture_ready=true
     break
   fi
@@ -29,7 +32,7 @@ if [[ "$fixture_ready" != true ]]; then
   echo 'Disposable PostgreSQL did not become ready' >&2
   exit 1
 fi
-fixture_port="$(docker port "$fixture_name" 5432/tcp)"
+fixture_port="$(docker port "$fixture_id" 5432/tcp)"
 export MCP_SCHEMA_TEST_ADMIN_URL="postgresql://postgres:${fixture_password}@${fixture_port}/postgres"
 ./node_modules/.bin/tsx scripts/verify-scoped-token-cache.ts
 ./node_modules/.bin/tsx scripts/verify-mcp-postgres.ts fresh

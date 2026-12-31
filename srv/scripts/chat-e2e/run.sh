@@ -6,14 +6,10 @@ srv="$(cd "$here/../.." && pwd)"
 # CI builds the pinned Core from public source. Local checks can also compare two images.
 base="${CHAT_PREVIEW_IMAGE:?Set CHAT_PREVIEW_IMAGE to a trusted local Core image or pinned digest}"
 apply="${CHAT_APPLY_IMAGE:-$base}"
-fixture="$(mktemp -d)"
-cd "$fixture"
-containers=()
-cleanup() {
-  for id in "${containers[@]}"; do docker rm -fv "$id" >/dev/null 2>&1 || true; done
-  rm -rf -- "$fixture"
-}
-trap cleanup EXIT
+source "$here/../docker-fixture.sh"
+fixture_dir="$(mktemp -d)"
+CDPATH= cd -- "$fixture_dir"
+fixture_dir="$PWD"
 umask 077
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 models="${CHAT_TEST_MODELS:-0}"
@@ -39,8 +35,8 @@ cp "$here/model.py" .
 ln -s "$srv/drizzle" drizzle
 
 password="$(node -p 'crypto.randomBytes(32).toString("hex")')"
-db="$(docker run -d -p 127.0.0.1::5432 -e POSTGRES_PASSWORD="$password" postgres:16)"
-containers+=("$db")
+POSTGRES_PASSWORD="$password" start_fixture -p 127.0.0.1::5432 -e POSTGRES_PASSWORD postgres:16
+db="$fixture_id"
 database="postgresql://postgres:$password@$(docker port "$db" 5432/tcp)/postgres"
 runtime_secret="$(node -p 'crypto.randomBytes(32).toString("hex")')"
 model_env=(-e LEDGER_RUNTIME_SECRET="$runtime_secret")
@@ -50,24 +46,23 @@ if [[ "$models" == 1 ]]; then
   cp "$here/relay-bridge.py" relay/
   node -e 'require("node:fs").writeFileSync("master",crypto.randomBytes(32))'
   model_env+=(-e CHAT_TEST_MODELS=1 -e AGENT_MODEL_RELAY_URL=http://127.0.0.1:9011/v1
-    -v "$fixture/relay:/relay:z")
+    -v "$fixture_dir/relay:/relay:z")
 fi
 start_agent() {
-  local image="$1" role="$2" id url
+  local image="$1" role="$2" url
   if ! docker image inspect "$image" >/dev/null 2>&1; then docker pull "$image" >/dev/null; fi
   image="$(docker image inspect --format '{{.Id}}' "$image")"
   printf '%s image %s\n' "$role" "$image"
-  id="$(docker run -d -p 127.0.0.1::8000 --user "$(id -u):$(id -g)" \
+  start_fixture -p 127.0.0.1::8000 --user "$(id -u):$(id -g)" \
     -e HOME=/tmp -e AGENT_MODE=local -e LOCAL_REPO_URL=/fixture.git \
     -e OPENAI_BASE_URL=http://127.0.0.1:8765/v1 -e LANGFUSE_ENABLED=false \
     -e WORKSPACE_READ_FRESHNESS_SECONDS=0 "${model_env[@]}" \
-    -v "$fixture/remote.git:/fixture.git:z" -v "$fixture/model.py:/model.py:ro,z" \
+    -v "$fixture_dir/remote.git:/fixture.git:z" -v "$fixture_dir/model.py:/model.py:ro,z" \
     --entrypoint /bin/sh "$image" -ec '
       if [ -f /relay/relay-bridge.py ]; then /app/.venv/bin/python /relay/relay-bridge.py & fi
       /app/.venv/bin/python /model.py &
-      exec /app/.venv/bin/python -m agent_core.main --host 0.0.0.0 --port 8000')"
-  containers+=("$id")
-  url="http://$(docker port "$id" 8000/tcp)"
+      exec /app/.venv/bin/python -m agent_core.main --host 0.0.0.0 --port 8000'
+  url="http://$(docker port "$fixture_id" 8000/tcp)"
   for attempt in {1..60}; do
     if curl --silent --max-time 1 --fail "$url/health" >/dev/null; then
       printf -v "$role" '%s' "$url"
@@ -96,7 +91,7 @@ env -i PATH="$PATH" HOME="$HOME" DATABASE_URL="$database" OPENAI_API_KEY=synthet
   CHAT_TEST_GUIDE_ONLY="$guide_only" \
   CHAT_TEST_TOOL_DETAILS="${CHAT_TEST_TOOL_DETAILS:-0}" \
   CHAT_TEST_FOLLOWUPS="${CHAT_TEST_FOLLOWUPS:-0}" \
-  BEANPILOT_MODEL_KEY_FILE="$fixture/master" ENABLE_CHAT_ATTACHMENTS="$([[ $models == 1 ]] && echo true || echo false)" \
+  BEANPILOT_MODEL_KEY_FILE="$fixture_dir/master" ENABLE_CHAT_ATTACHMENTS="$([[ $models == 1 ]] && echo true || echo false)" \
   CHAT_TEST_SCREENSHOTS="${CHAT_TEST_SCREENSHOTS:-}" \
   CHAT_TEST_PROVIDER_STALL="${CHAT_TEST_PROVIDER_STALL:-0}" \
   CHAT_TEST_PROVIDER_HEARTBEAT="${CHAT_TEST_PROVIDER_HEARTBEAT:-0}" \
