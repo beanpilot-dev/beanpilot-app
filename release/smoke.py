@@ -6,13 +6,17 @@ import json
 import os
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
+from contextlib import suppress
 from http.client import HTTPConnection
 from http.cookies import SimpleCookie
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 
@@ -147,17 +151,31 @@ def exercise(folder: Path) -> None:
     )
 
     def run(*command: str, data: str = "") -> str:
-        result = subprocess.run(
+        # Docker may spawn Compose as a plugin. Stop both before tearing down
+        # the project or a cancelled "up" could outlive our final "down".
+        with subprocess.Popen(
             command,
             cwd=folder,
             env=env,
-            input=data,
-            capture_output=True,
-            timeout=180,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
             text=True,
-        )
+        ) as result:
+            try:
+                stdout, _ = result.communicate(data, timeout=180)
+            except BaseException:
+                with suppress(ProcessLookupError):
+                    os.killpg(result.pid, signal.SIGTERM)
+                try:
+                    result.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    with suppress(ProcessLookupError):
+                        os.killpg(result.pid, signal.SIGKILL)
+                raise
         require(result.returncode == 0, f"{command[0]} exited with {result.returncode}")
-        return result.stdout.strip()
+        return stdout.strip()
 
     def compose(*args: str, data: str = "") -> str:
         return run(
@@ -306,10 +324,23 @@ def exercise(folder: Path) -> None:
         )
         require(git("rev-parse", "main") == head, "restart changed Git")
     finally:
-        compose("down", "--volumes")
+        failed = sys.exc_info()[0] is not None
+        try:
+            compose("down", "--volumes")
+        except (Exception, SystemExit):
+            if not failed:
+                raise
+            print("Release smoke cleanup also failed.", file=sys.stderr)
+
+
+def terminate(signum: int, frame: FrameType | None) -> None:
+    # Unwind the Compose and temporary directory scopes, even on CI cancellation.
+    signal.signal(signum, signal.SIG_IGN)
+    raise SystemExit(128 + signum)
 
 
 def main() -> None:
+    signal.signal(signal.SIGTERM, terminate)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compose", type=Path)
     args = parser.parse_args()

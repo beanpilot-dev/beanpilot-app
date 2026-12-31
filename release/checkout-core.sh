@@ -2,10 +2,13 @@
 # Materialize the exact public commit, never a downloaded script or a moving ref.
 set -euo pipefail
 dest=$1
+[[ $dest == /* ]] || dest=$PWD/$dest
 revision=$(<release/core-revision)
 [[ $revision =~ ^[0-9a-f]{40}$ ]]
 repo=beanpilot-dev/bean-agent-core
 source_dir=$(mktemp -d)
+trap 'rm -rf -- "$source_dir"' EXIT
+trap 'exit 143' TERM
 export GIT_TERMINAL_PROMPT=0
 git -C "$source_dir" init -q
 git -C "$source_dir" -c credential.helper= fetch -q --no-tags --no-recurse-submodules \
