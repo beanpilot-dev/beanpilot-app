@@ -502,7 +502,6 @@ try {
   assert.equal((await summary()).reconciliation_count, 0);
   assert.equal(outbound, 0);
   assert.equal(dispatches, standalone ? 0 : 1);
-  console.log(mode, "approval inbox checks passed");
 } catch (error) {
   // Avoid raw SQL, ledger or session material, even in a failing test.
   console.error(mode, step, error instanceof Error ? error.name : "error",
@@ -510,8 +509,18 @@ try {
   process.exitCode = 1;
 } finally {
   globalThis.fetch = network;
-  await app.close();
-  await close?.();
-  if (created) await admin.query(`DROP DATABASE "${name}" WITH (FORCE)`);
-  await admin.end();
+  // Pool.end() may resolve before idle sockets disconnect. Let PostgreSQL wait for them.
+  for (const [resource, release] of [
+    ["app", () => app.close()],
+    ["pool", () => close?.()],
+    ["database", () => created && admin.query(`DROP DATABASE "${name}"`)],
+    ["admin", () => admin.end()],
+  ] as const) {
+    try { await release(); }
+    catch {
+      console.error(mode, "approval inbox cleanup failed", resource);
+      process.exitCode = 1;
+    }
+  }
 }
+if (!process.exitCode) console.log(mode, "approval inbox checks passed");

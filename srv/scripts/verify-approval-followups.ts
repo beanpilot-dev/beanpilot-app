@@ -24,6 +24,7 @@ const network = globalThis.fetch;
 let created = false;
 let close: (() => Promise<void>) | undefined;
 let stage = "bootstrap";
+let successMessage = "";
 try {
   await admin.query(`CREATE DATABASE "${name}"`);
   created = true;
@@ -757,7 +758,7 @@ try {
     await (await import("../src/services/pending-action-history.js")).recoverStandaloneChat();
     assert.equal(await runNext(), false);
   }
-  console.log(`[approval follow-up] ${standalone ? "standalone" : "hosted"} passed: ${publishCount} synthetic attempts, ${requests.length} agent calls and ${transportCalls} worker stream checks`);
+  successMessage = `[approval follow-up] ${standalone ? "standalone" : "hosted"} passed: ${publishCount} synthetic attempts, ${requests.length} agent calls and ${transportCalls} worker stream checks`;
 } catch (error) {
   if (error instanceof Error) {
     const cause = error.cause as { code?: string } | undefined;
@@ -769,9 +770,19 @@ try {
   throw new Error(`Approval follow-up check failed at ${stage} (${error instanceof Error ? error.name : "error"} ${line ?? ""} ${numeric})`);
 } finally {
   globalThis.fetch = network;
-  await app.close();
-  await close?.();
-  if (created) await admin.query(`DROP DATABASE "${name}" WITH (FORCE)`);
-  await admin.end();
-  await rm(dir, { recursive: true, force: true });
+  // Pool.end() may resolve before idle sockets disconnect. Let PostgreSQL wait for them.
+  for (const [resource, release] of [
+    ["app", () => app.close()],
+    ["pool", () => close?.()],
+    ["database", () => created && admin.query(`DROP DATABASE "${name}"`)],
+    ["admin", () => admin.end()],
+    ["fixture directory", () => rm(dir, { recursive: true, force: true })],
+  ] as const) {
+    try { await release(); }
+    catch {
+      console.error("Approval follow-up cleanup failed", resource);
+      process.exitCode = 1;
+    }
+  }
 }
+if (!process.exitCode) console.log(successMessage);
