@@ -1,15 +1,18 @@
 import { config } from "../config.js";
 import { ModelError, modelStatus } from "../services/personal-vault.js";
 import { FastifyInstance } from "fastify";
-import { getOrCreateRequestId, requestLogContext } from "../lib/logging.js";
+import { getOrCreateRequestId, logOperationalEvent, requestLogContext } from "../lib/logging.js";
 import { requireAuth } from "../middleware/auth.js";
 import { rateLimit } from "../middleware/rate-limit.js";
 import { ChatRequestApplicationService } from "../services/chat-request.js";
-import { browserMutationError } from "../lib/mcp-browser.js";
-import { chatGuide } from "../services/guide-context.js";
+import { browserCsrfToken, browserMutationError } from "../lib/mcp-browser.js";
+import { chatGuide, guideConflict } from "../services/guide-context.js";
+import { LedgerPreflightError } from "../services/ledger-guide.js";
+import { ledgerDay } from "../services/ledger-calendar.js";
 
 interface ChatBody {
   message: string;
+  time_zone?: unknown;
   model_choice?: unknown;
   guide_client?: unknown;
   guide_binding?: unknown;
@@ -29,6 +32,8 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
     { preHandler: rateLimit("chat") },
     async (request, reply) => {
       const requestId = getOrCreateRequestId(request, reply);
+      const asOf = ledgerDay(request.body.time_zone);
+      if (!asOf) return reply.code(400).send({ code: "invalid_time_zone", request_id: requestId });
       if (config.standalone && (!config.personalModels || (request.body.file_paths !== undefined &&
         (!Array.isArray(request.body.file_paths) || request.body.file_paths.length !== 0))
         || !request.body.model_choice || request.headers.authorization)) {
@@ -43,16 +48,22 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
       if (guideClient && (config.demo || request.headers.authorization || browserMutationError(request))) {
         return reply.code(403).send({ code: "model_unauthorized", request_id: requestId });
       }
-      const guide = guideClient ? await chatGuide(request.user!.id, requestId,
-        request.body.model_choice, request.body.guide_binding, request.body.context_id).catch(() => null) : undefined;
-      if (guide === null) {
-        return reply.code(409).send({ code: "model_guide_conflict", request_id: requestId });
-      }
+      const resolveGuide = guideClient ? async () => chatGuide(request.user!.id, requestId,
+        request.body.model_choice, request.body.guide_binding, request.body.context_id).catch((error: unknown) => {
+        if (error instanceof ModelError || (error instanceof LedgerPreflightError && error.reason === "BINDING_MISMATCH")) {
+          guideConflict();
+        }
+        // A failed read must never fall back to a turn without its bound guide.
+        throw error instanceof LedgerPreflightError ? error : new LedgerPreflightError();
+      }) : undefined;
       const result = await chatRequests.handle({
-        guide,
+        resolveGuide,
+        allowToolDetails: !config.demo && !request.headers.authorization
+          && request.session?.userId === request.user!.id,
         modelChoice: request.body.model_choice,
         userId: request.user!.id,
         requestId,
+        asOf,
         message: request.body.message,
         contextId: request.body.context_id,
         filePaths: request.body.file_paths,
@@ -61,6 +72,13 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
         logger: app.log,
         logContext: requestLogContext(request, requestId),
       }).catch((error: unknown) => {
+        if (error instanceof LedgerPreflightError) {
+          const statusCode = error.reason === "REPO_AUTH_FAILED" ? 403 : 503;
+          logOperationalEvent(app.log, "warn", "chat.ledger.preflight_failed", {
+            request_id: requestId, status_code: statusCode, error_code: error.reason,
+          });
+          return { kind: "error" as const, statusCode, body: { code: error.reason, request_id: requestId } };
+        }
         if (!(error instanceof ModelError)) throw error;
         return { kind: "error" as const, statusCode: modelStatus[error.code],
           body: { code: error.code, detail: error.code, request_id: requestId } };
@@ -71,9 +89,16 @@ export default async function chatRoutes(app: FastifyInstance): Promise<void> {
         return result.body;
       }
 
+      // A legacy client can start a fresh chat before opening any browser
+      // settings or history. Include its first review token on the SSE response.
+      if (!config.demo && !request.headers.authorization && !guideClient) {
+        browserCsrfToken(request, reply);
+        const cookie = reply.getHeader("set-cookie");
+        if (cookie) reply.raw.setHeader("Set-Cookie", cookie);
+      }
       reply.raw.writeHead(200, {
         "Content-Type": "text/event-stream",
-        "Cache-Control": "no-cache",
+        "Cache-Control": "no-store",
         Connection: "keep-alive",
         "X-Context-Id": result.contextId,
       });

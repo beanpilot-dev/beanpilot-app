@@ -36,7 +36,3 @@ export function t(key: MessageKey, params: Record<string, string | number> = {})
   if (typeof value === 'function') return value(params)
   return value
 }
-
-export function renderCode(code: string): string {
-  return code
-}

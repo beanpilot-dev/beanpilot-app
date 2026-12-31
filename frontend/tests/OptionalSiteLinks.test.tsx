@@ -14,14 +14,15 @@ vi.mock('../src/lib/auth-client', () => ({ signIn: {}, signUp: {} }))
 
 describe.each([
   { language: 'en', signIn: 'Sign in', invite: 'Request an invitation', renew: 'Request a new invite',
-    help: 'Help', terms: 'Terms of service', unavailable: 'You can’t request an invitation' },
+    help: 'Help' },
   { language: 'zh-CN', signIn: '登录', invite: '申请邀请', renew: '重新申请邀请',
-    help: '帮助', terms: '服务条款', unavailable: '无法申请邀请' },
+    help: '帮助' },
 ])('optional site links in $language', (copy) => {
   let Login: typeof import('../src/components/Login').Login
   let ActivationPage: typeof import('../src/components/ActivationPage').ActivationPage
+  let ForgotPasswordPage: typeof import('../src/components/ForgotPasswordPage').ForgotPasswordPage
+  let ResetPasswordPage: typeof import('../src/components/ResetPasswordPage').ResetPasswordPage
   let Onboarding: typeof import('../src/components/Onboarding').Onboarding
-  let InviteForm: typeof import('../src/components/InviteForm').InviteForm
 
   beforeAll(async () => {
     // The app chooses its locale once at module load.
@@ -29,8 +30,9 @@ describe.each([
     vi.stubGlobal('navigator', { language: copy.language })
     ;({ Login } = await import('../src/components/Login'))
     ;({ ActivationPage } = await import('../src/components/ActivationPage'))
+    ;({ ForgotPasswordPage } = await import('../src/components/ForgotPasswordPage'))
+    ;({ ResetPasswordPage } = await import('../src/components/ResetPasswordPage'))
     ;({ Onboarding } = await import('../src/components/Onboarding'))
-    ;({ InviteForm } = await import('../src/components/InviteForm'))
   })
 
   beforeEach(() => {
@@ -43,32 +45,27 @@ describe.each([
     origins.mockReset()
   })
 
-  it('keeps recovery and sign-in on the app while omitting unconfigured or invalid website links', () => {
-    for (const config of [null, { appOrigin, siteOrigin: null }, { appOrigin, siteOrigin: 'https://bad.example.test:0' },
+  it('keeps recovery and sign-in on the app while website links are loading, absent or invalid', () => {
+    for (const config of [undefined, null, { appOrigin, siteOrigin: null }, { appOrigin, siteOrigin: 'https://bad.example.test:0' },
       { appOrigin: 'https://other.example.test', siteOrigin }]) {
       origins.mockReturnValue(config)
       const login = renderToStaticMarkup(<Login onLogin={vi.fn()} />)
       const activation = renderToStaticMarkup(<ActivationPage />)
       const setup = renderToStaticMarkup(<Onboarding onReady={vi.fn()} onSignOut={vi.fn()} />)
-      const form = renderToStaticMarkup(<InviteForm />)
       expect(login).toContain(copy.signIn)
       expect(login).toContain('href="/forgot-password" rel="noreferrer"')
       expect(login).not.toContain('login-page__account-link')
       expect(activation).toContain(`href="${appOrigin}/"`)
       expect(activation).not.toContain(copy.renew)
       expect(setup).not.toMatch(/<a\b|setup-footer/)
-      expect(form).toContain('role="status"')
-      expect(form).toContain(copy.unavailable)
-      expect(form).not.toMatch(/<form\b|<input\b|<a\b/)
-      expect(login + activation + setup + form).not.toMatch(/#request-invite|\/landing\/|help\.example\.test/)
+      expect(login + activation + setup).not.toMatch(/#request-invite|\/landing\/|help\.example\.test/)
     }
   })
 
-  it('shows native links to the configured site and keeps consent unchecked and required', () => {
+  it('links to the configured invitation form and setup help', () => {
     const login = renderToStaticMarkup(<Login onLogin={vi.fn()} />)
     const activation = renderToStaticMarkup(<ActivationPage />)
     const setup = renderToStaticMarkup(<Onboarding onReady={vi.fn()} onSignOut={vi.fn()} />)
-    const form = renderToStaticMarkup(<InviteForm />)
     expect(login).toContain(`href="${siteOrigin}/#request-invite" rel="noreferrer">${copy.invite}</a>`)
     expect(activation).toContain(`href="${siteOrigin}/#request-invite" rel="noreferrer">${copy.renew}</a>`)
     expect(activation).toContain(`href="${appOrigin}/"`)
@@ -76,18 +73,32 @@ describe.each([
     for (const path of ['/guide', '/privacy', '/security']) {
       expect(setup).toContain(`href="${siteOrigin}${path}" target="_blank" rel="noopener noreferrer"`)
     }
-    expect(form).toContain(`href="${siteOrigin}/terms" target="_blank" rel="noopener noreferrer">${copy.terms}</a>`)
-    expect(form).toContain(`href="${siteOrigin}/privacy"`)
-    expect(form).toMatch(/<input type="checkbox" required=""/)
-    expect(form).not.toContain('checked=')
   })
 
-  it('keeps the form unavailable while public settings load', () => {
-    origins.mockReturnValue(undefined)
-    const form = renderToStaticMarkup(<InviteForm />)
-    expect(form).toContain('role="status"')
-    expect(form).not.toContain(copy.unavailable)
-    expect(form).not.toContain('<form')
+  it('keeps the original sign-in layout separate from activation and password recovery', () => {
+    const login = renderToStaticMarkup(<Login onLogin={vi.fn()} />)
+    expect(login).toContain('login-page__intro')
+    expect(login).not.toMatch(/account-action|setup-shell|setup-footer/)
+    const forgot = renderToStaticMarkup(<ForgotPasswordPage />)
+    expect(forgot).toMatch(/id="forgot-email".*type="email".*required=""/)
+    const reset = renderToStaticMarkup(<ResetPasswordPage />)
+    expect(reset).toContain('role="alert"')
+    expect(reset).toMatch(/type="submit" disabled=""/)
+    for (const html of [forgot, reset, renderToStaticMarkup(<ActivationPage />)]) {
+      expect(html).toContain('setup-main account-action')
+      expect(html).not.toContain('login-page__intro')
+      expect(html).toContain(`href="${siteOrigin}/guide" target="_blank" rel="noopener noreferrer"`)
+      expect(html.match(/<h1 /g)).toHaveLength(1)
+    }
+  })
+
+  it('keeps both new password fields and their independent controls without reflecting the reset parameter', () => {
+    vi.stubGlobal('window', { location: new URL('/reset-password?token=fixture-only', appOrigin) })
+    const reset = renderToStaticMarkup(<ResetPasswordPage />)
+    expect(reset.match(/type="password"/g)).toHaveLength(2)
+    expect(reset.match(/minLength="8"/gi)).toHaveLength(2)
+    expect(reset.match(/aria-pressed="false"/g)).toHaveLength(2)
+    expect(reset).not.toMatch(/fixture-only|disabled=""|role="alert"/)
   })
 
   it('offers only owner sign-in in standalone mode even with a configured site', () => {

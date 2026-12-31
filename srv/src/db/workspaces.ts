@@ -1,11 +1,10 @@
 import { createHash } from "node:crypto";
-import { asc, eq, sql, and, ne } from "drizzle-orm";
+import { asc, eq, and, ne } from "drizzle-orm";
 import { config } from "../config.js";
 import { getDb } from "./drizzle.js";
 import { getStandaloneOwner } from "./standalone.js";
 import { users, workspaces, workspaceMembers } from "./schema.js";
 import {
-  assertValidTransition,
   GitHubIntegrationStatus,
   isGitHubIntegrationStatus,
 } from "../services/github-state.js";
@@ -107,34 +106,6 @@ export async function requireOwnerWorkspace(userId: string): Promise<Workspace> 
     return ensureDefaultWorkspace(userId, user.name, user.email);
   }
   return workspace;
-}
-
-export async function transitionWorkspaceIntegrationStatus(
-  workspaceId: string,
-  to: GitHubIntegrationStatus,
-  reason?: string | null,
-): Promise<Workspace> {
-  const db = getDb();
-  const row = await db.query.workspaces.findFirst({
-    where: eq(workspaces.id, workspaceId),
-  });
-  if (!row) {
-    throw new Error("Workspace not found");
-  }
-
-  const current = rowToWorkspace(row);
-  assertValidTransition(current.integration_status, to);
-
-  const result = await db
-    .update(workspaces)
-    .set({
-      integrationStatus: to,
-      integrationStatusReason: reason ?? null,
-      updatedAt: sql`NOW()`,
-    })
-    .where(eq(workspaces.id, workspaceId))
-    .returning();
-  return rowToWorkspace(result[0]);
 }
 
 async function defaultWorkspaceId(userId: string): Promise<string> {

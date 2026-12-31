@@ -109,6 +109,7 @@ export function redactForLog(value: unknown): unknown {
   if (!value || typeof value !== "object") {
     return value;
   }
+  if ((value as { type?: unknown }).type === "tool_detail") return "[REDACTED_FINANCIAL_CONTENT]";
 
   const redacted: Record<string, unknown> = {};
   for (const [key, raw] of Object.entries(value)) {
@@ -160,6 +161,8 @@ function isFinancialContentKey(key: string): boolean {
     "balance",
     "rows",
     "raw_accounts",
+    "tool_detail",
+    "tool_details",
     "repo_url",
     "url",
   ].includes(normalized);

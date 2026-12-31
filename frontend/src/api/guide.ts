@@ -1,5 +1,6 @@
 import type { ModelSelection } from './models'
-import { apiFetch, BASE } from './http'
+import { apiFetch, BASE, browserCsrf as guideCsrf } from './http'
+export { guideCsrf }
 
 export const GUIDE_VERSION = 3
 
@@ -45,12 +46,6 @@ export interface GuideDocument {
   head_sha: string
   csrf_token: string
   text: string
-}
-
-// Concurrent model and ledger reads may have raced to issue the initial cookie.
-export function guideCsrf(fallback: string) {
-  return typeof document === 'undefined' ? fallback
-    : document.cookie?.split('; ').find(part => part.startsWith('mcp_csrf='))?.slice(9) || fallback
 }
 
 async function request(path: string, signal: AbortSignal, post?: { csrf: string; body: object }) {

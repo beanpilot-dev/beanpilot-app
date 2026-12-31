@@ -2,6 +2,20 @@ import { CheckCircle2 } from 'lucide-react'
 import { t } from '../../i18n'
 import { MarkdownText } from './MarkdownText'
 
+export function ReviewFooter({ validation, note, controls }: {
+  validation?: string | null
+  note?: string | null
+  controls?: React.ReactNode
+}) {
+  const passed = validation === 'bean-check passed' || validation === t('mcpApproval.validated')
+  return <footer className="review-artifact__footer">
+    {passed ? <span className="review-artifact__check" title={t('mcpApproval.applyNote')}>
+      <CheckCircle2 size={15} aria-hidden="true" />{t('mcpApproval.validated')}
+    </span> : <span>{validation || t('mcpApproval.validationUnknown')}</span>}
+    {controls ?? <span>{note || t('agent.confirmWillCommit')}</span>}
+  </footer>
+}
+
 export function isDiffContent(content: string | undefined): boolean {
   if (content === undefined) return false
   return content.includes('@@ -') && content.includes('@@')
@@ -26,11 +40,13 @@ export function DiffBlock({
   title,
   validation,
   footerNote,
+  controls,
 }: {
   content: string
   title?: string | null
   validation?: string | null
   footerNote?: string | null
+  controls?: React.ReactNode
 }) {
   const files = splitDiff(content)
   return (
@@ -63,10 +79,7 @@ export function DiffBlock({
           </div>
         </div>
       ))}
-      <footer className="review-artifact__footer">
-        <span><CheckCircle2 size={15} />{validation || t('agent.beanCheckPassed')}</span>
-        <span>{footerNote || t('agent.confirmWillCommit')}</span>
-      </footer>
+      {(validation || footerNote || controls) && <ReviewFooter validation={validation} note={footerNote} controls={controls} />}
     </article>
   )
 }
@@ -77,12 +90,14 @@ export function PlainPreviewBlock({
   title,
   validation,
   footerNote,
+  controls,
 }: {
   content: string
   summary?: string | null
   title?: string | null
   validation?: string | null
   footerNote?: string | null
+  controls?: React.ReactNode
 }) {
   return (
     <article className="review-artifact">
@@ -96,10 +111,7 @@ export function PlainPreviewBlock({
         {summary && <MarkdownText content={summary} />}
         <pre className="code-block review-artifact__preview-code"><code>{content}</code></pre>
       </div>
-      <footer className="review-artifact__footer">
-        <span><CheckCircle2 size={15} />{validation || t('agent.beanCheckPassed')}</span>
-        <span>{footerNote || t('agent.confirmWillCommit')}</span>
-      </footer>
+      <ReviewFooter validation={validation} note={footerNote} controls={controls} />
     </article>
   )
 }

@@ -3,14 +3,17 @@ import { z } from "zod";
 import { sql } from "drizzle-orm";
 import { config } from "../config.js";
 import { getDb } from "../db/drizzle.js";
+import { currentHostedLedger } from "../db/hosted-ledger.js";
 import { getPool } from "../db/pool.js";
 import { getOwnerWorkspace } from "../db/workspaces.js";
 import { getStandaloneOwner, publicationPending } from "../db/standalone.js";
-import { catalog, modelBindingId } from "./model-catalog.js";
+import { catalog, legacyCatalog, modelBindingId, providers, resolvePersonalModel } from "./model-catalog.js";
 import { ModelError, keyFileReady, personalMetadata, type ModelScope } from "./personal-vault.js";
 import type { DeploymentBinding } from "./standalone-runtime.js";
 
 export { catalog, modelBindingId };
+const fullCatalog = catalog.map(t => ({ ...t, billed_by: t.provider }));
+const originalCatalog = legacyCatalog.map(t => ({ ...t, billed_by: t.provider }));
 export type Scope = ModelScope & { binding?: DeploymentBinding };
 
 export async function modelScope(userId: string): Promise<Scope> {
@@ -34,13 +37,19 @@ async function runtime(forGuide = false) {
       redirect: "error", signal: AbortSignal.timeout(2500),
     });
     if (!response.ok) return null;
-    const value = await response.json() as { version: number; standalone: boolean; builtin_domain?: string; ledger_guide?: number };
+    const value = await response.json() as {
+      version: number; standalone: boolean; builtin_domain?: string; ledger_guide?: number; model_catalog?: number;
+    };
     return (value.version === 1 || value.version === 0) && value.standalone === config.standalone ? value : null;
   } catch { return null; }
 }
 
-export async function modelRuntimeReady() {
-  return config.personalModels && keyFileReady() && (await runtime())?.version === 1;
+export async function modelRuntimeReady(target?: { provider: string; model: string }) {
+  if (!config.personalModels || !keyFileReady()) return false;
+  const capability = await runtime();
+  if (capability?.version !== 1) return false;
+  if (target && !resolvePersonalModel(target, capability.model_catalog === 1)) throw new ModelError("model_invalid");
+  return true;
 }
 
 interface Target {
@@ -67,6 +76,17 @@ function describe(target: Target, available: boolean) {
   const { source, provider, domain, model } = target;
   return { id: modelTargetId(target), source, provider, domain, model, available };
 }
+
+// The durable continuation already owns an active run. Resolve its pinned
+// target read-only, without switching or creating a conversation selection.
+export async function followupSelection(userId: string, contextId: string, choice: z.infer<typeof choiceInput>) {
+  const scope = await modelScope(userId);
+  const { response, targets } = await selectionState(scope, contextId, true);
+  const target = targets.find(t => modelTargetId(t) === choice.id);
+  if (!target || !response.selected?.available || response.selected.id !== choice.id
+    || response.revision !== choice.revision || response.publication_pending) return null;
+  return { ...scope, ...target, revision: choice.revision };
+}
 export async function selectionState(scope: Scope, conversationId = "", forGuide = false) {
   const { userId, workspaceId, bindingId } = scope;
   const [capability, metadata, saved] = await Promise.all([
@@ -74,11 +94,13 @@ export async function selectionState(scope: Scope, conversationId = "", forGuide
       `SELECT * FROM model_selections WHERE workspace_id=$1 AND user_id=$2 AND binding_id=$3
        AND conversation_id IN ('',$4)`, [workspaceId, userId, bindingId, conversationId]),
   ]);
-  if (conversationId) {
+  if (conversationId && !scope.binding) {
+    if (!await currentHostedLedger({ userId, workspaceId, conversationId })) throw new ModelError("model_unauthorized");
+  } else if (conversationId) {
     const found = await getPool().query(
       `SELECT 1 FROM conversations WHERE id=$1 AND workspace_id=$2 AND user_id=$3
         AND standalone_binding_id IS NOT DISTINCT FROM $4::text`,
-      [conversationId, workspaceId, userId, scope.binding ? bindingId : null]);
+      [conversationId, workspaceId, userId, bindingId]);
     if (!found.rowCount) throw new ModelError("model_unauthorized");
   }
   const ready = Boolean(config.personalModels && capability?.version === 1 && keyFileReady());
@@ -88,21 +110,24 @@ export async function selectionState(scope: Scope, conversationId = "", forGuide
     model: config.llmModel, credential_version: "",
   };
   if (builtin && config.llmApiKey && builtin.domain) targets.push(builtin);
-  const known = catalog.find(t => t.provider === metadata?.provider && t.model === metadata.model);
+  const extended = ready && capability?.model_catalog === 1;
+  const known = metadata && resolvePersonalModel(metadata, extended);
   const personal = metadata && { ...metadata, available: Boolean(known && metadata.available && ready) };
   if (personal?.available && known) targets.push({ ...known, source: "personal", credential_version: personal.version });
   const explicit = saved.rows.find(row => row.conversation_id === conversationId);
   const newDefault = saved.rows.find(row => !row.conversation_id) ?? (config.llmApiKey ? builtin : null);
-  // A pre-migration hosted conversation has only ever used the built-in path.
+  // A hosted conversation without a selection has only used the built-in path.
   // Never consult today's personal default to recover one.
   const current = explicit ?? (conversationId ? builtin : newDefault);
   const revision = explicit?.revision ?? "initial";
   const active = targets.find(t => current && modelTargetId(t) === modelTargetId(current));
   return {
     targets,
-    guideCapable: capability?.ledger_guide === 1,
+    // A failed capability request gives no evidence that the binding changed.
+    guideCapable: capability ? capability.ledger_guide === 1 : null,
     response: {
-      catalog: catalog.map(t => ({ ...t, billed_by: t.provider })),
+      catalog: extended ? fullCatalog : originalCatalog,
+      ...(extended && { custom_model_providers: providers }),
       personal, choices: targets.map(t => describe(t, true)), can_manage: ready,
       default_id: newDefault ? modelTargetId(newDefault) : null,
       selected: current ? describe(current, Boolean(active)) : null, revision,
@@ -181,12 +206,19 @@ export async function selectModel(scope: Scope, conversation: string, choice: z.
       WHERE user_id=${scope.userId} AND workspace_id=${scope.workspaceId}
       AND conversation_id=${conversation} AND binding_id=${scope.bindingId}`);
     if ((rows.rows[0]?.revision ?? "initial") !== choice.revision) throw new ModelError("model_conflict");
+    // Hosted credentials belong to the owner. Each transcript independently
+    // belongs to the validated source selected when the conversation began.
+    const ledger = !scope.binding && dest ? await currentHostedLedger({
+      userId: scope.userId, workspaceId: scope.workspaceId,
+      conversationId: operation === "new" ? undefined : dest,
+    }, tx) : null;
+    if (!scope.binding && dest && !ledger) throw new ModelError("model_unauthorized");
     if (operation === "new") {
       if (!createdId) throw new ModelError("model_invalid");
       const created = await tx.execute(sql`INSERT INTO conversations
-        (id,workspace_id,user_id,standalone_binding_id,name)
+        (id,workspace_id,user_id,standalone_binding_id,hosted_binding_id,name)
         VALUES (${createdId},${scope.workspaceId},${scope.userId},
-          ${scope.binding ? scope.bindingId : null},'Untitled conversation')
+          ${scope.binding ? scope.bindingId : null},${ledger?.bindingId ?? null},'Untitled conversation')
         ON CONFLICT DO NOTHING`);
       if (!created.rowCount) throw new ModelError("model_conflict");
     } else if (dest) {
@@ -214,6 +246,9 @@ export async function selectModel(scope: Scope, conversation: string, choice: z.
 // Called in the same transaction that creates the live run.
 export async function guardChatSelection(tx: Transaction, conversation: string, selected: ChatSelection) {
   await lockScope(tx, selected);
+  if (!selected.binding && !await currentHostedLedger({
+    userId: selected.userId, workspaceId: selected.workspaceId, conversationId: conversation,
+  }, tx)) throw new ModelError("model_conflict");
   if (selected.binding && await publicationPending(selected.workspaceId, tx)) throw new ModelError("model_conflict");
   const row = await tx.execute(sql`SELECT 1 FROM model_selections WHERE user_id=${selected.userId}
     AND workspace_id=${selected.workspaceId} AND binding_id=${selected.bindingId}

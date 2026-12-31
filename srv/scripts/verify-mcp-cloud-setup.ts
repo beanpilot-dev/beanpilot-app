@@ -19,6 +19,7 @@ try {
   await admin.query(`CREATE DATABASE "${database}"`);
   const dbUrl = new URL(adminUrl); dbUrl.pathname = `/${database}`;
   Object.assign(process.env, { DATABASE_URL: dbUrl.toString(), BETTER_AUTH_URL: origin, FRONTEND_URL: origin,
+    LEDGER_RUNTIME_SECRET: randomBytes(32).toString('hex'), MCP_PROPOSAL_ENCRYPTION_KEY: randomBytes(32).toString('hex'),
     BETTER_AUTH_SECRET: randomBytes(32).toString('hex'), ALLOW_OPEN_REGISTRATION: 'true', MCP_ENABLED: 'true', MCP_PUBLIC_BASE_URL: `${origin}/api/mcp` });
   const poolModule = await import('../src/db/pool.js'); closePool = poolModule.closePool;
   await (await import('../src/db/migrate.js')).migrateDatabase();
@@ -36,9 +37,16 @@ try {
   }
   const owner = await signup('owner'); const other = await signup('other');
   const headers = new Headers({ cookie: owner.cookie, origin });
-  await pool.query(`INSERT INTO workspaces (id,name) VALUES ('workspace','Fixture');
-    INSERT INTO github_installations (id,workspace_id) VALUES ('installation','workspace');
-    INSERT INTO github_repositories (id,installation_id,workspace_id,repo_id,full_name,owner) VALUES ('repository','installation','workspace',1,'fixture/ledger','fixture');`);
+  await pool.query(`INSERT INTO workspaces (id,name,integration_status) VALUES ('workspace','Fixture','ready');
+    INSERT INTO github_installations (id,workspace_id,installation_id,github_account_id,status,permissions,authorized_github_user_id,user_permission,last_check_status,last_checked_at)
+      VALUES ('installation','workspace',31,23,'active','{"contents":"write"}',23,'write','healthy',now());
+    INSERT INTO github_repositories (id,installation_id,workspace_id,repo_id,full_name,owner,enabled_status,default_branch)
+      VALUES ('repository','installation','workspace',1,'fixture/ledger','fixture','enabled','main');
+    INSERT INTO workspace_ledger_configs(workspace_id,repository_id,setup_status,validation_status,beancount_entry_path,sidecar_main_path,sidecar_write_dir,read_revision)
+      VALUES ('workspace','repository','completed','valid','main.bean','agent_inc/main.bean','agent_inc','fixture');
+    UPDATE workspaces SET management_enabled=true WHERE id='workspace'`);
+  await pool.query("INSERT INTO workspace_members (id,workspace_id,user_id,role) VALUES ('member','workspace',$1,'owner')", [owner.userId]);
+  await pool.query("INSERT INTO github_identities (id,user_id,github_user_id,login) VALUES ('actor',$1,23,'fixture')", [owner.userId]);
   const resource = `${origin}/api/mcp/c/fixture`;
   await createMcpConnection({ id: 'fixture', userId: owner.userId, workspaceId: 'workspace', repositoryId: 'repository', branch: 'main', configRevision: 'fixture', resource, label: 'Fixture ledger' });
   app = Fastify({ logger: false });
@@ -85,7 +93,7 @@ try {
   const verifier = randomBytes(32).toString('base64url');
   const challenge = createHash('sha256').update(verifier).digest('base64url');
   const query = new URLSearchParams({ response_type: 'code', client_id: credentials.client_id, redirect_uri: callback,
-    scope: 'openid offline_access ledger:read ledger:propose ledger:execute', code_challenge: challenge, code_challenge_method: 'S256', resource, state: 'fixture-state' });
+    scope: 'openid offline_access ledger:read ledger:propose', code_challenge: challenge, code_challenge_method: 'S256', resource, state: 'fixture-state' });
   step = 'signed_login';
   const unauth = await app.inject({ method: 'GET', url: `/api/auth/oauth2/authorize?${query}`, headers: { accept: 'application/json' } });
   assert.equal(unauth.statusCode, 200);
@@ -131,9 +139,11 @@ try {
   assert.equal(mcp.statusCode, 200);
   const mcpBody = mcp.headers['content-type']?.includes('text/event-stream') ? JSON.parse(mcp.body.split('\n').find((line: string) => line.startsWith('data: '))!.slice(6)) : mcp.json();
   assert.ok(mcpBody.result.tools.length > 0);
+  step = 'hosted proposal discovery';
+  assert(mcpBody.result.tools.some((tool: { name: string }) => tool.name === 'prepare_change_set'));
+  assert(!mcpBody.result.tools.some((tool: { name: string }) => tool.name === 'proposal_apply'));
   step = 'hosted memory proposals';
   assert(mcpBody.result.tools.some((tool: { name: string }) => tool.name === 'prepare_guide_change'));
-  await pool.query("INSERT INTO workspace_members (id,workspace_id,user_id,role) VALUES ('member','workspace',$1,'owner')", [owner.userId]);
   const { ProposalLifecycleService } = await import('../src/services/mcp-proposals.js');
   const { issueMcpDeveloperToken, revokeMcpDeveloperToken } = await import('../src/db/mcp-connections.js');
   const developer = await issueMcpDeveloperToken('fixture', ['ledger:read', 'ledger:propose'], new Date(Date.now() + 120_000));
@@ -145,12 +155,25 @@ try {
     baseHeadSha: 'a'.repeat(40), canonicalAction: { action_type: 'guide_change', content: 'private-guide' },
     exactReview: { diff: 'private-guide' }, expiresAt: new Date(Date.now() + 120_000),
   });
+  const changeProposal = (issuerId: string) => service.prepare({
+    ownerUserId: owner.userId, connectionId: 'fixture', workspaceId: 'workspace', repositoryId: 'repository',
+    branch: 'main', configRevision: 'fixture', issuerId, actionType: 'change_set', schemaVersion: 'ledger.v1',
+    baseHeadSha: 'a'.repeat(40), canonicalAction: { action_type: 'change_set', operations: [] },
+    exactReview: { diff: 'private-change' }, expiresAt: new Date(Date.now() + 120_000),
+  });
   const devPreview = await guideProposal(developer.id);
+  const devChange = await changeProposal(developer.id);
+  const sibling = await issueMcpDeveloperToken('fixture', ['ledger:read', 'ledger:propose'], new Date(Date.now() + 120_000));
+  const siblingChange = await changeProposal(sibling.id);
   assert.equal((await service.get(owner.userId, devPreview.proposal.id)).review?.diff, 'private-guide');
   await revokeMcpDeveloperToken(developer.id, 'fixture');
   assert.equal((await service.get(owner.userId, devPreview.proposal.id)).review, null);
+  await assert.rejects(() => service.approve({ ownerUserId: owner.userId, proposalId: devChange.proposal.id,
+    idempotencyKey: 'revoked-developer-change', requestId: 'revoked-developer' }), { code: 'PROPOSAL_REVOKED' });
+  assert.equal((await service.get(owner.userId, devChange.proposal.id)).review, null);
   const issuer = JSON.stringify({ clientId: credentials.client_id,
     generation: claims['https://beanpilot.dev/mcp_token_generation'], issuedAt: claims.iat });
+  const oauthChange = await changeProposal(issuer);
   const oauthPreview = await guideProposal(issuer);
   const oauthRevoked = await guideProposal(issuer);
   const sessionId = (await auth.api.getSession({ headers }))!.session.id;
@@ -166,6 +189,11 @@ try {
   const replacement = await management.changeOAuthClient('fixture', owner.userId, credentials.client_id, headers, 'rotate');
   await assert.rejects(() => service.get(owner.userId, oauthRevoked.proposal.id));
   await assert.rejects(() => guideProposal(issuer));
+  await assert.rejects(() => service.get(owner.userId, oauthChange.proposal.id), { code: 'PROPOSAL_REVOKED' });
+  await assert.rejects(() => changeProposal(issuer));
+  assert.equal((await service.get(owner.userId, siblingChange.proposal.id)).review?.diff, 'private-change');
+  await service.reject(owner.userId, siblingChange.proposal.id);
+  await revokeMcpDeveloperToken(sibling.id, 'fixture');
   assert.ok('client_secret' in replacement && replacement.client_secret && replacement.client_secret !== credentials.client_secret);
   assert.equal(await management.isOAuthClientActive(credentials.client_id, owner.userId, resource, claims.iat, claims['https://beanpilot.dev/mcp_token_generation']), false);
   assert.equal((await app.inject({ method: 'POST', url: '/mcp/c/fixture', headers: mcpHeaders, payload: mcpPayload })).statusCode, 401);

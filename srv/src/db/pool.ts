@@ -21,6 +21,7 @@ const requiredTables = [
   "conversation_context",
   "agent_runs",
   "agent_run_activities",
+  "agent_run_tool_details",
   "usage_events",
   "github_identities",
   "github_installations",
@@ -42,17 +43,21 @@ const requiredTables = [
   "oauthClientAssertion",
   "jwks",
 ];
-export const latestMigrationCreatedAt = 1798761600000;
+export const latestMigrationCreatedAt = 1799193600000;
 const requiredColumns: Record<string, string[]> = {
-  workspaces: ["storage_kind"],
-  pending_actions: ["standalone_dispatched_at"],
-  conversations: ["standalone_binding_id"],
+  workspaces: ["storage_kind", "management_version", "management_enabled", "management_preview_hash", "management_preview_expires_at"],
+  workspace_ledger_configs: ["read_revision"],
+  github_identities: ["verification_id"],
+  github_installations: ["authorized_github_user_id", "user_permission"],
+  pending_actions: ["standalone_dispatched_at", "hosted_dispatch_state", "receipt_pending", "review_management_id", "review_kind", "review_counts"],
+  agent_runs: ["after_publication"],
+  conversations: ["standalone_binding_id", "hosted_binding_id"],
   personal_model_credentials: ["binding_id", "version", "envelope", "enabled"],
   guide_publications: ["id", "workspace_id", "user_id", "binding", "base_head_sha", "outcome", "commit_sha"],
   model_selections: ["binding_id", "conversation_id", "revision", "credential_version"],
   standalone_bindings: ["storage_kind", "workspace_id", "owner_user_id", "source_id", "branch", "config_version"],
   mcp_connections: ["workspace_id", "user_id", "repository_id", "standalone_source_id", "branch", "config_revision"],
-  mcp_proposals: ["payload_storage", "encrypted_payload"],
+  mcp_proposals: ["payload_storage", "encrypted_payload", "review_management_id", "review_kind", "review_counts", "review_issuer"],
   jwks: ["id", "publicKey", "privateKey", "createdAt", "expiresAt", "alg", "crv"],
   oauthClientResource: ["id", "clientId", "resourceId", "metadata", "createdAt"],
 };

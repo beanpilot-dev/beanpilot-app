@@ -1,18 +1,22 @@
 import { ledgerStatuses } from './contracts/app'
-import type { McpProposalReview, McpConnectionSummary, McpLedger } from './contracts/mcp'
-import { apiFetch, BASE, parseJsonResponse } from './http'
+import type { McpBinding, McpProposalReview, McpConnectionSummary, McpLedger } from './contracts/mcp'
+import { apiFetch, BASE, browserCsrf, parseJsonResponse } from './http'
 
-export async function getMcpProposal(id: string): Promise<{ proposal: McpProposalReview; csrf_token: string }> {
-  const response = await apiFetch(`${BASE}/mcp/proposals/${encodeURIComponent(id)}`, { credentials: 'include' })
-  const body = await parseJsonResponse<{ proposal: McpProposalReview; csrf_token: string }>(response)
-  return body
+export async function getMcpProposal(id: string, signal?: AbortSignal) {
+  const response = await apiFetch(`${BASE}/mcp/proposals/${encodeURIComponent(id)}`, {
+    credentials: 'include', signal, redirect: 'error', referrerPolicy: 'no-referrer', cache: 'no-store',
+  })
+  const body = await parseJsonResponse<{ proposal: McpProposalReview; csrf_token: string; now?: string }>(response)
+  if (body.proposal?.id !== id || typeof body.proposal.target?.branch !== 'string'
+    || typeof body.proposal.target.base_head_sha !== 'string') throw new Error('Invalid MCP approval')
+  return { ...body, now: body.now ?? response.headers.get('date') }
 }
 
 export async function approveMcpProposal(id: string, csrfToken: string): Promise<{ proposal: McpProposalReview; operation: McpProposalReview['operation'] }> {
   const response = await apiFetch(`${BASE}/mcp/proposals/${encodeURIComponent(id)}/approve`, {
     method: 'POST',
-    credentials: 'include',
-    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
+    credentials: 'include', redirect: 'error', cache: 'no-store', referrerPolicy: 'origin',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': browserCsrf(csrfToken) },
     body: JSON.stringify({ idempotency_key: createBrowserIdempotencyKey() }),
   })
   return parseJsonResponse(response)
@@ -32,8 +36,8 @@ function createBrowserIdempotencyKey(): string {
 export async function rejectMcpProposal(id: string, csrfToken: string): Promise<{ proposal: McpProposalReview }> {
   const response = await apiFetch(`${BASE}/mcp/proposals/${encodeURIComponent(id)}/reject`, {
     method: 'POST',
-    credentials: 'include',
-    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
+    credentials: 'include', redirect: 'error', cache: 'no-store', referrerPolicy: 'origin',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': browserCsrf(csrfToken) },
     body: JSON.stringify({}),
   })
   return parseJsonResponse(response)
@@ -56,15 +60,15 @@ export async function getMcpLedger(signal: AbortSignal): Promise<McpLedger> {
   return ledger
 }
 
-export async function getMcpConnections(): Promise<{ csrf_token: string; connections: McpConnectionSummary[] }> {
+export async function getMcpConnections(): Promise<{ csrf_token: string; connections: McpConnectionSummary[]; guide_binding?: string | null }> {
   const response = await apiFetch(`${BASE}/mcp/connections`, { credentials: 'include' })
   return parseJsonResponse(response)
 }
 
-export async function createMcpConnection(csrfToken: string, label?: string): Promise<{ connection: McpConnectionSummary }> {
+export async function createMcpConnection(csrfToken: string, label: string, binding: McpBinding): Promise<{ connection: McpConnectionSummary }> {
   const response = await apiFetch(`${BASE}/mcp/connections`, {
     method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken, Origin: window.location.origin },
-    body: JSON.stringify(label?.trim() ? { label: label.trim() } : {}),
+    body: JSON.stringify({ label: label.trim(), expected_binding: binding }),
   })
   return parseJsonResponse(response)
 }
@@ -126,16 +130,10 @@ export async function getMcpConsentContext(query: string): Promise<{ client_name
   }))
 }
 
-export async function checkMcpConnection(id: string, csrf: string): Promise<{ ready: boolean }> {
-  return parseJsonResponse(await apiFetch(`${BASE}/mcp/connections/${encodeURIComponent(id)}/check`, {
-    method: 'POST', credentials: 'include', headers: { 'X-CSRF-Token': csrf },
-  }))
-}
-
 export async function undoMcpGuide(id: string, csrfToken: string): Promise<{ proposal: McpProposalReview }> {
   const response = await apiFetch(`${BASE}/mcp/proposals/${encodeURIComponent(id)}/undo`, {
-    method: 'POST', credentials: 'include', redirect: 'error', cache: 'no-store',
-    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
+    method: 'POST', credentials: 'include', redirect: 'error', cache: 'no-store', referrerPolicy: 'origin',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': browserCsrf(csrfToken) },
     body: JSON.stringify({}),
   })
   return parseJsonResponse(response)

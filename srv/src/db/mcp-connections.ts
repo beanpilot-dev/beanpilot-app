@@ -2,9 +2,10 @@ import { createHash, randomBytes } from "node:crypto";
 import { and, desc, eq, gt, inArray, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
 import { v4 as uuid } from "uuid";
 import { config } from "../config.js";
-import { sameBinding, validStandaloneScopes, type DeploymentBinding } from "../services/standalone-runtime.js";
+import { sameBinding, validLedgerScopes, type DeploymentBinding } from "../services/standalone-runtime.js";
 import { getDb } from "./drizzle.js";
 import { mcpConnections, mcpDeveloperTokens, standaloneBindings } from "./schema.js";
+import { currentHostedLedger } from "./hosted-ledger.js";
 import { getStandaloneOwner } from "./standalone.js";
 import { invalidateStandaloneProposals, retireTokenPreviews } from "./standalone-proposals.js";
 
@@ -43,14 +44,26 @@ export async function getMcpConnection(id: string, userId?: string): Promise<Mcp
   return (await getDb().select().from(mcpConnections).where(connectionFilter(id, userId)).limit(1))[0] ?? null;
 }
 
-export async function createMcpConnection(input: {
+interface NewHostedConnection {
   id?: string;
   userId: string; workspaceId: string; repositoryId: string; branch: string;
   configRevision: string; resource: string; label?: string | null;
-}): Promise<McpConnectionRow> {
+}
+
+// Keep GitHub I/O outside the lock and check the same source again at insert.
+export async function createBoundHostedMcpConnection(input: NewHostedConnection, expectedDefaultBranch: string) {
+  return getDb().transaction(async tx => {
+    const current = await currentHostedLedger(input, tx);
+    if (!current || current.repositoryId !== input.repositoryId || current.readRevision !== input.configRevision
+      || current.branch !== expectedDefaultBranch) throw new McpConnectionUnavailable();
+    return createMcpConnection(input, tx);
+  });
+}
+
+export async function createMcpConnection(input: NewHostedConnection, db: Pick<ConnectionTransaction, "insert"> = getDb()): Promise<McpConnectionRow> {
   if (config.standalone) throw new Error("Hosted connection unavailable");
   const { id, ...values } = input;
-  const [row] = await getDb().insert(mcpConnections).values({ id: id ?? uuid(), ...values }).returning();
+  const [row] = await db.insert(mcpConnections).values({ id: id ?? uuid(), ...values }).returning();
   return row;
 }
 
@@ -132,12 +145,13 @@ export async function revokeMcpConnectionsForWorkspace(workspaceId: string): Pro
 /** A GitHub reset must never revoke a standalone connection. */
 export async function revokeMcpConnectionsForWorkspaceInTransaction(
   tx: Parameters<Parameters<ReturnType<typeof getDb>["transaction"]>[0]>[0],
-  workspaceId: string,
+  workspaceId: string, options: { wait?: boolean } = {},
 ): Promise<number> {
   const where = and(eq(mcpConnections.workspaceId, workspaceId), isNotNull(mcpConnections.repositoryId));
-  await lockConnectionRows(tx, where);
+  // Browser actions may return busy. Remote revocation must survive a
+  // concurrent credential rotation on one of the affected connections.
   const connections = await tx.select({ id: mcpConnections.id, resource: mcpConnections.resource, status: mcpConnections.status })
-    .from(mcpConnections).where(where);
+    .from(mcpConnections).where(where).orderBy(mcpConnections.id).for("update", options.wait ? {} : { noWait: true });
   if (connections.length === 0) return 0;
   await tx.update(mcpConnections)
     .set({ status: "revoked", revokedAt: sql`COALESCE(${mcpConnections.revokedAt}, NOW())`, updatedAt: new Date() })
@@ -196,7 +210,7 @@ export function hashMcpToken(value: string): string {
 export async function issueMcpDeveloperToken(
   connectionId: string, scopes: string[], expiresAt: Date, session?: { id: string; userId: string },
 ): Promise<{ id: string; token: string; expiresAt: Date; scopes: string[] }> {
-  if (config.standalone && !validStandaloneScopes(scopes)) {
+  if (config.standalone && !validLedgerScopes(scopes)) {
     throw new Error("Unsupported developer token scope");
   }
   const token = `bp_dev_${randomBytes(32).toString("base64url")}`;

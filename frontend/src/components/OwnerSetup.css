@@ -1,5 +1,12 @@
+.setup-main.owner-initialization {
+  max-width: 424px;
+  margin-top: 9vh;
+}
+.owner-initialization p { margin-top: var(--space-5); color: var(--color-text-secondary); line-height: 1.8; }
+.owner-initialization .setup-actions { margin-top: 27px; }
+.owner-binding { padding: var(--space-6); overflow-wrap: anywhere; }
 .owner-result { min-width: 0; width: 100%; }
-.owner-result h3 {
+.owner-result h2 {
   display: flex;
   gap: var(--space-3);
   align-items: center;
@@ -33,10 +40,19 @@
   font-family: var(--font-mono, monospace);
 }
 .owner-command {
-  display: block;
-  padding: var(--space-4);
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding: 15px var(--space-5);
   border-radius: var(--radius-control);
-  background: var(--color-surface-container);
-  margin: var(--space-4) 0;
+  background: var(--color-surface-container-low);
+  margin: var(--space-5) 0 0;
   overflow-wrap: anywhere;
+}
+.owner-initialization .owner-command code,
+.owner-result code.owner-command { font: 14px/1.75 var(--font-mono); user-select: all; }
+.owner-command button { flex-shrink: 0; }
+@media (max-width: 600px) {
+  .setup-main.owner-initialization { margin-top: 5vh; }
+  .owner-binding { padding: var(--space-4); }
 }

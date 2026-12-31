@@ -7,9 +7,10 @@ supports a single owner and hosted workspaces.
 ## Run your own ledger
 
 Follow the [standalone installation guide](examples/standalone/README.md)
-to connect a local bare Git repository or a fixed SSH origin. You need a
-matching Agent Core source checkout for this version. No GitHub App or
-model key is required. The guest trial below has a separate runtime pin.
+to connect a local bare Git repository or a fixed SSH origin. No GitHub App
+or model key is required for MCP. Use the guide's `BEANPILOT_CORE_SOURCE`
+instructions to build from the matching [Agent Core commit](https://github.com/beanpilot-dev/bean-agent-core/commit/1994720a8faad90ef50b52e6a9b7b97ad4661196).
+You can build this version without a published Core release.
 
 ## Try a sample ledger
 
@@ -36,10 +37,9 @@ For an automated check with Node.js 22.21 or later run
 `bash examples/guest/run.sh --verify`. The process exits after verification.
 
 The trial builds [Agent Core](https://github.com/beanpilot-dev/bean-agent-core)
-from commit `83acd77831fb7d18b7f4d521207ca6b47172f5de`.
+from commit `1994720a8faad90ef50b52e6a9b7b97ad4661196`.
 Set `BEANPILOT_CORE_SOURCE` to a trusted local Git checkout containing that
-commit to skip the fetch. Only the pinned Git tree is used. This pin applies
-to the guest trial only.
+commit to skip the fetch. Only the pinned Git tree is used.
 
 ## Account configuration
 

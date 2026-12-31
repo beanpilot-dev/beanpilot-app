@@ -93,7 +93,7 @@ export function processingStateFromChunk(chunk: ChatChunk): ProcessingState | nu
 }
 
 export function isTerminalProcessingState(processing: ProcessingState | null): boolean {
-  return processing?.state === 'completed' || processing?.state === 'failed' || processing?.state === 'waiting_for_review'
+  return processing?.state === 'completed' || processing?.state === 'failed'
 }
 
 export function mergeActivities(existing: AgentRunActivity[] = [], incoming: AgentRunActivity): AgentRunActivity[] {
@@ -157,30 +157,67 @@ export function pendingActionFromBlock(block: ConversationBlock): PendingActionS
   return null
 }
 
+// A historical block is a reference. Only the authenticated live action
+// grants a preview, including when a delta response reuses an older prefix.
+export function transcriptBlock(block: ConversationBlock): ConversationBlock {
+  const action = pendingActionFromBlock(block)
+  if (!action) return block
+  const { id, workflow_id, state, created_at, resolved_at } = action
+  const reference = { id, workflow_id, state, created_at, resolved_at }
+  if (block.type === 'pending_action_summary') {
+    return { ...block, pending_action: reference, text: isPreviewState(action) ? null : block.text }
+  }
+  if (block.type === 'batch_preview' || block.type === 'transaction_preview') {
+    return { ...block, pending_action: reference, text: isPreviewState(action) ? '' : block.text }
+  }
+  return block
+}
+
 export function isExecutablePendingAction(action: PendingActionSummary | null | undefined): action is PendingActionSummary {
-  if (!action?.id) return false
+  if (!action?.id || !isPreviewState(action)) return false
+  return reviewDeadline(action) > Date.now()
+}
+
+export function reviewDeadline(action: PendingActionSummary) {
+  return action.localDeadline ?? (action.expires_at ? Date.parse(action.expires_at) : Infinity)
+}
+
+export function isPreviewState(action: PendingActionSummary): boolean {
   const state = action.state ?? 'pending'
-  return state === 'pending' || state === 'awaiting_approval' || state === 'active' || state === 'claimed'
+  return state === 'pending' || state === 'awaiting_approval' || state === 'active'
 }
 
 export function findActivePendingAction(actions: PendingActionSummary[] = []): PendingActionSummary | null {
-  return actions.find(isExecutablePendingAction) ?? null
+  return findActivePendingActions(actions)[0] ?? null
 }
 
-export function findActivePendingActions(actions: PendingActionSummary[] = []): PendingActionSummary[] {
-  return actions.filter(isExecutablePendingAction)
+export function findActivePendingActions(actions: PendingActionSummary[] = [], now?: string): PendingActionSummary[] {
+  // An old batch must never shrink into an apparently independent single
+  // approval because a member expired while this response was in flight.
+  const unavailable = new Set<string>()
+  const offset = now ? Date.parse(now) - Date.now() : 0
+  const live = actions.map(action => now && action.expires_at
+    ? { ...action, localDeadline: Date.parse(action.expires_at) - offset } : action).filter(action => {
+    const workflow = action.workflow_id
+    if (isExecutablePendingAction(action)) return true
+    if (workflow) unavailable.add(workflow)
+    return false
+  })
+  return unavailable.size ? live.filter(action => !action.workflow_id || !unavailable.has(action.workflow_id)) : live
 }
 
-export function findMessagePendingActions(
+function findMessagePendingActions(
   item: StructuredConversationMessage,
   activePendingActions: PendingActionSummary[],
-  pendingActions: PendingActionSummary[],
+  actionById: Map<string, PendingActionSummary>,
 ): PendingActionSummary[] {
-  const actionById = new Map(pendingActions.filter(isExecutablePendingAction).map((action) => [action.id, action]))
+  if (!actionById.size) return []
   const actions: PendingActionSummary[] = []
   for (const block of item.blocks) {
     const blockAction = pendingActionFromBlock(block)
-    if (isExecutablePendingAction(blockAction)) {
+    // Historical blocks are references, not authority. Their original
+    // timestamps are not adjusted for the current browser's clock.
+    if (blockAction && isPreviewState(blockAction)) {
       const listedAction = actionById.get(blockAction.id)
       if (listedAction && !actions.some((action) => action.id === listedAction.id)) actions.push(listedAction)
     }
@@ -189,16 +226,20 @@ export function findMessagePendingActions(
       if (listedAction && !actions.some((action) => action.id === listedAction.id)) actions.push(listedAction)
     }
   }
-  if (actions.length > 0) return actions
-  return activePendingActions.filter((action) => {
+  const matched = actions.length ? actions : activePendingActions.filter((action) => {
     const targetsMessage = action.target_message_id === item.id
     const targetsBlock = item.blocks.some((block) => action.target_block_id === block.id)
     return targetsMessage || targetsBlock
   })
+  const workflow = matched[0]?.workflow_id
+  if (workflow && (matched.some(action => action.workflow_id !== workflow)
+    || matched.length !== activePendingActions.filter(action => action.workflow_id === workflow).length)) return []
+  return matched
 }
 
 export function recoveredActiveProcessingState(): ProcessingState {
-  return { state: 'working', ledgerMutationState: 'read_only' }
+  // A running history row does not describe the ledger mutation state.
+  return { state: 'working' }
 }
 
 export function mapPersistedMessages(
@@ -253,67 +294,89 @@ export function mapStructuredMessages(
       .map((run) => [run.final_assistant_message_id, run]),
   )
   const activeRun = runs.find(isRunActive)
-  const activePendingActions = findActivePendingActions(pendingActions)
+  const activePendingActions = findActivePendingActions(pendingActions.length
+    ? pendingActions : activePendingAction ? [activePendingAction] : [])
+    .filter(action => !activeRun?.workflow_id || activeRun.workflow_id !== action.workflow_id)
+  const actionById = new Map(activePendingActions.map(action => [action.id, action]))
+  // A decision and a terminal receipt are separate rows. Only the latter
+  // tells us what happened to the review section in the original response.
+  const outcomes = new Map<string, string>()
+  for (const item of messages) {
+    if (item.role !== 'assistant') continue
+    for (const block of item.blocks) {
+      if (block.type !== 'pending_action_summary') continue
+      const { id, state } = block.pending_action
+      if (state && !isPreviewState(block.pending_action)) outcomes.set(id, state)
+    }
+  }
 
+  const linkedReviews = new Set<string>()
   const mapped = messages.reduce<Message[]>((acc, item) => {
     if (item.source === 'onboarding_welcome_prompt') return acc
     if (item.role !== 'user' && item.role !== 'assistant' && !isTimelineSystemMessage(item)) return acc
     const uiRole: Message['role'] = item.role === 'system' ? 'system' : item.role === 'user' ? 'user' : 'agent'
-    const messagePendingActions = uiRole === 'agent' ? findMessagePendingActions(item, activePendingActions, pendingActions) : []
+    const messagePendingActions = uiRole === 'agent' ? findMessagePendingActions(item, activePendingActions, actionById) : []
     const pendingAction = messagePendingActions[0]
+    const blocks = item.blocks.map(transcriptBlock)
+    let reviewOutcomes: Message['reviewOutcomes']
+    let receiptLinks: string[] | undefined
+    for (const block of item.blocks) {
+      const action = pendingActionFromBlock(block)
+      if (!action) continue
+      const workflow = action.workflow_id
+      if (!isPreviewState(action)) {
+        if (workflow && !linkedReviews.has(workflow) && uiRole === 'agent'
+          && (action.state === 'applied' || action.state === 'confirmed')) {
+          (receiptLinks ??= []).push(action.id)
+          linkedReviews.add(workflow)
+        }
+        continue
+      }
+      const outcome = outcomes.get(action.id)
+      if (outcome) (reviewOutcomes ??= {})[action.id] = outcome
+      if (workflow && (outcome === 'applied' || outcome === 'confirmed')) linkedReviews.add(workflow)
+    }
     acc.push({
       id: item.id || `${conversationId}-${item.sequence}`,
       role: uiRole,
-      content: item.content ?? blocksToText(item.blocks),
-      blocks: item.blocks,
+      content: item.content ?? blocksToText(blocks),
+      blocks,
+      reviewOutcomes,
+      ...(receiptLinks && { receiptLinks }),
       trace: runByFinalMessage.get(item.id),
+      ...(item.stored_tool_run && uiRole === 'agent' && item.conversation_id === conversationId
+        && !runByFinalMessage.has(item.id)
+        && { storedToolRun: { ...item.stored_tool_run, conversation_id: conversationId } }),
       pendingAction: pendingAction ?? undefined,
       pendingActions: messagePendingActions.length > 0 ? messagePendingActions : undefined,
+      // Each live workflow owns its own review section. Which one the
+      // composer targets is a separate choice, never the last row's job.
+      ...(requiresUserInput && pendingAction ? {
+        requireUserInput: true, isStreaming: false,
+        processing: { state: 'waiting_for_review', ledgerMutationState: 'waiting_for_review' } as const,
+      } : {}),
     })
     return acc
   }, [])
 
   // The action can be durable before this run has an assistant row. Never
   // attach it (or the new trace) to an earlier turn while the snapshot is pending.
-  if (activeRun && mapped[mapped.length - 1]?.id === activeRun.triggering_message_id) {
-    const review = requiresUserInput && activeRun.workflow_id
-      ? activePendingActions.filter((action) => action.workflow_id === activeRun.workflow_id)
-      : []
-    const waiting = review.length > 0
+  const linked = activeRun && mapped.some(message => message.id === activeRun.final_assistant_message_id
+    || (!!activeRun.workflow_id && message.pendingAction?.workflow_id === activeRun.workflow_id))
+  if (activeRun && !linked && (activeRun.triggering_action_id || mapped[mapped.length - 1]?.id === activeRun.triggering_message_id)) {
     mapped.push({
       id: `run-${activeRun.id}`,
       role: 'agent',
       content: '',
       trace: activeRun,
       clientRequestId: activeRun.client_request_id ?? undefined,
-      processing: waiting
-        ? { state: 'waiting_for_review', ledgerMutationState: 'waiting_for_review' }
-        : recoveredActiveProcessingState(),
-      pendingAction: review[0],
-      pendingActions: waiting ? review : undefined,
-      requireUserInput: waiting,
-      isStreaming: !waiting,
+      processing: activeRun.triggering_action_id ? { state: 'working', title: 'POST_APPROVAL_RUNNING' } : recoveredActiveProcessingState(),
+      isStreaming: true,
     })
     return mapped
   }
 
-  if (requiresUserInput) {
-    for (let i = mapped.length - 1; i >= 0; i -= 1) {
-      if (mapped[i].role === 'agent') {
-        mapped[i] = {
-          ...mapped[i],
-          pendingAction: mapped[i].pendingAction ?? activePendingAction ?? undefined,
-          pendingActions: mapped[i].pendingActions ?? (activePendingActions.length > 0 ? activePendingActions : undefined),
-          requireUserInput: true,
-          processing: { state: 'waiting_for_review', ledgerMutationState: 'waiting_for_review' },
-          isStreaming: false,
-        }
-        break
-      }
-    }
-  }
-
-  if (activeRun) {
+  if (activeRun && !linked) {
     for (let i = mapped.length - 1; i >= 0; i -= 1) {
       if (mapped[i].role === 'agent') {
         const canShowActive = !mapped[i].content && !mapped[i].blocks?.length
@@ -345,31 +408,88 @@ export function mapHistoryMessages(history: ConversationHistory): Message[] {
 }
 
 type ChatSnapshot = Pick<ConversationHistory,
-  'structured_messages' | 'pending_actions' | 'active_pending_action' | 'agent_runs'
+  'structured_messages' | 'pending_actions' | 'active_pending_action' | 'agent_runs' | 'now'
 > & { messages?: PersistedHistoryMessage[] }
+
+export function hasStoredToolDetail(row: AgentRunActivity, run: string | undefined) {
+  const start = row.display_args?.detail_start_sequence
+  return row.run_id === run && row.category === 'tool' && row.visibility !== 'internal'
+    && (row.state === 'failed' || row.state === 'completed')
+    && typeof start === 'number' && Number.isSafeInteger(start) && start > 0 && start < row.sequence
+}
+
+// Approval and SSE snapshots only include recent runs. Keep previously
+// authorized locators on the same assistant row. A full history GET replaces
+// them, and the private endpoint rechecks access before returning any data.
+function withToolRunLocators(
+  conversationId: string, rows: StructuredConversationMessage[], previous: readonly Message[],
+) {
+  if (!previous.length) return rows
+  const known = new Map<string, NonNullable<Message['storedToolRun']>>()
+  for (const { id, role, storedToolRun, trace } of previous) {
+    if (role !== 'agent') continue
+    if (storedToolRun?.conversation_id === conversationId) known.set(id, storedToolRun)
+    if (trace?.conversation_id === conversationId && trace.final_assistant_message_id === id
+      && (trace.status === 'succeeded' || trace.status === 'failed')
+      && trace.activities?.some(item => hasStoredToolDetail(item, trace.id))) {
+      known.set(id, { id: trace.id, conversation_id: conversationId, status: trace.status, workflow_id: trace.workflow_id ?? null })
+    }
+  }
+  if (!known.size) return rows
+  return rows.map(row => {
+    if (row.stored_tool_run || row.role !== 'assistant' || row.conversation_id !== conversationId) return row
+    const stored = known.get(row.id)
+    return stored ? { ...row, stored_tool_run: stored } : row
+  })
+}
 
 export function mapChatSnapshot(
   conversationId: string,
   history: ChatSnapshot,
   requiresUserInput: boolean,
+  previous: readonly Message[] = [],
 ): Message[] {
-  if (history.structured_messages?.length) {
-    return mapStructuredMessages(
+  const live = findActivePendingActions(history.pending_actions?.length ? history.pending_actions
+    : history.active_pending_action ? [history.active_pending_action] : [], history.now)
+  const first = live.find(action => action.id === history.active_pending_action?.id) ?? live[0] ?? null
+  const mapped = history.structured_messages?.length
+    ? mapStructuredMessages(
       conversationId,
-      history.structured_messages,
+      withToolRunLocators(conversationId, history.structured_messages, previous),
       requiresUserInput,
       history.agent_runs ?? [],
-      history.pending_actions ?? [],
-      history.active_pending_action ?? findActivePendingAction(history.pending_actions),
+      live,
+      first,
     )
+    : mapPersistedMessages(
+      conversationId,
+      history.messages ?? [],
+      requiresUserInput && !!first,
+      first,
+      live,
+    )
+  // Follow-ups have a receipt as their trigger and may have no assistant row.
+  // Keep the publication result visible, without inventing a user turn.
+  for (const run of history.agent_runs ?? []) {
+    if (!run.triggering_action_id) continue
+    if (isRunActive(run) && !history.structured_messages?.length) {
+      mapped.push({ id: `run-${run.id}`, role: 'agent', content: '', trace: run, isStreaming: true,
+        processing: { state: 'working', title: 'POST_APPROVAL_RUNNING' } })
+    }
+    if (run.failure_code !== 'POST_APPROVAL_PAUSED' && run.failure_code !== 'POST_APPROVAL_FAILED') continue
+    const processing: ProcessingState = { state: 'failed', title: run.failure_code }
+    const message = mapped.find(row => row.id === run.final_assistant_message_id)
+    if (message) {
+      message.processing = processing
+      continue
+    }
+    const receipt = mapped.findIndex(row => row.blocks?.some(block =>
+      block.type === 'pending_action_summary' && block.pending_action.id === run.triggering_action_id
+      && (block.pending_action.state === 'applied' || block.pending_action.state === 'confirmed')))
+    mapped.splice(receipt < 0 ? mapped.length : receipt + 1, 0,
+      { id: `run-${run.id}`, role: 'agent', content: '', trace: run, processing })
   }
-  return mapPersistedMessages(
-    conversationId,
-    history.messages ?? [],
-    requiresUserInput,
-    history.active_pending_action ?? findActivePendingAction(history.pending_actions),
-    findActivePendingActions(history.pending_actions),
-  )
+  return mapped
 }
 
 export function isTimelineSystemMessage(item: StructuredConversationMessage): boolean {

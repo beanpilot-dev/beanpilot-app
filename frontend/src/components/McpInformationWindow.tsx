@@ -1,10 +1,12 @@
 import { useEffect } from 'react'
 import { createPortal } from 'react-dom'
+import { BookOpen, KeyRound } from 'lucide-react'
 import { Brand } from './Brand'
 import { t } from '../i18n'
 import { CredentialField } from './McpCredentialField'
 
 export interface McpInformationTarget { window: Window; root: HTMLElement }
+interface ConnectionIdentity { name: string; repository: string; branch: string }
 export interface McpInformationValues {
   endpoint: string
   clientId?: string
@@ -22,6 +24,10 @@ export function openMcpInformationWindow(): McpInformationTarget | null {
   const base = child.document.createElement('base')
   base.href = `${window.location.origin}/`
   child.document.head.appendChild(base)
+  const viewport = child.document.createElement('meta')
+  viewport.name = 'viewport'
+  viewport.content = 'width=device-width, initial-scale=1'
+  child.document.head.appendChild(viewport)
   child.document.title = `BeanPilot · ${t('mcpProfile.information')}`
   child.document.documentElement.lang = document.documentElement.lang
   document.querySelectorAll('link[rel="icon"], link[rel="stylesheet"], style').forEach(style => child.document.head.appendChild(style.cloneNode(true)))
@@ -36,20 +42,30 @@ export function closeMcpInformationWindow(target: McpInformationTarget) {
   target.window.close()
 }
 
-export function McpInformationPanel({ values, pending, onDismiss }: {
+export function McpInformationPanel({ values, identity, pending, onDismiss }: {
   values: McpInformationValues
+  identity?: ConnectionIdentity
   pending: boolean
   onDismiss: () => void
 }) {
   const secretVisible = Boolean(values.token || values.clientSecret)
   if (pending) return <p role="status">{t('auth.pleaseWait')}</p>
   return <section className="mcp-profile__content">
-    {secretVisible && <p className="mcp-profile__notice">{values.token ? t('mcpSetup.tokenOnce') : t('mcpSetup.once')}</p>}
-    <CredentialField label="Base URL" value={values.endpoint} />
+    {identity && <div className="settings-row">
+      <BookOpen size={18} aria-hidden="true" />
+      <div>
+        <strong><bdi>{identity.name}</bdi></strong>
+        <small><bdi>{identity.repository}</bdi> / <bdi>{identity.branch}</bdi></small>
+      </div>
+    </div>}
+    <CredentialField label={t('mcpConnections.endpoint')} value={values.endpoint} />
     {values.clientId && <CredentialField label={t('mcpSetup.id')} value={values.clientId} />}
-    {values.clientSecret && <CredentialField label={t('mcpSetup.secret')} value={values.clientSecret} />}
+    {values.clientSecret && <CredentialField label={t('mcpSetup.secret')} value={values.clientSecret} secret />}
     {values.callback && <CredentialField label={t('mcpSetup.callback')} value={values.callback} />}
-    {values.token && <CredentialField label="Bearer token" value={values.token} />}
+    {values.token && <CredentialField label={t('mcpProfile.authOptionToken')} value={values.token} secret />}
+    {secretVisible && <p className="mcp-profile__notice">
+      <KeyRound size={17} aria-hidden="true" />{values.token ? t('mcpSetup.tokenOnce') : t('mcpSetup.once')}
+    </p>}
     {values.publicClient && <small>{t('mcpSetup.noSecret')}</small>}
     <div className="mcp-profile__actions">
       <button className="workspace-button workspace-button--primary" type="button" onClick={onDismiss}>
@@ -59,9 +75,10 @@ export function McpInformationPanel({ values, pending, onDismiss }: {
   </section>
 }
 
-export function McpInformationWindow({ target, values, pending, onDismiss }: {
+export function McpInformationWindow({ target, values, identity, pending, onDismiss }: {
   target: McpInformationTarget
   values: McpInformationValues
+  identity: ConnectionIdentity
   pending: boolean
   onDismiss: (target: McpInformationTarget) => void
 }) {
@@ -78,12 +95,12 @@ export function McpInformationWindow({ target, values, pending, onDismiss }: {
       window.clearInterval(timer)
     }
   }, [target, secretVisible, pending, onDismiss])
-  return createPortal(<div className="workspace-home mcp-information">
-    <header className="topbar"><Brand /></header>
-    <main className="workspace-overview mcp-profile-page">
+  return createPortal(<div className="mcp-information">
+    <header className="page-header"><Brand /></header>
+    <main className="mcp-profile-page">
       <div className="mcp-profile">
-        <header className="mcp-profile__intro"><h1>{t('mcpProfile.information')}</h1></header>
-        <McpInformationPanel values={values} pending={pending} onDismiss={() => onDismiss(target)} />
+        <h1>{t(values.token ? 'mcpSetup.saveToken' : values.clientSecret ? 'mcpSetup.saveClient' : 'mcpProfile.information')}</h1>
+        <McpInformationPanel values={values} identity={identity} pending={pending} onDismiss={() => onDismiss(target)} />
       </div>
     </main>
   </div>, target.root)

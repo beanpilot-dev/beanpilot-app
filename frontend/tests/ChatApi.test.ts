@@ -45,7 +45,10 @@ describe('extracted chat transport', () => {
     expect(url).toBe('/api/chat')
     expect(init.credentials).toBe('include')
     expect(init.signal).toBe(controller.signal)
-    expect(JSON.parse(String(init.body))).toEqual({ message: 'hello', file_paths: ['attachment-1'], client_request_id: 'client-1', history_mode: 'incremental' })
+    expect(JSON.parse(String(init.body))).toEqual({
+      message: 'hello', time_zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      file_paths: ['attachment-1'], client_request_id: 'client-1', history_mode: 'incremental',
+    })
   })
 
   it('completes at EOF without a DONE sentinel', async () => {

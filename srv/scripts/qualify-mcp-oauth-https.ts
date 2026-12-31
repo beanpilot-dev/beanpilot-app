@@ -32,8 +32,8 @@ type HttpResult = {
   body: string;
 };
 
-const scopes = ["openid", "profile", "email", "offline_access", "ledger:read", "ledger:propose", "ledger:execute"];
-const resourceScopes = ["ledger:read", "ledger:propose", "ledger:execute"];
+const scopes = ["openid", "profile", "email", "offline_access", "ledger:read", "ledger:propose"];
+const resourceScopes = ["ledger:read", "ledger:propose"];
 const oauthResourceScopes = [...scopes];
 
 const evidence: Array<{ check: string; status: "passed" | "failed"; detail: string }> = [];

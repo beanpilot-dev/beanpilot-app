@@ -3,8 +3,7 @@ import { activateRegister, verifyActivationToken } from '../api/auth'
 import { ApiResponseError } from '../api/http'
 import { t } from '../i18n'
 import { getAppOrigin, getInviteRequestUrl, useAppOrigins } from '../lib/host'
-import { ArrowRight } from 'lucide-react'
-import { AccountLayout } from './AccountLayout'
+import { AccountActionLayout } from './AccountLayout'
 import { AccountPasswordField } from './AccountPasswordField'
 
 type VerificationState =
@@ -78,49 +77,44 @@ export function ActivationPage() {
     }
   }
 
-  const loginLink = <a className="login-page__link" href={`${appOrigin}/`} rel="noreferrer">{t('activation.goToLogin')}</a>
+  const loginHref = `${appOrigin}/`
 
   if (state.status === 'error') {
-    return <AccountLayout title={<span role="alert">{t('activation.verifyError')}</span>}>
+    return <AccountActionLayout loginHref={loginHref} title={<span role="alert">{t('activation.verifyError')}</span>}>
       <div className="login-page__form">
         <button className="login-page__submit" type="button" onClick={() => setVerificationAttempt((value) => value + 1)}>{t('activation.retry')}</button>
       </div>
-      <div className="login-page__account-link">{loginLink}</div>
-    </AccountLayout>
+    </AccountActionLayout>
   }
 
   if (state.status === 'created') {
-    return <AccountLayout title={t('activation.createdTitle')} description={<span role="status">{t('activation.autoLoginFailed')}</span>}>
-      <div className="login-page__account-link">{loginLink}</div>
-    </AccountLayout>
+    return <AccountActionLayout loginHref={loginHref} title={t('activation.createdTitle')}
+      description={<span role="status">{t('activation.autoLoginFailed')}</span>}/>
   }
 
   if (state.status === 'loading') {
-    return <AccountLayout title={t('activation.createTitle')} busy description={<span role="status">{t('activation.verifying')}</span>} />
+    return <AccountActionLayout loginHref={loginHref} title={t('activation.createTitle')} busy description={<span role="status">{t('activation.verifying')}</span>} />
   }
 
   if (state.status === 'invalid') {
-    return <AccountLayout title={invalidTitle(state.reason)} description={state.reason === 'used' ? t('activation.usedBody') : t('activation.invalid')}>
-      <div className="login-page__account-link login-page__links">
-        {loginLink}
-        {state.reason !== 'used' && inviteUrl && <a className="login-page__link" href={inviteUrl} rel="noreferrer">{t('activation.requestNew')}</a>}
-      </div>
-    </AccountLayout>
+    return <AccountActionLayout loginHref={loginHref} title={invalidTitle(state.reason)}
+      description={state.reason === 'used' && t('activation.usedBody')}
+      extraLink={state.reason !== 'used' && inviteUrl && <a className="link" href={inviteUrl} rel="noreferrer">{t('activation.requestNew')}</a>}/>
   }
 
   if (state.status === 'registered') {
-    return <AccountLayout title={t('activation.emailTaken')} description={state.email}>
-      <div className="login-page__account-link">{loginLink}</div>
-    </AccountLayout>
+    return <AccountActionLayout loginHref={loginHref} title={t('activation.emailTaken')} description={<bdi>{state.email}</bdi>}/>
   }
 
   return (
-    <AccountLayout title={t('activation.createTitle')} description={t('activation.createBody')} busy={submitting}>
+    <AccountActionLayout loginHref={loginHref} title={t('activation.createTitle')} busy={submitting}>
       <form className="login-page__form" onSubmit={handleSubmit} aria-busy={submitting}>
         <div className="login-page__field">
-          <label htmlFor="activation-email">{t('auth.email')}</label>
+          <div className="login-page__label-row">
+            <label htmlFor="activation-email">{t('auth.email')}</label>
+            <small id="activation-email-hint" className="login-page__hint">{t('activation.invitedEmail')}</small>
+          </div>
           <input id="activation-email" className="login-page__input" type="email" autoComplete="email" value={state.email} readOnly aria-describedby="activation-email-hint" />
-          <small id="activation-email-hint" className="login-page__hint">{t('activation.invitedEmail')}</small>
         </div>
         <div className="login-page__field">
           <label htmlFor="activation-name">{t('activation.name')}</label>
@@ -128,15 +122,14 @@ export function ActivationPage() {
             onChange={(event) => setName(event.target.value)} required autoFocus disabled={submitting} />
         </div>
         <AccountPasswordField id="activation-password" label={t('activation.password')} autoComplete="new-password" value={password}
+          placeholder={t('resetPassword.minimum')}
           onChange={(event) => setPassword(event.target.value)} required minLength={8} disabled={submitting} />
         {error && <div className="login-page__error" role="alert">{error}</div>}
         <button className="login-page__submit" type="submit" disabled={submitting}>
           {submitting ? t('activation.creating') : t('activation.createAccount')}
-          {!submitting && <ArrowRight size={17} aria-hidden="true" />}
         </button>
       </form>
-      <div className="login-page__account-link">{loginLink}</div>
-    </AccountLayout>
+    </AccountActionLayout>
   )
 }
 

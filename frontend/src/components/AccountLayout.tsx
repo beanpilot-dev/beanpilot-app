@@ -1,6 +1,9 @@
 import type { ReactNode } from 'react'
+import { ArrowLeft } from 'lucide-react'
 import { Brand } from './Brand'
 import { t } from '../i18n'
+import { SetupShell } from './SetupShell'
+import '../account.css'
 
 interface Props {
   title: ReactNode
@@ -8,6 +11,25 @@ interface Props {
   children?: ReactNode
   busy?: boolean
   standalone?: boolean
+}
+
+export function AccountActionLayout({ title, description, children, busy = false, loginHref, extraLink }: Omit<Props, 'standalone'> & {
+  loginHref?: string
+  extraLink?: ReactNode
+}) {
+  return <SetupShell>
+    <main className="setup-main account-action" aria-labelledby="account-heading" aria-busy={busy}>
+      <h1 id="account-heading">{title}</h1>
+      {description && <p className="login-page__description">{description}</p>}
+      {children}
+      <div className="account-action__links">
+        <a className="link" href={loginHref ?? '/'} rel="noreferrer">
+          <ArrowLeft size={16} aria-hidden="true"/>{loginHref ? t('activation.goToLogin') : t('forgotPassword.backToLogin')}
+        </a>
+        {extraLink}
+      </div>
+    </main>
+  </SetupShell>
 }
 
 export function AccountLayout({ title, description, children, busy = false, standalone = false }: Props) {

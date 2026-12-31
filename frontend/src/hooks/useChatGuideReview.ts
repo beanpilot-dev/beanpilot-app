@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { decideGuide, type GuideDecision, type GuideEvent } from '../api/guide'
 import type { ConversationHistory } from '../api/contracts/chat'
 import type { LedgerGuide } from './useLedgerGuide'
+import { useGuideCache } from './useGuideCache'
 
 type Event = GuideEvent | { status: 'discarded' | 'stale' | 'undone' | 'cleared' }
 interface Review {
@@ -24,6 +25,7 @@ export function guideMatchesHistory(requestId: string, history: ConversationHist
 // The first message can acquire a conversation ID and model revision before
 // its final chunk. Retain the sending ledger and model across that refresh.
 export function useChatGuideReview(enabled: boolean, conversationId: string | null, guide: LedgerGuide) {
+  const cache = useGuideCache()
   const [current, setCurrent] = useState<Review | null>(null)
   const [working, setWorking] = useState(false)
   const active = useRef<AbortController | null>(null)
@@ -64,6 +66,7 @@ export function useChatGuideReview(enabled: boolean, conversationId: string | nu
     const controller = new AbortController()
     active.current = controller
     setWorking(true)
+    if (decision !== 'discard') cache?.clear()
     const finish = (next: Event) => {
       if (!controller.signal.aborted) setCurrent(previous => previous === current ? { ...current, event: next } : previous)
     }
@@ -77,6 +80,7 @@ export function useChatGuideReview(enabled: boolean, conversationId: string | nu
     } catch {
       finish({ status: 'unknown' })
     } finally {
+      if (decision !== 'discard') cache?.clear()
       if (!controller.signal.aborted) {
         setWorking(false)
         active.current = null

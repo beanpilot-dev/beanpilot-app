@@ -1,9 +1,11 @@
+import { standaloneAccess } from "../db/ledger-access.js";
+import { approvedVersion } from "./ledger-access.js";
 import { getConversation } from "../db/conversations.js";
 import { modelScope } from "./model-policy.js";
 import type { DeploymentBinding } from "./standalone-runtime.js";
 import type { FastifyBaseLogger } from "fastify";
 import { config as runtime } from "../config.js";
-import { getLedgerConfig } from "../db/onboarding.js";
+import { currentHostedLedger } from "../db/hosted-ledger.js";
 import type { Workspace } from "../db/workspaces.js";
 import { logOperationalEvent } from "../lib/logging.js";
 import type { LedgerPayload, RepoInfo } from "./agent.js";
@@ -25,11 +27,11 @@ interface StorageContext {
 
 export type WorkspaceStorage = {
   ledger: LedgerPayload;
-  acquireRepository(): Promise<RepoInfo | null>;
+  acquireRepository(claimedAction?: Record<string, unknown>): Promise<RepoInfo | null>;
 } & (
-  | { kind: "github"; repositoryId: string }
+  | { kind: "github"; repositoryId: string; isLedgerCurrent(): Promise<boolean> }
   | { kind: "ephemeral" }
-  | { kind: "standalone"; binding: DeploymentBinding }
+  | { kind: "standalone"; binding: DeploymentBinding; isLedgerCurrent?(): Promise<boolean> }
 );
 
 // Only the server-owned workspace selects storage. Resolve credentials after
@@ -43,11 +45,17 @@ export async function resolveWorkspaceStorage(
     const scope = await modelScope(context.userId);
     if (!scope.binding || scope.workspaceId !== workspace.id) return null;
     const id = context.conversationId;
+    const binding = scope.binding;
+    const grant = await standaloneAccess(context.userId, binding);
+    if (!grant || grant.workspaceId !== workspace.id) return null;
+    const isLedgerCurrent = async () => (await standaloneAccess(context.userId, binding))?.version === grant.version;
     return {
-      kind: "standalone", binding: scope.binding,
+      kind: "standalone", binding, isLedgerCurrent,
       // Never sent on the bound protocol. Core resolves its configured layout.
-      ledger: { entry_path: "", sidecar_main_path: "", sidecar_write_dir: "" },
-      async acquireRepository() {
+      ledger: { entry_path: "", sidecar_main_path: "", sidecar_write_dir: "", management_id: grant.managementId },
+      async acquireRepository(claimedAction) {
+        if (claimedAction && (!grant.managementId || approvedVersion(claimedAction) !== grant.managementId)) return null;
+        if (!await isLedgerCurrent()) return null;
         const current = await getConversation(id);
         if (!current || current.workspace_id !== scope.workspaceId || current.user_id !== scope.userId
           || (await modelScope(context.userId)).bindingId !== scope.bindingId) return null;
@@ -81,40 +89,31 @@ export async function resolveWorkspaceStorage(
   }
   if (workspace.storage_kind !== "github" || runtime.demo || guest) return null;
 
-  const config = await getLedgerConfig(workspaceId);
-  if (
-    !config
-    || !config.repository_id
-    || config.setup_status !== "completed"
-    || config.validation_status !== "valid"
-    || !config.beancount_entry_path
-    || !config.sidecar_main_path
-    || !config.sidecar_write_dir
-  ) {
-    logLedgerConfig(logContext, "warn", "ledger_config.unavailable", {
-      reason: config ? "ledger_config_incomplete" : "ledger_config_missing",
-      setup_status: config?.setup_status ?? null,
-      validation_status: config?.validation_status ?? null,
-      has_entry_path: Boolean(config?.beancount_entry_path),
-      has_sidecar_main_path: Boolean(config?.sidecar_main_path),
-      has_sidecar_write_dir: Boolean(config?.sidecar_write_dir),
-    });
+  const binding = { userId: context.userId, workspaceId, conversationId: context.conversationId };
+  const selected = await currentHostedLedger(binding);
+  if (!selected) {
+    logLedgerConfig(logContext, "warn", "ledger_config.unavailable", { reason: "ledger_binding_unavailable" });
     return null;
   }
 
-  logLedgerConfig(logContext, "debug", "ledger_config.ready", {
-    repository_id: config.repository_id,
-  });
+  const { repositoryId, ledger, branch } = selected;
+  const isLedgerCurrent = async () => {
+    const current = await currentHostedLedger(binding);
+    return current?.bindingId === selected.bindingId && current.repositoryId === repositoryId
+      && current.managementVersion === selected.managementVersion && current.ledger.management_id === ledger.management_id;
+  };
+  logLedgerConfig(logContext, "debug", "ledger_config.ready", { repository_id: repositoryId });
   return {
-    kind: "github",
-    repositoryId: config.repository_id,
-    ledger: {
-      entry_path: config.beancount_entry_path,
-      sidecar_main_path: config.sidecar_main_path,
-      sidecar_write_dir: config.sidecar_write_dir,
-      validated_head_sha: config.validated_head_sha,
+    kind: "github", repositoryId, ledger, isLedgerCurrent,
+    async acquireRepository(claimedAction) {
+      if (claimedAction && (!ledger.management_id || approvedVersion(claimedAction) !== ledger.management_id)) return null;
+      const repo = await acquireGitHubRepository(repositoryId, logContext, claimedAction
+        ? { purpose: "ledger", version: selected.managementVersion } : undefined);
+      // Token provisioning can cross a reset or layout change. Keep the
+      // branch explicit so a remote HEAD change cannot retarget this request.
+      return repo && await isLedgerCurrent()
+        ? { ...repo, branch, github_repository_id: selected.githubRepositoryId } : null;
     },
-    acquireRepository: () => acquireGitHubRepository(config.repository_id, logContext),
   };
 }
 

@@ -1,7 +1,25 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { conversationPath, parseAppRoute, workspaceRouteRedirect } from '../src/app-navigation'
+import { currentAppLocation, currentAppPath } from '../src/runtime'
 
 describe('application navigation', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('distinguishes ledger guide and review links from their parent screens', () => {
+    vi.stubGlobal('location', new URL('https://app.example.org/mcp#ledger-guide'))
+    expect(currentAppPath()).toBe('/mcp')
+    expect(currentAppLocation()).toBe('/mcp#ledger-guide')
+    expect(parseAppRoute(currentAppPath(), location.hash)).toEqual({ kind: 'guide' })
+    expect(parseAppRoute('/ledger-guide')).toEqual({ kind: 'guide' })
+    expect(parseAppRoute('/mcp', '#mcp-connections')).toEqual({ kind: 'mcp' })
+    expect(parseAppRoute('/mcp', '#ledger-guide-extra')).toEqual({ kind: 'mcp' })
+    expect(parseAppRoute('/conversations/abc', '#ledger-guide')).toEqual({ kind: 'conversation', conversationId: 'abc' })
+    vi.stubGlobal('document', { documentElement: { dataset: { mode: 'guest' } } })
+    vi.stubGlobal('location', new URL('https://app.example.org/demo/conversations/abc?tab=1#review-item'))
+    expect(currentAppPath()).toBe('/conversations/abc')
+    expect(currentAppLocation()).toBe('/conversations/abc?tab=1#review-item')
+  })
+
   it('preserves a conversation route while workspace readiness is unknown', () => {
     const route = parseAppRoute('/conversations/conversation-123')
 
@@ -19,6 +37,8 @@ describe('application navigation', () => {
     const route = parseAppRoute('/conversations/conversation-123')
 
     expect(workspaceRouteRedirect(route, 'not_connected')).toBe('/onboarding')
+    expect(workspaceRouteRedirect(route, 'setting_up', 'completed')).toBe('/onboarding')
+    expect(workspaceRouteRedirect({ kind: 'onboarding' }, 'setting_up', 'completed')).toBeNull()
     expect(workspaceRouteRedirect(route, 'revoked', 'completed')).toBeNull()
     expect(workspaceRouteRedirect({ kind: 'overview' }, 'suspended', 'completed')).toBeNull()
     expect(workspaceRouteRedirect({ kind: 'onboarding' }, 'ready')).toBe('/')
@@ -30,6 +50,13 @@ describe('application navigation', () => {
     expect(route).toEqual({ kind: 'mcp' })
     for (const status of ['ready', 'not_connected', 'revoked', null]) {
       expect(workspaceRouteRedirect(route, status)).toBeNull()
+    }
+  })
+
+  it('requires a configured workspace to follow either guide route', () => {
+    for (const route of [parseAppRoute('/ledger-guide'), parseAppRoute('/mcp', '#ledger-guide')]) {
+      expect(workspaceRouteRedirect(route, 'not_connected')).toBe('/onboarding')
+      expect(workspaceRouteRedirect(route, 'ready')).toBeNull()
     }
   })
 

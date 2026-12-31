@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { requestPasswordReset } from '../api/auth'
 import { t } from '../i18n'
-import { AccountLayout } from './AccountLayout'
+import { AccountActionLayout } from './AccountLayout'
 
 export function ForgotPasswordPage() {
   const [email, setEmail] = useState('')
@@ -25,11 +25,11 @@ export function ForgotPasswordPage() {
   }
 
   return (
-    <AccountLayout title={t('forgotPassword.title')} description={t('forgotPassword.body')} busy={submitting}>
+    <AccountActionLayout title={t('forgotPassword.title')} busy={submitting}>
       <form className="login-page__form" onSubmit={handleSubmit} aria-busy={submitting}>
         <div className="login-page__field">
           <label htmlFor="forgot-email">{t('forgotPassword.email')}</label>
-          <input id="forgot-email" className="login-page__input" type="email" autoComplete="email" value={email}
+          <input id="forgot-email" className="login-page__input" type="email" autoComplete="email" placeholder="name@example.org" value={email}
             onChange={(event) => setEmail(event.target.value)} required autoFocus disabled={submitting || sent} />
         </div>
         {sent && <p className="login-page__status" role="status">{t('forgotPassword.sent')}</p>}
@@ -38,7 +38,6 @@ export function ForgotPasswordPage() {
           {submitting ? t('forgotPassword.sending') : t('forgotPassword.send')}
         </button>
       </form>
-      <div className="login-page__account-link"><a className="login-page__link" href="/">{t('forgotPassword.backToLogin')}</a></div>
-    </AccountLayout>
+    </AccountActionLayout>
   )
 }

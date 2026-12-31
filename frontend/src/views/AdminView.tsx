@@ -1,10 +1,14 @@
-import { Activity, AlertTriangle, Database, Shield, Users } from 'lucide-react'
-import type { ReactNode } from 'react'
-import { useEffect, useMemo, useState } from 'react'
+import { Activity, Check, ChevronDown, CircleAlert, Copy, HelpCircle, RotateCw, Shield } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Brand } from '../components/Brand'
+import { t } from '../i18n'
+import { getLandingUrl, useAppOrigins } from '../lib/host'
+import { appPath } from '../runtime'
 import type { AdminDailyUsage, AdminHealth, AdminRunSummary, AdminUsageEvent, AdminUserSummary } from '../api/contracts/admin'
 import { getAdminAvailability, getAdminFailures, getAdminHealth, getAdminRuns, getAdminUsage, getAdminUsers } from '../api/admin'
 
-type AdminTab = 'users' | 'usage' | 'runs' | 'failures' | 'health'
+const tabs = ['users', 'usage', 'runs', 'failures', 'health'] as const
+type AdminTab = typeof tabs[number]
 
 interface AdminData {
   users: AdminUserSummary[]
@@ -29,19 +33,20 @@ export function AdminView() {
   const [activeTab, setActiveTab] = useState<AdminTab>('users')
   const [data, setData] = useState<AdminData>(initialData)
   const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
+  const [revision, setRevision] = useState(0)
+  const origins = useAppOrigins()
+  const guide = getLandingUrl(window.location.origin, '/guide', origins)
 
   useEffect(() => {
     let cancelled = false
     async function load() {
       setLoading(true)
-      setError(null)
       try {
         const availability = await getAdminAvailability()
         if (cancelled) return
-        setAvailable(availability.available)
         if (!availability.available) {
-          setLoading(false)
+          setAvailable(false)
+          setData(initialData)
           return
         }
         const [users, usage, runs, failures, health] = await Promise.all([
@@ -52,6 +57,7 @@ export function AdminView() {
           getAdminHealth(),
         ])
         if (cancelled) return
+        setAvailable(true)
         setData({
           users: users.users,
           usageEvents: usage.recent_events,
@@ -63,7 +69,7 @@ export function AdminView() {
       } catch {
         if (!cancelled) {
           setAvailable(false)
-          setError('Admin panel is unavailable from this request context.')
+          setData(initialData)
         }
       } finally {
         if (!cancelled) setLoading(false)
@@ -73,7 +79,7 @@ export function AdminView() {
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [revision])
 
   const totalTokens = useMemo(
     () => data.users.reduce((sum, user) => sum + user.usage.tokens, 0),
@@ -81,94 +87,69 @@ export function AdminView() {
   )
   const failedRuns = data.failures.length
 
-  if (loading) {
-    return <div className="admin-shell"><div className="admin-empty">Loading admin data</div></div>
+  function refresh() {
+    if (loading) return
+    setLoading(true)
+    setRevision(value => value + 1)
   }
 
-  if (!available) {
-    return (
-      <div className="admin-shell">
-        <div className="admin-empty">
-          <Shield size={26} />
-          <span>{error ?? 'Admin panel is unavailable.'}</span>
-        </div>
+  return <div className="admin-shell">
+    <header className="admin-header">
+      <Brand href={appPath('/')} />
+      {guide && <a href={guide} target="_blank" rel="noopener noreferrer">
+        <HelpCircle size={16} aria-hidden="true" />{t('setup.help')}
+      </a>}
+    </header>
+    <main className="workspace-overview" aria-busy={loading}>
+      <div className="workspace-overview__heading">
+        <h1>{t('admin.title')}</h1>
+        <button type="button" className="icon-btn admin-refresh" disabled={loading} onClick={refresh}
+          aria-label={t('admin.refresh')} title={t('admin.refresh')}>
+          <RotateCw size={18} aria-hidden="true" />
+        </button>
       </div>
-    )
-  }
-
-  return (
-    <div className="admin-shell">
-      <header className="admin-header">
-        <div>
-          <h1>Local Admin</h1>
-          <p>Metadata-only operator view</p>
-        </div>
-        <div className="admin-metrics">
-          <Metric label="Users" value={String(data.users.length)} />
-          <Metric label="Tokens" value={formatNumber(totalTokens)} />
-          <Metric label="Failures" value={String(failedRuns)} tone={failedRuns ? 'danger' : 'default'} />
-        </div>
-      </header>
-
-      <nav className="admin-tabs" aria-label="Admin views">
-        <TabButton tab="users" activeTab={activeTab} onSelect={setActiveTab} icon={<Users size={16} />} />
-        <TabButton tab="usage" activeTab={activeTab} onSelect={setActiveTab} icon={<Activity size={16} />} />
-        <TabButton tab="runs" activeTab={activeTab} onSelect={setActiveTab} icon={<Database size={16} />} />
-        <TabButton tab="failures" activeTab={activeTab} onSelect={setActiveTab} icon={<AlertTriangle size={16} />} />
-        <TabButton tab="health" activeTab={activeTab} onSelect={setActiveTab} icon={<Shield size={16} />} />
-      </nav>
-
-      <main className="admin-main">
-        {activeTab === 'users' && <UsersTable users={data.users} />}
-        {activeTab === 'usage' && <UsageView events={data.usageEvents} daily={data.dailyUsage} />}
-        {activeTab === 'runs' && <RunsTable runs={data.runs} />}
-        {activeTab === 'failures' && <RunsTable runs={data.failures} />}
-        {activeTab === 'health' && <HealthView health={data.health} />}
-      </main>
-    </div>
-  )
-}
-
-function Metric({ label, value, tone = 'default' }: { label: string; value: string; tone?: 'default' | 'danger' }) {
-  return (
-    <div className={`admin-metric admin-metric--${tone}`}>
-      <span>{label}</span>
-      <strong>{value}</strong>
-    </div>
-  )
-}
-
-function TabButton({
-  tab,
-  activeTab,
-  onSelect,
-  icon,
-}: {
-  tab: AdminTab
-  activeTab: AdminTab
-  onSelect: (tab: AdminTab) => void
-  icon: ReactNode
-}) {
-  return (
-    <button className={activeTab === tab ? 'admin-tab admin-tab--active' : 'admin-tab'} onClick={() => onSelect(tab)}>
-      {icon}
-      <span>{tab}</span>
-    </button>
-  )
+      {available === null ? <p role="status">{t('app.loading')}</p> : !available ?
+        <p className="admin-empty" role="status"><Shield size={20} aria-hidden="true" />{t('admin.unavailable')}</p>
+        : <>
+          <dl className="admin-metrics">
+            <div><dt>{t('admin.users')}</dt><dd>{formatNumber(data.users.length)}</dd></div>
+            <div><dt>{t('admin.tokens')}</dt><dd>{formatNumber(totalTokens)}</dd></div>
+            <div><dt>{t('admin.failures')}</dt><dd data-danger={failedRuns > 0}>{formatNumber(failedRuns)}</dd></div>
+          </dl>
+          <nav className="admin-tabs" aria-label={t('admin.title')}>
+            {tabs.map(tab => <button type="button" key={tab} aria-pressed={activeTab === tab}
+              onClick={() => setActiveTab(tab)}>{t(`admin.${tab}`)}</button>)}
+          </nav>
+          <section aria-label={t(`admin.${activeTab}`)} className="admin-main" key={activeTab}>
+            {activeTab === 'users' && <UsersTable users={data.users} />}
+            {activeTab === 'usage' && <UsageView events={data.usageEvents} daily={data.dailyUsage} />}
+            {activeTab === 'runs' && <RunsTable runs={data.runs} />}
+            {activeTab === 'failures' && <RunsTable runs={data.failures} failed />}
+            {activeTab === 'health' && <HealthView health={data.health} />}
+          </section>
+        </>}
+    </main>
+    {guide && <footer className="admin-footer">
+      <a href={getLandingUrl(window.location.origin, '/privacy', origins)}>{t('setup.privacy')}</a>
+      <a href={getLandingUrl(window.location.origin, '/security', origins)}>{t('setup.security')}</a>
+      <a href={guide}>{t('setup.documentation')}</a>
+    </footer>}
+  </div>
 }
 
 function UsersTable({ users }: { users: AdminUserSummary[] }) {
+  if (!users.length) return <p className="admin-empty">{t('admin.empty')}</p>
   return (
-    <div className="admin-table-wrap">
+    <div className="admin-table-wrap" role="region" tabIndex={0} aria-label={t('admin.users')}>
       <table className="admin-table">
         <thead>
           <tr>
-            <th>User</th>
-            <th>Locale</th>
-            <th>Workspace</th>
-            <th>Activation</th>
-            <th>Tokens</th>
-            <th>Last session</th>
+            <th scope="col">{t('admin.user')}</th>
+            <th scope="col">{t('admin.locale')}</th>
+            <th scope="col">{t('admin.workspace')}</th>
+            <th scope="col">{t('admin.activation')}</th>
+            <th scope="col">{t('admin.tokens')}</th>
+            <th scope="col">{t('admin.lastSession')}</th>
           </tr>
         </thead>
         <tbody>
@@ -178,13 +159,13 @@ function UsersTable({ users }: { users: AdminUserSummary[] }) {
                 <strong>{user.name}</strong>
                 <span>{user.email}</span>
               </td>
-              <td>{user.locale ?? 'unset'}</td>
+              <td>{user.locale ?? '—'}</td>
               <td>
-                <strong>{user.workspace?.integration_status ?? 'none'}</strong>
+                <strong>{user.workspace?.integration_status ?? '—'}</strong>
                 <span>{user.workspace?.name ?? ''}</span>
               </td>
               <td>{user.activation_state}</td>
-              <td>{formatNumber(user.usage.tokens)}{user.usage.unknown_token_events ? ' + unknown' : ''}</td>
+              <td>{formatNumber(user.usage.tokens)}{user.usage.unknown_token_events ? ' + ' + t('admin.unknown') : ''}</td>
               <td>{formatDate(user.latest_session_at)}</td>
             </tr>
           ))}
@@ -198,7 +179,8 @@ function UsageView({ events, daily }: { events: AdminUsageEvent[]; daily: AdminD
   return (
     <div className="admin-split">
       <section>
-        <h2>Daily aggregates</h2>
+        <h2>{t('admin.daily')}</h2>
+        {!daily.length && <p className="admin-empty">{t('admin.empty')}</p>}
         <div className="admin-list">
           {daily.map((row) => (
             <div className="admin-list-row" key={`${row.day}:${row.event_type}:${row.unit}`}>
@@ -210,13 +192,14 @@ function UsageView({ events, daily }: { events: AdminUsageEvent[]; daily: AdminD
         </div>
       </section>
       <section>
-        <h2>Recent events</h2>
+        <h2>{t('admin.recent')}</h2>
+        {!events.length && <p className="admin-empty">{t('admin.empty')}</p>}
         <div className="admin-list">
           {events.map((event) => (
             <div className="admin-list-row" key={event.id}>
               <strong>{event.event_type}</strong>
               <span>{event.status}</span>
-              <span>{event.quantity ?? 'unknown'} {event.unit}</span>
+              <span>{event.quantity ?? t('admin.unknown')} {event.unit}</span>
               <span>{formatDate(event.created_at)}</span>
             </div>
           ))}
@@ -226,44 +209,61 @@ function UsageView({ events, daily }: { events: AdminUsageEvent[]; daily: AdminD
   )
 }
 
-function RunsTable({ runs }: { runs: AdminRunSummary[] }) {
-  return (
-    <div className="admin-table-wrap">
-      <table className="admin-table">
-        <thead>
-          <tr>
-            <th>Run</th>
-            <th>User</th>
-            <th>Status</th>
-            <th>Failure</th>
-            <th>Request</th>
-            <th>Created</th>
-          </tr>
-        </thead>
-        <tbody>
-          {runs.map((run) => (
-            <tr key={run.id}>
-              <td className="code-data">{run.id}</td>
-              <td className="code-data">{run.user_id}</td>
-              <td>{run.status}{run.phase ? ` / ${run.phase}` : ''}</td>
-              <td>{run.failure_code ?? ''}</td>
-              <td className="code-data">{run.request_id ?? ''}</td>
-              <td>{formatDate(run.created_at)}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  )
+function RunRow({ run, failed }: { run: AdminRunSummary; failed: boolean }) {
+  const [copy, setCopy] = useState<'copied' | 'manual'>()
+  const runId = useRef<HTMLElement>(null)
+
+  async function copyId() {
+    try {
+      await navigator.clipboard.writeText(run.id)
+      setCopy('copied')
+    } catch {
+      const selection = window.getSelection()
+      if (runId.current && selection) selection.selectAllChildren(runId.current)
+      setCopy('manual')
+    }
+  }
+
+  return <li className="admin-run">
+    {failed ? <CircleAlert size={18} aria-hidden="true" /> : <Activity size={18} aria-hidden="true" />}
+    <details>
+      <summary>
+        <strong>{run.failure_code ?? run.status} <ChevronDown size={14} aria-hidden="true" /></strong>
+        <span><time dateTime={run.created_at}>{formatDate(run.created_at)}</time> · <code ref={runId}>{run.id}</code></span>
+      </summary>
+      <dl>
+        <div><dt>{t('admin.user')}</dt><dd><code>{run.user_id}</code></dd></div>
+        <div><dt>{t('admin.status')}</dt><dd>{run.status}{run.phase && ' / ' + run.phase}</dd></div>
+        {run.request_id && <div><dt>{t('admin.request')}</dt><dd><code>{run.request_id}</code></dd></div>}
+      </dl>
+    </details>
+    <button className="icon-btn" type="button" onClick={copyId} aria-label={t('admin.copyRun') + ' ' + run.id}
+      title={t('admin.copyRun')}>
+      {copy === 'copied' ? <Check size={17} aria-hidden="true" /> : <Copy size={17} aria-hidden="true" />}
+    </button>
+    {copy && <span role="status" className={copy === 'copied' ? 'visually-hidden' : 'admin-manual'}>{t(`admin.${copy}`)}</span>}
+  </li>
+}
+
+function RunsTable({ runs, failed = false }: { runs: AdminRunSummary[]; failed?: boolean }) {
+  if (!runs.length) return <p className="admin-empty">{t(failed ? 'admin.noFailures' : 'admin.empty')}</p>
+  return <ul>{runs.map(run => <RunRow key={run.id} run={run} failed={failed} />)}</ul>
 }
 
 function HealthView({ health }: { health: AdminHealth | null }) {
-  if (!health) return <div className="admin-empty">No health data</div>
-  return (
-    <div className="admin-health">
-      <pre>{JSON.stringify(health, null, 2)}</pre>
-    </div>
-  )
+  if (!health) return <p className="admin-empty">{t('admin.empty')}</p>
+  const core = health.agent_core
+  return <dl className="admin-health">
+    <div><dt>{t('admin.database')}</dt><dd>{health.database.status} · {formatNumber(health.database.duration_ms)} ms</dd></div>
+    <div><dt>Agent Core</dt><dd>
+      {typeof core.status === 'string' ? core.status : '—'}
+      {typeof core.status_code === 'number' && ' · ' + core.status_code}
+      {typeof core.version === 'string' && ' · ' + core.version}
+    </dd></div>
+    <div><dt>{t('admin.migration')}</dt><dd><code>{health.migrations.latest_required_at}</code></dd></div>
+    {Object.entries(health.feature_flags).map(([name, enabled]) =>
+      <div key={name}><dt><code>{name}</code></dt><dd>{t(enabled ? 'admin.enabled' : 'admin.disabled')}</dd></div>)}
+  </dl>
 }
 
 function formatNumber(value: number): string {

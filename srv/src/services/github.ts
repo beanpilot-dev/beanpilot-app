@@ -5,7 +5,7 @@ import { config } from "../config.js";
 import {
   getEnabledRepositoryForWorkspace,
   getRepositoryAuthorizationRevision,
-  upsertGitHubIdentity,
+  upsertGitHubIdentity, verifiedGithubLogin, type OnboardingSession, type PublicationAuthority,
 } from "../db/github.js";
 import { logOperationalEvent, toReasonCode } from "../lib/logging.js";
 
@@ -44,6 +44,8 @@ export interface GitHubRepositoryDetails {
 }
 
 export type GitHubHealthResult = {
+  permissions?: Record<string, unknown>;
+  userPermission?: "read" | "write";
   status: "healthy" | "app_removed" | "suspended" | "repository_access_removed" | "unavailable";
   reasonCode: string | null;
 };
@@ -116,10 +118,11 @@ export function selectUserInstallation(installationIds: number[], requestedId: n
 
 export async function validateOAuthCode(
   code: string,
-  userId: string,
+  session: OnboardingSession,
   installationId: number | null,
   logContext: GitHubLogContext = {},
-): Promise<number> {
+): Promise<{ installationId: number; githubUserId: number; verificationId: string; visible: Map<number, "read" | "write"> }> {
+  const userId = session.user_id;
   if (!config.githubAppClientId || !config.githubAppClientSecret) {
     throw new Error("GitHub OAuth client configuration is incomplete");
   }
@@ -164,8 +167,7 @@ export async function validateOAuthCode(
   });
 
   const identity = await fetchGitHubUser(tokenData.access_token, tokenData.scope ?? null);
-  await upsertGitHubIdentity({
-    userId,
+  const verificationId = await upsertGitHubIdentity(session, {
     githubUserId: identity.githubUserId,
     login: identity.login,
     avatarUrl: identity.avatarUrl,
@@ -178,7 +180,25 @@ export async function validateOAuthCode(
     installation_id: installationId,
     installation_count: installationIds.length,
   });
-  return selectUserInstallation(installationIds, installationId);
+  const selected = selectUserInstallation(installationIds, installationId);
+  const visible = new Map<number, "read" | "write">();
+  // Authorize the intersection with this user, not just the installation.
+  // Never save or pass the OAuth token to the execution plane.
+  for (let page = 1; page <= 100; page++) {
+    const { repositories } = await githubJson<{ repositories: Array<{
+      id: number; permissions?: { pull?: boolean; push?: boolean; admin?: boolean };
+    }> }>(`${GITHUB_API}/user/installations/${selected}/repositories?per_page=100&page=${page}`, {
+      authorization: `Bearer ${tokenData.access_token}`, logContext,
+    });
+    for (const repo of repositories) {
+      const id = toSafeInteger(repo.id, "repository_id");
+      if (repo.permissions?.pull === true) {
+        visible.set(id, repo.permissions.push === true || repo.permissions.admin === true ? "write" : "read");
+      }
+    }
+    if (repositories.length < 100) return { installationId: selected, githubUserId: identity.githubUserId, verificationId, visible };
+  }
+  throw new Error("github_repository_list_limit_exceeded");
 }
 
 export async function fetchInstallationDetails(
@@ -233,7 +253,11 @@ export async function fetchInstallationRepositories(
   installationId: number,
   logContext: GitHubLogContext = {},
 ): Promise<GitHubRepositoryDetails[]> {
-  const token = await mintInstallationAccessToken(installationId, undefined, logContext);
+  const { token } = await mintTokenResponse(installationId, undefined, logContext, "metadata");
+  return listInstallationRepositories(installationId, token, logContext);
+}
+
+async function listInstallationRepositories(installationId: number, token: string, logContext: GitHubLogContext) {
   logGitHub(logContext, "debug", "github.repositories.fetch.start", {
     installation_id: installationId,
   });
@@ -261,7 +285,7 @@ export async function fetchInstallationRepositories(
     repository_count: repositories.length,
   });
   return repositories.map((repo) => ({
-    repoId: repo.id,
+    repoId: toSafeInteger(repo.id, "repository_id"),
     fullName: repo.full_name,
     owner: repo.owner.login,
     defaultBranch: repo.default_branch ?? null,
@@ -271,33 +295,50 @@ export async function fetchInstallationRepositories(
 
 /** Checks live App installation state and the exact selected numeric repository ID. */
 export async function checkInstallationHealth(input: {
-  installationId: number;
-  repositoryId: number;
+  installationId: number; repositoryId: number; githubAccountId: number;
+  userId: string; githubUserId: number | null; fullName: string; branch: string | null;
   logContext?: GitHubLogContext;
 }): Promise<GitHubHealthResult> {
+  const removed = { status: "repository_access_removed", reasonCode: "selected_repository_not_accessible" } as const;
+  const context = input.logContext ?? {};
+  let installationChecked = false;
   try {
-    const installation = await fetchInstallationDetails(input.installationId, input.logContext);
+    if (!input.githubUserId) return { status: "unavailable", reasonCode: "github_reconnect_required" };
+    const installation = await fetchInstallationDetails(input.installationId, context);
+    installationChecked = true;
     if (installation.status === "suspended") return { status: "suspended", reasonCode: "installation_suspended" };
-    if (!hasContentsWritePermission(installation.permissions)) {
-      return { status: "unavailable", reasonCode: "required_permission_missing" };
+    if (!hasContentsReadPermission(installation.permissions) || installation.account.id !== input.githubAccountId) return removed;
+    const login = await verifiedGithubLogin(input.userId, input.githubUserId);
+    if (!login) return { status: "unavailable", reasonCode: "github_reconnect_required" };
+    const { token } = await mintTokenResponse(input.installationId, undefined, context, "metadata");
+    const repos = await listInstallationRepositories(input.installationId, token, context);
+    const repo = repos.find(item => item.repoId === input.repositoryId);
+    if (!repo || repo.fullName !== input.fullName || repo.defaultBranch !== input.branch) return removed;
+    let userPermission: "read" | "write" = "write";
+    if (installation.targetType !== "User" || input.githubUserId !== installation.account.id) {
+      const permission = await githubJson<{ permission: string; user: { id: number } }>(
+        `${GITHUB_API}/repos/${repo.fullName}/collaborators/${encodeURIComponent(login)}/permission`,
+        { authorization: `Bearer ${token}`, logContext: context },
+      );
+      if (permission.user?.id !== input.githubUserId || !["admin", "write", "read"].includes(permission.permission)) return removed;
+      userPermission = permission.permission === "read" ? "read" : "write";
     }
-    const repositories = await fetchInstallationRepositories(input.installationId, input.logContext);
-    return repositories.some((repository) => repository.repoId === input.repositoryId)
-      ? { status: "healthy", reasonCode: null }
-      : { status: "repository_access_removed", reasonCode: "selected_repository_not_accessible" };
+    return { status: "healthy", reasonCode: null, permissions: installation.permissions, userPermission };
   } catch (error) {
     const statusCode = error instanceof GitHubApiError ? error.statusCode : null;
+    if (installationChecked && statusCode === 404) return removed;
     return classifyGitHubHealthFailure(statusCode);
   }
 }
 
-export function hasContentsWritePermission(permissions: Record<string, unknown>): boolean {
-  return permissions.contents === "write";
+export function hasContentsReadPermission(permissions: Record<string, unknown>): boolean {
+  return permissions.contents === "read" || permissions.contents === "write";
 }
 
 export async function acquireGitHubRepository(
   repositoryId: string,
   logContext: GitHubLogContext & { userId: string; workspaceId: string },
+  publication?: PublicationAuthority,
 ): Promise<{ url: string; token: string } | null> {
   const { userId, workspaceId } = logContext;
   const { ensureFreshWorkspaceGitHubHealth } = await import("./github-health.js");
@@ -327,7 +368,7 @@ export async function acquireGitHubRepository(
     installationId: linked.installation.installation_id,
     repositoryId: linked.repository.repo_id,
     logContext: { ...logContext, workspaceId, userId },
-    unavailableEvent: "github.repo.unavailable",
+    unavailableEvent: "github.repo.unavailable", publication,
   });
   if (!token) {
     return null;
@@ -348,15 +389,24 @@ export async function getWorkspaceSetupRepoWithLog(
   workspaceId: string,
   userId: string,
   logContext: GitHubLogContext = {},
+  publication?: PublicationAuthority,
 ): Promise<{
+  branch: string;
   url: string;
   token: string;
   repositoryId: string;
   repoId: number;
   fullName: string;
 } | null> {
-  const linked = await getEnabledRepositoryForWorkspace(workspaceId);
-  if (!linked || linked.installation.status !== "active") {
+  const { isGitHubHealthCheckFresh, recheckWorkspaceGitHubHealth } = await import("./github-health.js");
+  let linked = await getEnabledRepositoryForWorkspace(workspaceId);
+  if (linked && !publication && !isGitHubHealthCheckFresh(
+    linked.installation.last_check_status, linked.installation.last_checked_at,
+  )) {
+    if ((await recheckWorkspaceGitHubHealth({ workspaceId, userId, logContext })).status !== "healthy") return null;
+    linked = await getEnabledRepositoryForWorkspace(workspaceId);
+  }
+  if (!linked?.repository.default_branch || linked.installation.status !== "active") {
     logGitHub(logContext, "warn", "github.setup_repo.unavailable", {
       user_id: userId,
       workspace_id: workspaceId,
@@ -370,7 +420,7 @@ export async function getWorkspaceSetupRepoWithLog(
     installationId: linked.installation.installation_id,
     repositoryId: linked.repository.repo_id,
     logContext: { ...logContext, workspaceId, userId },
-    unavailableEvent: "github.setup_repo.unavailable",
+    unavailableEvent: "github.setup_repo.unavailable", publication,
   });
   if (!token) {
     return null;
@@ -386,36 +436,47 @@ export async function getWorkspaceSetupRepoWithLog(
     token,
     repositoryId: linked.repository.id,
     repoId: linked.repository.repo_id,
+    branch: linked.repository.default_branch,
     fullName: linked.repository.full_name,
   };
 }
 
 /** Mint a one-hour installation token for an immutable MCP connection binding. */
 export async function getMcpRepoToken(input: {
-  workspaceId: string;
+  workspaceId: string; userId: string;
   installationId: number;
   repositoryId: number;
-  accessMode: "read" | "write";
+  publication?: PublicationAuthority;
   logContext?: GitHubLogContext;
 }): Promise<string> {
-  return mintInstallationAccessToken(input.installationId, input.repositoryId, { ...input.logContext, workspaceId: input.workspaceId }, input.accessMode);
+  return mintInstallationAccessToken(input.installationId, input.repositoryId,
+    { ...input.logContext, userId: input.userId, workspaceId: input.workspaceId }, input.publication);
+
 }
 
 export async function validateMcpBranch(input: {
   fullName: string;
   branch: string;
   token: string;
-}): Promise<boolean> {
-  if (!/^[^\x00-\x20~^:?*\[\]\\]{1,255}$/.test(input.branch)) return false;
+}): Promise<"ok" | "missing" | "denied" | "unavailable"> {
+  if (!/^[^\x00-\x20~^:?*\[\]\\]{1,255}$/.test(input.branch)) return "missing";
   const response = await fetch(`${GITHUB_API}/repos/${input.fullName}/branches/${encodeURIComponent(input.branch)}`, {
+    redirect: "error", signal: AbortSignal.timeout(15_000),
     headers: {
       Accept: "application/vnd.github+json",
       Authorization: `Bearer ${input.token}`,
       "User-Agent": "beanpilot-srv",
       "X-GitHub-Api-Version": "2022-11-28",
     },
-  });
-  return response.ok;
+  }).catch(() => null);
+  if (!response) return "unavailable";
+  await response.body?.cancel().catch(() => {});
+  if (response.status === 401 || response.status === 403) {
+    invalidateExecutionToken(input.token);
+    return "denied";
+  }
+  if (response.status === 404) return "missing";
+  return response.ok ? "ok" : "unavailable";
 }
 
 async function fetchGitHubUser(token: string, scope: string | null): Promise<GitHubOAuthIdentity> {
@@ -455,41 +516,43 @@ export async function fetchUserInstallationIds(token: string): Promise<number[]>
 }
 
 async function mintInstallationAccessToken(
-  installationId: number,
-  repositoryId?: number,
-  logContext: GitHubLogContext = {},
-  accessMode: "read" | "write" = "write",
+  installationId: number, repositoryId: number, logContext: GitHubLogContext,
+  publication?: PublicationAuthority,
 ): Promise<string> {
-  if (repositoryId && logContext.workspaceId) {
-    const workspaceId = logContext.workspaceId;
-    const revision = await getRepositoryAuthorizationRevision(workspaceId, installationId, repositoryId);
-    if (!revision) throw new Error("repository_authorization_unavailable");
-    return executionTokens.get(
-      `${workspaceId}:${installationId}:${repositoryId}:${accessMode}:${revision}`,
-      () => mintTokenResponse(installationId, repositoryId, logContext, accessMode),
-      async () => await getRepositoryAuthorizationRevision(workspaceId, installationId, repositoryId) === revision,
-      (decision) => logGitHub(logContext, "info", "github.execution_token.cache", { decision, installation_id: installationId, repository_id: repositoryId }),
-    );
+  const { workspaceId, userId } = logContext;
+  if (!workspaceId || !userId || !repositoryId) throw new Error("repository_authorization_unavailable");
+  if (publication) {
+    const { recheckWorkspaceGitHubHealth } = await import("./github-health.js");
+    if ((await recheckWorkspaceGitHubHealth({ workspaceId, userId, logContext })).status !== "healthy") {
+      throw new Error("publication_authorization_unavailable");
+    }
   }
-  return (await mintTokenResponse(installationId, repositoryId, logContext, accessMode)).token;
+  const current = () => getRepositoryAuthorizationRevision(workspaceId, installationId, repositoryId, publication, userId);
+  const revision = await current();
+  if (!revision) throw new Error("repository_authorization_unavailable");
+  if (publication) {
+    const result = await mintTokenResponse(installationId, repositoryId, logContext, "write");
+    if (await current() !== revision) throw new Error("authorization_changed");
+    return result.token;
+  }
+  return executionTokens.get(
+    `${config.githubAppId}:${workspaceId}:${userId}:${installationId}:${repositoryId}:read:${revision}`,
+    () => mintTokenResponse(installationId, repositoryId, logContext, "read"),
+    async () => await current() === revision,
+    (decision) => logGitHub(logContext, "info", "github.execution_token.cache", { decision, installation_id: installationId, repository_id: repositoryId }),
+  );
 }
 
 async function mintTokenResponse(
   installationId: number, repositoryId: number | undefined, logContext: GitHubLogContext,
-  accessMode: "read" | "write",
+  accessMode: "read" | "write" | "metadata",
 ): Promise<{ token: string; expiresAt: number }> {
   const started = performance.now();
   const jwt = await createAppJwt();
-  const body: {
-    permissions: { contents: "read" | "write" };
-    repository_ids?: number[];
-  } = {
-    permissions: { contents: accessMode },
-  };
-
-  if (repositoryId) {
-    body.repository_ids = [repositoryId];
-  }
+  if ((accessMode === "metadata") !== (repositoryId === undefined)) throw new Error("invalid_repository_scope");
+  const body = accessMode === "metadata"
+    ? { permissions: { metadata: "read" } }
+    : { permissions: { contents: accessMode }, repository_ids: [repositoryId] };
 
   logGitHub(logContext, "debug", "github.installation_token.mint.start", {
     installation_id: installationId,
@@ -516,26 +579,16 @@ async function mintTokenResponse(
     throw new Error("GitHub installation token response did not include a token");
   }
 
-  if (data.expires_at) {
-    const expiresAt = new Date(data.expires_at).getTime();
-    if (!Number.isFinite(expiresAt) || expiresAt - Date.now() > 60 * 60 * 1000 + 60 * 1000) {
-      logGitHub(logContext, "error", "github.installation_token.mint.failed", {
-        installation_id: installationId,
-        repository_id: repositoryId ?? null,
-        reason: "unexpected_expiry",
-      });
-      throw new Error("GitHub installation token expiry was outside the expected one-hour window");
-    }
+  const expiresAt = Date.parse(data.expires_at ?? "");
+  const remaining = expiresAt - Date.now();
+  if (!Number.isFinite(expiresAt) || remaining <= 30_000 || remaining > 3_600_000) {
+    throw new Error("unexpected_token_expiry");
   }
-
-  const grantedContents = data.permissions?.contents;
-  if (accessMode === "write" ? grantedContents !== "write" : grantedContents !== "read" && grantedContents !== "write") {
-    logGitHub(logContext, "error", "github.installation_token.mint.failed", {
-      installation_id: installationId,
-      repository_id: repositoryId ?? null,
-      reason: accessMode === "write" ? "missing_contents_write_permission" : "missing_contents_read_permission",
-    });
-    throw new Error("GitHub installation token did not grant contents write permission");
+  const granted = data.permissions;
+  if (!granted || (accessMode === "metadata" ? granted.metadata !== "read" : granted.contents !== accessMode)
+    || Object.entries(granted).some(([key, value]) => key === "metadata" ? value !== "read"
+      : key !== "contents" || accessMode === "metadata" || value !== accessMode)) {
+    throw new Error("unexpected_token_permissions");
   }
 
   if (repositoryId) {
@@ -568,20 +621,21 @@ async function mintTokenResponse(
     expires_at_present: Boolean(data.expires_at),
     duration_ms: Math.round(performance.now() - started),
   });
-  return { token: data.token, expiresAt: data.expires_at ? Date.parse(data.expires_at) : NaN };
+  return { token: data.token, expiresAt };
 }
 
 async function mintRepoTokenOrLogUnavailable(input: {
   installationId: number;
   repositoryId: number;
   logContext: GitHubLogContext;
+  publication?: PublicationAuthority;
   unavailableEvent: "github.repo.unavailable" | "github.setup_repo.unavailable";
 }): Promise<string | null> {
   try {
     return await mintInstallationAccessToken(
       input.installationId,
       input.repositoryId,
-      input.logContext,
+      input.logContext, input.publication,
     );
   } catch (error) {
     const githubError = error instanceof GitHubApiError ? error : null;
@@ -629,7 +683,7 @@ async function githubJson<T>(
 ): Promise<T> {
   const started = performance.now();
   const response = await fetch(url, {
-    method: options.method ?? "GET",
+    method: options.method ?? "GET", redirect: "error", signal: AbortSignal.timeout(15_000),
     headers: {
       Accept: "application/vnd.github+json",
       Authorization: options.authorization,
@@ -644,8 +698,7 @@ async function githubJson<T>(
   const stage = url.endsWith("/access_tokens") ? "token_mint" : url.includes("/installation/repositories?") ? "repository_listing" : /\/app\/installations\/\d+$/.test(url) ? "installation_check" : "other";
   logGitHub(options.logContext ?? {}, "info", "github.http.completed", { stage, duration_ms: Math.round(performance.now() - started), status_code: response.status });
   if (!response.ok) {
-    const message = typeof data?.message === "string" ? data.message : `GitHub API returned ${response.status}`;
-    throw new GitHubApiError(message, response.status);
+    throw new GitHubApiError("github_request_failed", response.status);
   }
 
   return data as T;

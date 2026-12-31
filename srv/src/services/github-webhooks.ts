@@ -1,14 +1,12 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull, ne, or, sql } from "drizzle-orm";
 import { getDb } from "../db/drizzle.js";
-import { githubInstallations, githubRepositories, workspaceLedgerConfigs, workspaceMembers } from "../db/schema.js";
-import { recordSelectedRepositoryAccess } from "../db/github.js";
-import { revokeMcpConnectionsForWorkspace } from "../db/mcp-connections.js";
-import { requireOwnerWorkspace, transitionWorkspaceIntegrationStatus } from "../db/workspaces.js";
+import { githubInstallations, githubRepositories, workspaceLedgerConfigs, workspaceMembers, workspaces } from "../db/schema.js";
+import { revokeGitHubActor } from "../db/github.js";
+import { revokeMcpConnectionsForWorkspaceInTransaction } from "../db/mcp-connections.js";
 import { recordWorkspaceActivity } from "../db/workspace-activity.js";
 import { recheckWorkspaceGitHubHealth } from "./github-health.js";
 import { fetchInstallationRepositories } from "./github.js";
-import { canTransition, isGitHubIntegrationStatus } from "./github-state.js";
 
 export function verifyGitHubWebhookSignature(rawBody: Buffer, signature: string | undefined, secret: string): boolean {
   if (!signature || !/^sha256=[a-f0-9]{64}$/i.test(signature) || !secret) return false;
@@ -29,44 +27,43 @@ interface InstallationContext {
   workspaceId: string;
   installationId: number;
   userId: string;
-  integrationStatus: string;
   selectedRepositoryId: string | null;
   selectedRepositoryGitHubId: number | null;
   installationStatus: "active" | "suspended" | "deleted";
-  lastCheckedAt: Date | null;
 }
 
-async function findInstallation(installationId: number): Promise<InstallationContext | null> {
+async function selectedInstallations(installationId: number): Promise<InstallationContext[]> {
   const db = getDb();
-  const [row] = await db.select({
+  const rows = await db.select({
     installation: githubInstallations,
     workspaceId: workspaceMembers.workspaceId,
     userId: workspaceMembers.userId,
     selectedRepositoryId: workspaceLedgerConfigs.repositoryId,
     selectedRepositoryGitHubId: githubRepositories.repoId,
   }).from(githubInstallations)
+    .innerJoin(workspaces, and(eq(workspaces.id, githubInstallations.workspaceId!), eq(workspaces.storageKind, "github")))
     .innerJoin(workspaceMembers, and(eq(workspaceMembers.workspaceId, githubInstallations.workspaceId!), eq(workspaceMembers.role, "owner")))
     .leftJoin(workspaceLedgerConfigs, eq(workspaceLedgerConfigs.workspaceId, githubInstallations.workspaceId!))
     .leftJoin(githubRepositories, eq(githubRepositories.id, workspaceLedgerConfigs.repositoryId))
-    .where(eq(githubInstallations.installationId, installationId)).limit(1);
-  if (!row || !row.workspaceId || row.installation.workspaceId !== row.workspaceId) return null;
-  const workspace = await requireOwnerWorkspace(row.userId);
-  return {
+    .where(and(eq(githubInstallations.installationId, installationId),
+      ne(workspaces.integrationStatus, "not_connected"), ne(workspaces.integrationStatus, "installing"),
+      or(isNull(workspaceLedgerConfigs.repositoryId), and(
+        eq(githubRepositories.installationId, githubInstallations.id), ne(githubRepositories.enabledStatus, "disabled"),
+      ))));
+  return rows.map(row => ({
     id: row.installation.id,
     workspaceId: row.workspaceId,
     installationId,
     userId: row.userId,
-    integrationStatus: workspace.integration_status,
     selectedRepositoryId: row.selectedRepositoryId,
     selectedRepositoryGitHubId: row.selectedRepositoryGitHubId === null ? null : Number(row.selectedRepositoryGitHubId),
     installationStatus: row.installation.status as InstallationContext["installationStatus"],
-    lastCheckedAt: row.installation.lastCheckedAt,
-  };
+  }));
 }
 
 async function recordWebhookActivity(context: InstallationContext, deliveryId: string, outcome: "app_removed" | "suspended" | "access_removed" | "unavailable"): Promise<void> {
   await recordWorkspaceActivity({
-    eventKey: `github.check:${deliveryId}`,
+    eventKey: `github.check:${deliveryId}:${context.workspaceId}`,
     userId: context.userId,
     workspaceId: context.workspaceId,
     type: "github_check",
@@ -75,84 +72,90 @@ async function recordWebhookActivity(context: InstallationContext, deliveryId: s
   });
 }
 
-async function updateInstallationState(installationRowId: string, status: "suspended" | "deleted", checkStatus: "suspended" | "app_removed"): Promise<void> {
-  await getDb().update(githubInstallations).set({
-    status,
-    suspendedAt: status === "suspended" ? new Date() : null,
-    lastCheckStatus: checkStatus,
-    lastCheckReason: status === "deleted" ? "installation_deleted" : status === "suspended" ? "installation_suspended" : null,
-    lastCheckedAt: new Date(),
-    updatedAt: new Date(),
-  }).where(eq(githubInstallations.id, installationRowId));
-}
+type Transaction = Parameters<Parameters<ReturnType<typeof getDb>["transaction"]>[0]>[0];
 
-async function disableWorkspace(context: InstallationContext, state: "deleted" | "suspended", deliveryId: string): Promise<void> {
-  // Deletion is terminal. A delayed suspend or unsuspend delivery must never
-  // make a removed installation usable again.
-  if (context.installationStatus === "deleted" && state !== "deleted") return;
-  await updateInstallationState(context.id, state, state === "deleted" ? "app_removed" : "suspended");
-  const target = state === "deleted" ? "revoked" : "suspended";
-  if (canApplyWebhookStatus(context.integrationStatus, target)) {
-    await transitionWorkspaceIntegrationStatus(context.workspaceId, target, state === "deleted" ? "installation_deleted" : "installation_suspended");
-  }
-  await revokeMcpConnectionsForWorkspace(context.workspaceId);
-  await recordWebhookActivity(context, deliveryId, state === "deleted" ? "app_removed" : "suspended");
-}
-
-async function upsertRepository(context: InstallationContext, payload: JsonObject): Promise<string | null> {
-  const id = positiveId(payload.id);
-  const fullName = typeof payload.full_name === "string" ? payload.full_name : "";
-  const [owner, name] = fullName.split("/");
-  if (!id || !owner || !name) return null;
-  const db = getDb();
-  const repositoryId = await db.transaction(async (tx) => {
-    const existing = await tx.query.githubRepositories.findFirst({
-      columns: { id: true },
-      where: and(eq(githubRepositories.workspaceId, context.workspaceId), eq(githubRepositories.repoId, id)),
-    });
-    const rowId = existing?.id ?? crypto.randomUUID().replace(/-/g, "");
-    await tx.insert(githubRepositories).values({
-      id: rowId,
-      installationId: context.id,
-      workspaceId: context.workspaceId,
-      repoId: id,
-      fullName,
-      owner,
-      defaultBranch: typeof payload.default_branch === "string" ? payload.default_branch : null,
-      private: payload.private === true,
-      // Re-added access does not authorize token minting until a live check
-      // verifies the exact selected numeric repository ID.
-      enabledStatus: "disabled",
-    }).onConflictDoUpdate({
-      target: [githubRepositories.workspaceId, githubRepositories.repoId],
-      set: {
-        installationId: context.id,
-        fullName,
-        owner,
-        defaultBranch: typeof payload.default_branch === "string" ? payload.default_branch : null,
-        private: payload.private === true,
-        enabledStatus: "disabled",
-        updatedAt: new Date(),
-      },
-    });
-    return rowId;
+// A reset or installation change can finish while a delivery is in flight.
+// Re-read the selected installation under the same lock as the callback.
+async function withCurrentInstallation(
+  context: InstallationContext,
+  mutate: (tx: Transaction) => Promise<void>,
+  lifecycle?: { state: "deleted" | "suspended"; suspendedAt: Date | null },
+): Promise<boolean> {
+  return getDb().transaction(async tx => {
+    const [workspace] = await tx.select({ status: workspaces.integrationStatus }).from(workspaces)
+      .where(and(eq(workspaces.id, context.workspaceId), eq(workspaces.storageKind, "github"))).for("update");
+    if (!workspace || ["installing", "not_connected"].includes(workspace.status)) return false;
+    const current = await tx.execute<{ status: string; last_checked_at: string | Date | null }>(sql`
+      SELECT i.status, i.last_checked_at FROM github_installations i
+      LEFT JOIN workspace_ledger_configs c ON c.workspace_id=i.workspace_id
+      LEFT JOIN github_repositories r ON r.id=c.repository_id AND r.workspace_id=c.workspace_id
+      WHERE i.id=${context.id} AND i.workspace_id=${context.workspaceId}
+        AND c.repository_id IS NOT DISTINCT FROM ${context.selectedRepositoryId}
+        AND (c.repository_id IS NULL OR (r.installation_id=i.id AND r.enabled_status<>'disabled'))
+      FOR UPDATE OF i`);
+    const row = current.rows[0];
+    if (!row || (lifecycle?.state !== "deleted" && row.status !== context.installationStatus)) return false;
+    // A health check may finish after the initial lookup. Deletion wins over
+    // suspension, but a delayed suspend cannot overwrite a newer check.
+    if (row.status === "active" && lifecycle?.suspendedAt && row.last_checked_at
+      && lifecycle.suspendedAt <= new Date(row.last_checked_at)) return false;
+    await mutate(tx);
+    return true;
   });
-  return repositoryId;
+}
+
+async function disableWorkspace(
+  context: InstallationContext, state: "deleted" | "suspended", deliveryId: string, suspendedAt: Date | null = null,
+): Promise<void> {
+  // A delayed suspend cannot overwrite deletion.
+  if (context.installationStatus === "deleted" && state !== "deleted") return;
+  const reason = state === "deleted" ? "installation_deleted" : "installation_suspended";
+  const applied = await withCurrentInstallation(context, async tx => {
+    await tx.update(githubInstallations).set({
+      status: state,
+      suspendedAt: state === "suspended" ? new Date() : null,
+      lastCheckStatus: state === "deleted" ? "app_removed" : "suspended",
+      lastCheckReason: reason, lastCheckedAt: new Date(), updatedAt: sql`clock_timestamp()`,
+    }).where(eq(githubInstallations.id, context.id));
+    await tx.update(workspaces).set({
+      integrationStatus: state === "deleted" ? "revoked" : "suspended",
+      integrationStatusReason: reason, updatedAt: sql`clock_timestamp()`,
+    }).where(eq(workspaces.id, context.workspaceId));
+    await revokeMcpConnectionsForWorkspaceInTransaction(tx, context.workspaceId, { wait: true });
+  }, { state, suspendedAt });
+  if (applied) await recordWebhookActivity(context, deliveryId, state === "deleted" ? "app_removed" : "suspended");
 }
 
 export interface GitHubWebhookResult { accepted: boolean; processed: boolean; }
 
 /** Process only allowlisted lifecycle actions; retries converge on the same stored state. */
-export async function processGitHubWebhook(input: {
-  event: string;
-  action: string;
-  deliveryId: string;
-  payload: JsonObject;
-}): Promise<GitHubWebhookResult> {
+type Webhook = { event: string; action: string; deliveryId: string; payload: JsonObject };
+
+export async function processGitHubWebhook(input: Webhook): Promise<GitHubWebhookResult> {
+  if (input.event === "github_app_authorization" && input.action === "revoked") {
+    const actor = positiveId(obj(input.payload.sender).id);
+    if (!actor) return { accepted: true, processed: false };
+    const affected = await revokeGitHubActor(actor);
+    for (const row of affected) {
+      await recordWorkspaceActivity({
+        userId: row.user_id, workspaceId: row.workspace_id, type: "github_check",
+        eventKey: `github.check:${input.deliveryId}:${row.workspace_id}`,
+        requestId: input.deliveryId, outcome: "access_removed",
+      });
+    }
+    return { accepted: true, processed: affected.length > 0 };
+  }
   const installationId = positiveId(obj(input.payload.installation).id);
   if (!installationId) return { accepted: true, processed: false };
-  const context = await findInstallation(installationId);
-  if (!context) return { accepted: true, processed: false };
+  const contexts = await selectedInstallations(installationId);
+  // One organization installation can serve several independent owners.
+  // Handle all of them even if a single health check fails.
+  const deliveries = await Promise.allSettled(contexts.map(context => processInstallation(context, input)));
+  if (deliveries.some(result => result.status === "rejected")) throw new Error("github_webhook_incomplete");
+  return { accepted: true, processed: deliveries.some(result => result.status === "fulfilled" && result.value.processed) };
+}
+
+async function processInstallation(context: InstallationContext, input: Webhook): Promise<GitHubWebhookResult> {
 
   if (input.event === "installation" && input.action === "deleted") {
     await disableWorkspace(context, "deleted", input.deliveryId);
@@ -161,14 +164,10 @@ export async function processGitHubWebhook(input: {
   if (input.event === "installation" && input.action === "suspend") {
     const suspendedAt = obj(input.payload.installation).suspended_at;
     const eventSuspendedAt = typeof suspendedAt === "string" ? new Date(suspendedAt) : null;
-    if (context.installationStatus === "active" && eventSuspendedAt && Number.isFinite(eventSuspendedAt.getTime())
-      && context.lastCheckedAt && eventSuspendedAt <= context.lastCheckedAt) {
-      return { accepted: true, processed: true };
-    }
-    await disableWorkspace(context, "suspended", input.deliveryId);
+    await disableWorkspace(context, "suspended", input.deliveryId, eventSuspendedAt);
     return { accepted: true, processed: true };
   }
-  if (input.event === "installation" && input.action === "unsuspend") {
+  if (input.event === "installation" && ["unsuspend", "new_permissions_accepted"].includes(input.action)) {
     if (context.installationStatus === "deleted") return { accepted: true, processed: true };
     // The shared verifier owns installation state, workspace recovery, and
     // activity recording. In particular, unavailable must preserve the
@@ -176,6 +175,7 @@ export async function processGitHubWebhook(input: {
     await recheckWorkspaceGitHubHealth({
       workspaceId: context.workspaceId,
       userId: context.userId,
+      expectedSelection: { installation: context.id, repository: context.selectedRepositoryId },
       logContext: { requestId: input.deliveryId, userId: context.userId, workspaceId: context.workspaceId },
     });
     // With no configured selected repository the shared verifier exits before
@@ -186,68 +186,55 @@ export async function processGitHubWebhook(input: {
   }
   if (input.event !== "installation_repositories" || !["added", "removed"].includes(input.action)) return { accepted: true, processed: false };
 
-  const payload = obj(input.payload);
-  if (input.action === "added") {
-    if (context.installationStatus !== "active") return { accepted: true, processed: true };
-    const added = Array.isArray(payload.repositories_added) ? payload.repositories_added : [];
-    const addedIds = new Set(added.map((item) => positiveId(obj(item).id)).filter((id): id is number => id !== null));
-    if (addedIds.size === 0) return { accepted: true, processed: true };
-    const currentlyAccessible = await fetchInstallationRepositories(context.installationId);
-    const currentById = new Map(currentlyAccessible.map((repository) => [repository.repoId, repository]));
-    for (const id of addedIds) {
-      const repository = currentById.get(id);
-      if (repository) await upsertRepository(context, {
-        id: repository.repoId,
-        full_name: repository.fullName,
-        default_branch: repository.defaultBranch,
-        private: repository.private,
-      });
-      else await markRepositoryRemoved(context.workspaceId, id);
-    }
-    if (context.installationStatus === "active" && context.selectedRepositoryGitHubId !== null
-      && added.some((item) => positiveId(obj(item).id) === context.selectedRepositoryGitHubId)) {
-      await recheckWorkspaceGitHubHealth({
-        workspaceId: context.workspaceId,
-        userId: context.userId,
-        logContext: { requestId: input.deliveryId, userId: context.userId, workspaceId: context.workspaceId },
-      });
-    }
-    return { accepted: true, processed: true };
-  }
-
-  const removed = Array.isArray(payload.repositories_removed) ? payload.repositories_removed : [];
   if (context.installationStatus !== "active") return { accepted: true, processed: true };
-  const removedIds = new Set(removed.map((item) => positiveId(obj(item).id)).filter((id): id is number => id !== null));
-  const selectedWasRemoved = context.selectedRepositoryGitHubId !== null && removedIds.has(context.selectedRepositoryGitHubId);
-
-  // A delayed removal delivery can arrive after GitHub has already restored
-  // access. Verify current metadata before applying any webhook removal.
-  const stillAccessible = await fetchInstallationRepositories(context.installationId);
-  const accessibleIds = new Set(stillAccessible.map((repository) => repository.repoId));
-  for (const id of removedIds) {
-    if (accessibleIds.has(id) || id === context.selectedRepositoryGitHubId) continue;
-    await markRepositoryRemoved(context.workspaceId, id);
-  }
-  if (selectedWasRemoved) {
+  const changed = input.action === "added" ? input.payload.repositories_added : input.payload.repositories_removed;
+  if (!Array.isArray(changed)) return { accepted: true, processed: true };
+  const ids = new Set(changed.map(item => positiveId(obj(item).id)).filter((id): id is number => id !== null));
+  const selected = context.selectedRepositoryGitHubId !== null && ids.delete(context.selectedRepositoryGitHubId);
+  if (selected) {
+    // Drop the previous health revision before network I/O. A delayed event
+    // can still verify as healthy, but an outage cannot keep a warm grant.
+    const current = await withCurrentInstallation(context, async tx => {
+      await tx.update(githubInstallations).set({
+        lastCheckStatus: "unchecked", lastCheckedAt: null, updatedAt: sql`clock_timestamp()`,
+      }).where(eq(githubInstallations.id, context.id));
+    });
+    if (!current) return { accepted: true, processed: false };
     await recheckWorkspaceGitHubHealth({
       workspaceId: context.workspaceId,
       userId: context.userId,
+      expectedSelection: { installation: context.id, repository: context.selectedRepositoryId },
       logContext: { requestId: input.deliveryId, userId: context.userId, workspaceId: context.workspaceId },
     });
-  } else if ([...removedIds].some((id) => !accessibleIds.has(id))) {
+  }
+  if (!ids.size) return { accepted: true, processed: true };
+
+  // Additional repositories cannot activate, replace or repoint the selection.
+  const accessible = await fetchInstallationRepositories(context.installationId);
+  const current = new Map(accessible.map(repository => [repository.repoId, repository]));
+  let removed = false;
+  const applied = await withCurrentInstallation(context, async tx => {
+    for (const id of ids) {
+      const repository = current.get(id);
+      if (!repository) {
+        const updated = await tx.update(githubRepositories)
+          .set({ enabledStatus: "removed", updatedAt: sql`clock_timestamp()` })
+          .where(and(eq(githubRepositories.workspaceId, context.workspaceId),
+            eq(githubRepositories.installationId, context.id), eq(githubRepositories.repoId, id),
+            eq(githubRepositories.enabledStatus, "disabled")))
+          .returning({ id: githubRepositories.id });
+        if (updated.length) removed = true;
+      } else if (input.action === "added") {
+        await tx.insert(githubRepositories).values({
+          id: crypto.randomUUID().replace(/-/g, ""),
+          installationId: context.id, workspaceId: context.workspaceId,
+          ...repository, enabledStatus: "disabled",
+        }).onConflictDoNothing({ target: [githubRepositories.workspaceId, githubRepositories.repoId] });
+      }
+    }
+  });
+  if (applied && !selected && removed && input.action === "removed") {
     await recordWebhookActivity(context, input.deliveryId, "access_removed");
   }
-  return { accepted: true, processed: true };
-}
-
-async function markRepositoryRemoved(workspaceId: string, repositoryGitHubId: number): Promise<void> {
-  const db = getDb();
-  const [row] = await db.select({ id: githubRepositories.id }).from(githubRepositories)
-    .where(and(eq(githubRepositories.workspaceId, workspaceId), eq(githubRepositories.repoId, repositoryGitHubId))).limit(1);
-  if (!row) return;
-  await recordSelectedRepositoryAccess({ repositoryRowId: row.id, accessible: false });
-}
-
-function canApplyWebhookStatus(current: string, target: "revoked" | "suspended"): boolean {
-  return isGitHubIntegrationStatus(current) && current !== target && canTransition(current, target);
+  return { accepted: true, processed: applied };
 }

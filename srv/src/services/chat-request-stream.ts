@@ -1,7 +1,8 @@
 import { config } from "../config.js";
-import type { AgentRunRecord } from "../db/agent-runs.js";
+import { RunClosed, refreshChatRun, type AgentRunRecord } from "../db/agent-runs.js";
 import { noticeBlock } from "../db/conversation-messages.js";
 import type { ChatUsageSummary } from "../db/usage-events.js";
+import type { PendingActionSummary } from "../db/workflows.js";
 import { logOperationalEvent, safeError } from "../lib/logging.js";
 import { buildProcessingState, deriveTerminalLedgerMutationState } from "../routes/chat-sse.js";
 import type { AgentChunk, ChatRequest } from "./agent.js";
@@ -12,14 +13,103 @@ import type {
 } from "./chat-request-contracts.js";
 import { logChatRequest } from "./chat-request-logging.js";
 import { validatedChatHistory } from "./chat-completion.js";
-import { createChatStreamState, processChatChunk } from "./chat-stream-events.js";
-import { checkStandaloneWorkspace } from "./standalone-runtime.js";
+import { createChatStreamState, processChatChunk, type ChatStreamState } from "./chat-stream-events.js";
+import { chatToolDetails } from "./chat-tool-details.js";
+import { retainToolDetails } from "../db/tool-details.js";
+import { withToolActivities } from "./run-summary.js";
 import { resolveHostedMcpTarget } from "./mcp-connections.js";
 import { ModelError } from "./personal-vault.js";
 import { suggestGuide } from "./guide-reviews.js";
 import { guideConflict } from "./guide-context.js";
 
+class LedgerChanged extends Error {}
+
+function ledgerChangedEvent(requestId: string): ChatApplicationEvent {
+  return {
+    type: "fatal", code: "REPO_AUTH_FAILED", message: "Ledger selection changed",
+    request_id: requestId, content: `Ledger selection changed. Reference ${requestId}.`,
+    is_task_complete: true, require_user_input: false,
+  };
+}
+
+function projectedApprovals(
+  expected: PendingActionSummary[], events: ChatApplicationEvent[], run: AgentRunRecord,
+): PendingActionSummary[] {
+  if (!expected.length || run.status !== "succeeded") return [];
+  const visible = events.find(event => event.type === "run_status")?.pending_actions;
+  if (!Array.isArray(visible)) return [];
+  const group: PendingActionSummary[] = visible.filter(action => action.workflow_id === expected[0].workflow_id);
+  const digests = new Map(expected.map(action => [action.id, action.payload_digest]));
+  if (group.length !== expected.length || digests.size !== group.length
+    || group.some(action => action.state !== "active" || action.payload_digest !== digests.get(action.id))) return [];
+  return group;
+}
+
+// Keep the draft and review entirely on the original guide path. Only an
+// actual host review can confirm a successful private guide tool event.
+async function guideDelivery(
+  prepared: PreparedChatRequest, state: ChatStreamState, terminalRun: AgentRunRecord, sequence?: number,
+): Promise<ChatApplicationEvent | undefined> {
+  if (prepared.resumeAfterPublication || state.guideDraft === undefined
+    || state.fatalAgentChunk || state.pendingActionSummaries.length) return;
+  const { input, selection } = prepared;
+  const messageId = terminalRun.final_assistant_message_id;
+  const skipped = { type: "guide_skipped", content: "", require_user_input: false };
+  if (!state.guideDraft || state.guideBlocked || !input.guide || !selection || !messageId || !sequence) return skipped;
+  try {
+    return await suggestGuide(input.userId, input.requestId, input.guide, state.guideDraft, {
+      conversationId: prepared.contextId, messageId, sequence, runId: prepared.run.id,
+      recipient: input.guide.recipient, revision: selection.revision,
+    });
+  } catch {
+    return skipped;
+  }
+}
+
+export function startChatRunHeartbeat(runId: string, onError: () => void) {
+  const heartbeat = setInterval(() => {
+    void refreshChatRun(runId).then(active => {
+      if (!active) clearInterval(heartbeat);
+    }).catch(onError);
+  }, 30_000);
+  heartbeat.unref();
+  return () => clearInterval(heartbeat);
+}
+
 export async function* streamChatRequest(prepared: PreparedChatRequest, deps: ChatStreamDependencies): AsyncGenerator<ChatApplicationEvent> {
+  // Follow-ups already hold a lease through preparation and streaming.
+  if (config.demo || prepared.resumeAfterPublication) return yield* deliverChat(prepared, deps);
+  const stop = startChatRunHeartbeat(prepared.run.id,
+    () => logChatRequest(prepared.input, "warn", "chat.heartbeat_failed", { agent_run_id: prepared.run.id }));
+  try {
+    return yield* deliverChat(prepared, deps);
+  } finally {
+    stop();
+  }
+}
+
+async function* deliverChat(prepared: PreparedChatRequest, deps: ChatStreamDependencies): AsyncGenerator<ChatApplicationEvent> {
+  const events = streamChatTurn(prepared, deps);
+  if (!prepared.isLedgerCurrent) return yield* events;
+
+  // The consumer can pause at any yield, including between a review notice
+  // and its preview, or between a run status and its full history. Check at
+  // delivery, even when Core or the database has already buffered the data.
+  let interrupted = false;
+  for await (const event of events) {
+    if (!await prepared.isLedgerCurrent()) {
+      if (event.type === "run_status" || event.type === "history_snapshot"
+        || String(event.type).startsWith("guide_")) return;
+      interrupted = true;
+      break;
+    }
+    yield event;
+  }
+  // Close the underlying turn before yielding the sanitized failure.
+  if (interrupted) yield ledgerChangedEvent(prepared.input.requestId);
+}
+
+async function* streamChatTurn(prepared: PreparedChatRequest, deps: ChatStreamDependencies): AsyncGenerator<ChatApplicationEvent> {
   const {
     input,
     contextId,
@@ -49,7 +139,7 @@ export async function* streamChatRequest(prepared: PreparedChatRequest, deps: Ch
     if (config.standalone || selection?.binding) {
       if (!config.standalone || selection?.source !== "personal" || !selection.binding
         || selection.userId !== input.userId || selection.workspaceId !== workspace.id
-        || await checkStandaloneWorkspace(input.userId, input.requestId, selection.binding) !== "ready") {
+        || await deps.checkStandaloneWorkspace(input.userId, input.requestId, selection.binding) !== "ready") {
         throw new Error("Standalone workspace unavailable");
       }
     }
@@ -59,10 +149,16 @@ export async function* streamChatRequest(prepared: PreparedChatRequest, deps: Ch
         requestId: input.requestId, workspaceId: workspace.id, repositoryId: guide.status.repositoryId,
       });
       if (!current || current.revision !== guide.status.configRevision
-        || (current.linked.repository.default_branch || "main") !== guide.status.branch
+        || current.ledger.management_id !== guide.status.managementId
+        || current.defaultBranch !== guide.status.branch
         || current.ledger.entry_path !== ledger.entry_path
         || current.ledger.sidecar_write_dir !== ledger.sidecar_write_dir
         || current.ledger.sidecar_main_path !== ledger.sidecar_main_path) guideConflict();
+    }
+    // The stream is lazy. Recheck before the title and again after the
+    // initial event yields, before sending any prior messages to Core.
+    if (!providedContextId && prepared.isLedgerCurrent && !await prepared.isLedgerCurrent()) {
+      throw new LedgerChanged();
     }
     const titleUpdate = !providedContextId
       ? deps.generateTitle({
@@ -95,14 +191,18 @@ export async function* streamChatRequest(prepared: PreparedChatRequest, deps: Ch
     }
     yield buildProcessingState({ runId: run.id, state: "starting" });
 
+    if (prepared.isLedgerCurrent && !await prepared.isLedgerCurrent()) throw new LedgerChanged();
+    state.toolDetails = chatToolDetails(prepared);
     const agentRequest: ChatRequest = {
-      repo: { url: repo.url, token: repo.token },
+      ...(state.toolDetails && { toolDetailVersion: 1 }),
+      repo,
+      as_of: input.asOf,
       user_id: input.userId,
       request_id: input.requestId,
       agent_run_id: run.id,
       api_key: prepared.selection?.source === "personal" ? "" : deps.apiKey(),
       selection: prepared.selection,
-      query: message,
+      query: prepared.resumeAfterPublication ? null : message,
       ...(guide?.context && { guide_context: guide.context }),
       conversation: {
         id: contextId,
@@ -111,8 +211,11 @@ export async function* streamChatRequest(prepared: PreparedChatRequest, deps: Ch
         account_whitelist: conversation.account_whitelist as string[] | null | undefined,
       },
       messages: prepared.priorForAgent,
-      uploaded_files: prepared.uploadedFiles,
+      ...(prepared.resumeAfterPublication
+        ? { resume_after_publication: prepared.resumeAfterPublication }
+        : { uploaded_files: prepared.uploadedFiles }),
       ledger: {
+        management_id: ledger.management_id,
         entry_path: ledger.entry_path,
         sidecar_main_path: ledger.sidecar_main_path,
         sidecar_write_dir: ledger.sidecar_write_dir,
@@ -173,12 +276,19 @@ export async function* streamChatRequest(prepared: PreparedChatRequest, deps: Ch
       if (stop) break;
     }
 
-    const requiresUserInput = state.pendingActionSummaries.length > 0;
+    const hasPreview = state.pendingActionSummaries.length > 0;
     let terminalRun: AgentRunRecord;
     let answerSequence: number | undefined;
-    if (state.fatalAgentChunk) {
+    if (state.fatalAgentChunk && prepared.resumeAfterPublication) {
+      // The durable publication receipt remains authoritative. Never attach a
+      // generic failure notice that could be mistaken for a failed publication.
+      terminalRun = await deps.markRunFailed({
+        runId: run.id, failureCode: "POST_APPROVAL_FAILED", failureMessage: "The follow-up failed after publication.",
+        failureMetadata: { request_id: input.requestId, reason: state.fatalAgentChunk.code },
+      });
+    } else if (state.fatalAgentChunk) {
       const notice = await deps.appendConversationMessage({
-        conversationId: contextId,
+        conversationId: contextId, authorRunId: run.id,
         role: "assistant",
         blocks: [noticeBlock(state.fatalAgentChunk.content, "error")],
         content: state.fatalAgentChunk.content,
@@ -193,11 +303,11 @@ export async function* streamChatRequest(prepared: PreparedChatRequest, deps: Ch
         finalAssistantMessageId: notice.id,
       });
     } else {
-      const history = validatedChatHistory(state.snapshot, agentRequest, requiresUserInput);
+      const history = validatedChatHistory(state.snapshot, agentRequest, hasPreview);
       const answer = await deps.appendFinalAssistantMessage({
-        conversationId: contextId,
+        conversationId: contextId, authorRunId: run.id,
         snapshotMessages: history.slice(-1),
-        requiresUserInput,
+        requiresUserInput: hasPreview,
         pendingActions: state.pendingActionSummaries,
       });
       if (!answer) throw new Error("Missing final assistant message");
@@ -205,12 +315,43 @@ export async function* streamChatRequest(prepared: PreparedChatRequest, deps: Ch
       await touchOnce();
       terminalRun = await deps.markRunSucceeded({
         runId: run.id,
+        ...(!config.demo && state.afterPublication ? { afterPublication: state.afterPublication } : {}),
         finalAssistantMessageId: answer.id,
-        phase: requiresUserInput ? "preview_completed" : "completed",
+        phase: hasPreview ? "preview_completed" : "completed",
       });
     }
     outcome = state.fatalAgentChunk ? "failed" : "succeeded";
     await persistUsage(prepared, deps, state.fatalAgentChunk ? "failed" : "succeeded", state.historySnapshotUsage);
+    const guideEvent = state.guideDraft !== undefined
+      ? await guideDelivery(prepared, state, terminalRun, answerSequence) : undefined;
+    // Read the authorized group once, after the entire reply has been
+    // persisted. Never stream a partial legacy batch or a stale DB display.
+    let events = await deps.buildRunEvents({
+      contextId, run: terminalRun, requestId: input.requestId, incrementalHistory: input.incrementalHistory,
+    });
+    const approvals = projectedApprovals(state.pendingActionSummaries, events, terminalRun);
+    const requiresUserInput = approvals.length > 0;
+    if (state.toolDetails) {
+      const workflowId = approvals.length === 1 && approvals[0].workflow_id === state.reviewWorkflowId
+        && terminalRun.workflow_id === state.reviewWorkflowId ? state.reviewWorkflowId : null;
+      const deferred = state.toolDetails.finish(workflowId, guideEvent?.type === "guide_review");
+      if (selection?.binding && config.retainToolDetails && state.toolDetails.calls.length) {
+        try {
+          const activities = await retainToolDetails({
+            userId: input.userId, workspaceId: workspace.id, conversationId: contextId, runId: run.id,
+            binding: selection.binding,
+          }, prepared.workflow.id, state.toolDetails.calls);
+          events = withToolActivities(events, run.id, activities);
+        } catch {
+          // A database error can contain the failed SQL parameters. The turn
+          // is already durable and must not be retried if optional storage fails.
+          logChatRequest(input, "warn", "chat.tool_details.persist_failed", {
+            workspace_id: workspace.id, conversation_id: contextId, agent_run_id: run.id,
+          });
+        }
+      }
+      if (deferred) yield { ...deferred, content: "", is_task_complete: false, require_user_input: false };
+    }
     yield buildProcessingState({
       runId: run.id,
       state: state.fatalAgentChunk
@@ -230,29 +371,20 @@ export async function* streamChatRequest(prepared: PreparedChatRequest, deps: Ch
       requiresUserAction: requiresUserInput,
       requireUserInput: requiresUserInput,
     });
-    for (const event of await deps.buildRunEvents({
-      contextId,
-      run: terminalRun,
-      requestId: input.requestId,
-      incrementalHistory: input.incrementalHistory,
-    })) yield event;
-    // Suggestions are optional. Never turn them into a blocking transaction
-    // approval, a persisted message, or a candidate on a failed turn.
-    if (state.guideDraft !== undefined && !state.fatalAgentChunk && !requiresUserInput) {
-      const messageId = terminalRun.final_assistant_message_id;
-      if (state.guideDraft && !state.guideBlocked && input.guide && selection && messageId && answerSequence) {
-        try {
-          yield await suggestGuide(input.userId, input.requestId, input.guide, state.guideDraft, {
-            conversationId: contextId, messageId, sequence: answerSequence, runId: run.id,
-            recipient: input.guide.recipient, revision: selection.revision,
-          });
-        } catch {
-          yield { type: "guide_skipped", content: "", require_user_input: false };
-        }
-      } else {
-        yield { type: "guide_skipped", content: "", require_user_input: false };
-      }
+    if (requiresUserInput) {
+      yield {
+        type: "approval_required",
+        now: new Date().toISOString(),
+        pending_action: approvals[0],
+        active_pending_action: approvals[0],
+        pending_actions: approvals,
+        is_task_complete: false,
+        require_user_input: true,
+        content: "",
+      };
     }
+    for (const event of events) yield event;
+    if (guideEvent) yield guideEvent;
     logChatRequest(input, "info", "chat.dispatch.completed", {
       workspace_id: workspace.id,
       conversation_id: contextId,
@@ -260,7 +392,34 @@ export async function* streamChatRequest(prepared: PreparedChatRequest, deps: Ch
       run_status: state.fatalAgentChunk ? "failed" : "succeeded",
     });
   } catch (error) {
+    if (error instanceof RunClosed) {
+      outcome = "failed";
+      return;
+    }
     const settled = outcome !== "incomplete";
+    if (!settled && prepared.resumeAfterPublication) {
+      await deps.markRunFailed({
+        runId: run.id, failureCode: error instanceof LedgerChanged ? "POST_APPROVAL_PAUSED" : "POST_APPROVAL_FAILED",
+        failureMessage: "The follow-up could not finish after publication.",
+        failureMetadata: { request_id: input.requestId },
+      });
+      outcome = "failed";
+      await persistUsage(prepared, deps, "failed", state.historySnapshotUsage);
+      return;
+    }
+    if (!settled && error instanceof LedgerChanged) {
+      logChatRequest(input, "warn", "chat.ledger.changed", {
+        workspace_id: workspace.id, conversation_id: contextId, agent_run_id: run.id,
+      });
+      await deps.markRunFailed({
+        runId: run.id, failureCode: "REPO_AUTH_FAILED", failureMessage: "Ledger selection changed",
+        failureMetadata: { request_id: input.requestId },
+      });
+      outcome = "failed";
+      await persistUsage(prepared, deps, "failed", null);
+      yield ledgerChangedEvent(input.requestId);
+      return;
+    }
     logChatRequest(input, "error", settled ? "chat.terminal_delivery.failed" : "chat.dispatch.failed", {
       workspace_id: workspace.id,
       conversation_id: contextId,
@@ -280,7 +439,7 @@ export async function* streamChatRequest(prepared: PreparedChatRequest, deps: Ch
       request_id: input.requestId,
     };
     const notice = await deps.appendConversationMessage({
-      conversationId: contextId,
+      conversationId: contextId, authorRunId: run.id,
       role: "assistant",
       blocks: [noticeBlock(errorChunk.content, "error")],
       content: errorChunk.content,
@@ -318,7 +477,7 @@ export async function* streamChatRequest(prepared: PreparedChatRequest, deps: Ch
       if (outcome === "incomplete") {
         await deps.markRunFailed({
           runId: run.id,
-          failureCode: "SRV_STREAM_INTERRUPTED",
+          failureCode: prepared.resumeAfterPublication ? "POST_APPROVAL_PAUSED" : "SRV_STREAM_INTERRUPTED",
           failureMessage: "Request interrupted before completion",
           failureMetadata: { request_id: input.requestId },
         });

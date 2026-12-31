@@ -1,254 +1,186 @@
+/** Offline discovery against the actual MCP SDK. No application DB or remote service. */
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { createMcpHandler } from "@modelcontextprotocol/server";
 import { guideChangeSchema, projectGuide } from "../src/services/ledger-guide-contract.js";
-import {
-  approvalRequiredResult,
-  McpRuntimeError,
-  parsePreparedRuntimeProposal,
-  parseRuntimeResponse,
-  prepareChangeSetInputSchema,
-} from "../src/services/mcp-gateway.js";
+import { catalog, maxOperations, projectLedgerRead, readOperations, toolSchema } from "../src/services/ledger-tool-contract.js";
 
-const canonicalTransaction = {
-  kind: "create_transaction" as const,
-  transaction: {
-    date: "2026-09-14",
-    flag: "*" as const,
-    narration: "Lunch",
-    postings: [
-      { account: "Expenses:Food:Dining", units: { number: "12.50", currency: "CNY" } },
-      { account: "Assets:Cash", units: { number: "-12.50", currency: "CNY" } },
-    ],
-    tags: [],
-    links: [],
-  },
-};
+Object.assign(process.env, {
+  NODE_ENV: "test", BEANPILOT_STANDALONE: "0", BEANPILOT_DEMO: "0",
+  FRONTEND_URL: "https://app.example.test", BETTER_AUTH_URL: "https://app.example.test",
+  // SDK discovery calls the server directly. Skip the OAuth plugin's database seed.
+  MCP_ENABLED: "false", SITE_URL: "", MCP_PUBLIC_BASE_URL: "", BETTER_AUTH_TRUSTED_ORIGINS: "",
+  BETTER_AUTH_SECRET: randomBytes(32).toString("hex"),
+  MCP_PROPOSAL_ENCRYPTION_KEY: randomBytes(32).toString("base64"),
+  LEDGER_RUNTIME_SECRET: randomBytes(32).toString("hex"),
+});
+const {
+  approvalRequiredResult, createLedgerMcpServer, McpRuntimeError,
+  parsePreparedRuntimeProposal, parseRuntimeResponse,
+} = await import("../src/services/mcp-gateway.js");
 
-function rejected(value: unknown) {
-  const result = prepareChangeSetInputSchema.safeParse(value);
-  assert.equal(result.success, false, "input should be rejected locally");
-  return result.error.issues;
+async function discover(scopes: string[], managed = true) {
+  const handler = createMcpHandler(() => createLedgerMcpServer(scopes, undefined, managed), {
+    legacy: "stateless", responseMode: "json",
+  });
+  const result = await handler.fetch(new Request("https://example.test/mcp", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json", accept: "application/json, text/event-stream",
+      "mcp-protocol-version": "2025-11-25",
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+  }));
+  assert.equal(result.status, 200);
+  const body = await result.text();
+  const data = body.startsWith("{") ? body : body.split("\n").find(line => line.startsWith("data: "))?.slice(6);
+  assert(data);
+  const payload = JSON.parse(data);
+  if (!scopes.length && payload.error?.code === -32601) return [];
+  assert(!payload.error, JSON.stringify(payload.error));
+  return payload.result.tools as Array<{ name: string; inputSchema: unknown; description: string }>;
 }
 
-const legacy = rejected({
-  operations: [{ op: "add_transaction", date: "2026-09-14", postings: [] }],
-});
-assert.match(legacy[0]?.message ?? "", /INVALID_ARGUMENTS/);
-assert.match(legacy[0]?.message ?? "", /kind=create_transaction/);
-assert.match(legacy[0]?.message ?? "", /nested transaction, postings, and units/);
-assert.match(legacy[0]?.message ?? "", /Do not retry the unchanged payload/);
+assert.deepEqual(await discover([]), []);
+const read = await discover(["ledger:read"]);
+assert.deepEqual(read.map(t => t.name).sort(), [...readOperations].sort());
+const native = await discover(["ledger:read", "ledger:propose"], false);
+assert.deepEqual(native.map(t => t.name).sort(), [
+  ...readOperations.filter(name => name !== "ledger_simulate"), "proposal_get", "operation_get",
+].sort());
+const listed = await discover(["ledger:read", "ledger:propose"]);
+assert.deepEqual(listed.map(t => t.name).sort(), [...Object.keys(catalog), "proposal_get", "operation_get"].sort());
+for (const [name, definition] of Object.entries(catalog)) {
+  const tool = listed.find(t => t.name === name);
+  assert(tool, name);
+  assert.deepEqual(tool.inputSchema, definition.inputSchema, name);
+  assert.equal(tool.description, definition.description, name);
+}
+assert(!listed.some(t => /apply|commit|publish|_report$/.test(t.name)));
 
-const missingKind = rejected({ operations: [{ transaction: canonicalTransaction.transaction }] });
-assert.deepEqual(missingKind[0]?.path, ["operations", 0, "kind"]);
-assert.match(missingKind[0]?.message ?? "", /canonical operation kind is required/);
+const head = "b".repeat(40);
+const ref = "dir1_" + "b".repeat(64);
+const revision = "sha256:" + "a".repeat(64);
+const directive = '2026-09-14 * "Shares"\n  Assets:Shares  1.01 FOO {188.79365 EUR, 2026-10-06, "lot-1"}\n  Assets:Cash';
+const insert = { op: "insert", directive };
+const remove = { op: "delete", ref, revision, reason: "Duplicate" };
+const replace = { ...remove, op: "replace", directive };
+const valid = { operations: [insert, remove, replace], expected_head_sha: head };
+const validate = toolSchema("prepare_change_set")["~standard"].validate;
+const accepted = await validate(valid);
+assert(!accepted.issues);
+assert.deepEqual(accepted.value, valid);
+assert.deepEqual((await validate({ ...valid, operations: Array(maxOperations).fill(insert) })).issues, undefined);
+for (const args of [
+  {}, { operations: [insert] }, { ...valid, expected_head_sha: "HEAD" },
+  { ...valid, commit_message: "arbitrary" }, { ...valid, unsafe: "private-marker" },
+  { ...valid, operations: [] }, { ...valid, operations: Array(maxOperations + 1).fill(insert) },
+  ...[
+    { ...insert, path: "/etc/passwd" }, { ...insert, directive: "" }, { op: "delete", ref, revision },
+    { ...remove, revision: "x" }, { ...remove, directive }, { ...replace, reason: "\n" },
+    { ...insert, approved: true }, { ...remove, reason: "" }, { ...replace, ref: "wrong" },
+    { kind: "balance_update" }, { kind: "create_transaction", transaction: {} },
+  ].map(operation => ({ ...valid, operations: [operation] })),
+]) {
+  const error = await validate(args);
+  assert(error.issues?.length, "Unknown or invalid edit accepted");
+  assert(!JSON.stringify(error.issues).includes("private-marker"));
+}
 
-const malformedTransaction = rejected({
-  operations: [{ kind: "create_transaction", transaction: { postings: [] } }],
-});
-assert(malformedTransaction.some((issue) => issue.path.join(".") === "operations.0.transaction.date"));
-assert(malformedTransaction.some((issue) => issue.path.join(".") === "operations.0.transaction.postings"));
+for (const [name, args] of [
+  ["ledger_query", { bql: "SELECT date, account" }],
+  ["ledger_simulate", { ...valid, bql: "SELECT date" }],
+  ["ledger_accounts", { query: "sample", limit: 100 }],
+  ["ledger_directives", { date_from: "2026-06-01", kind: "event" }],
+  ["ledger_get_directive", { ref }],
+  ["ledger_inventory", { account: "Assets:Cash", before: "2026-01-01" }],
+  ["ledger_status", { include_guide: true }],
+] as const) {
+  const schema = toolSchema(name)["~standard"];
+  const result = await schema.validate(args);
+  assert(!result.issues);
+  assert.deepEqual(result.value, args);
+  assert((await schema.validate({ ...args, owner: "private" })).issues);
+}
 
-const malformedUnits = rejected({
-  operations: [{
-    ...canonicalTransaction,
-    transaction: {
-      ...canonicalTransaction.transaction,
-      postings: [
-        { account: "Expenses:Food:Dining", units: { number: 12.5, currency: "CNY" } },
-        canonicalTransaction.transaction.postings[1],
-      ],
-    },
+const snapshot = { status: "ok", head_sha: head, branch: "main" };
+const accounts = {
+  ...snapshot, as_of: "2026-07-01", offset: 0, count: 1, total: 1, truncated: false,
+  rows: [{
+    account_name: "Money:Future", match_basis: "prefix", status: "not_yet_open", open_date: "2026-08-01",
+    close_date: null, has_postings: false, declared_currencies: [], display_name: null, within_conversation_scope: true,
   }],
-});
-assert(malformedUnits.some((issue) => issue.path.join(".") === "operations.0.transaction.postings.0.units.number"));
-const unitsIssue = malformedUnits.find((issue) => issue.path.join(".") === "operations.0.transaction.postings.0.units.number");
-assert.match(unitsIssue?.message ?? "", /INVALID_ARGUMENTS/);
-assert.match(unitsIssue?.message ?? "", /Do not retry the unchanged payload/);
-
-const unsupported = rejected({ operations: [{ kind: "rename_account" }] });
-assert.deepEqual(unsupported[0]?.path, ["operations", 0, "kind"]);
-assert.match(unsupported[0]?.message ?? "", /UNSUPPORTED_CHANGE/);
-
-assert.equal(prepareChangeSetInputSchema.safeParse({ operations: [canonicalTransaction] }).success, true);
-
-function operationWithCost(kind: "create_transaction" | "update_transaction", cost: unknown) {
-  return {
-    kind,
-    ...(kind === "update_transaction" ? {
-      transaction_ref: "txn_v1_synthetic",
-      revision_fingerprint: `sha256:${"1".repeat(64)}`,
-    } : {}),
-    transaction: {
-      ...canonicalTransaction.transaction,
-      postings: [
-        { account: "Assets:Test:Shares", units: { number: "1.20820", currency: "TESTSHARE" }, cost },
-        canonicalTransaction.transaction.postings[1],
-      ],
-    },
-  };
-}
-
-for (const kind of ["create_transaction", "update_transaction"] as const) {
-  for (const cost of [
-    { number: "188.7936500", currency: "EUR" },
-    { number: "0.00000", currency: "EUR" },
-    { number: "+188.79365", currency: "EUR", date: "2026-10-06" },
-  ]) {
-    const parsed = prepareChangeSetInputSchema.parse({ operations: [operationWithCost(kind, cost)] });
-    const operation = parsed.operations[0];
-    assert(operation && (operation.kind === "create_transaction" || operation.kind === "update_transaction"));
-    assert.deepEqual(operation.transaction.postings[0]?.cost, cost);
-    assert.equal(operation.transaction.postings[0]?.units.number, "1.20820");
-  }
-  const invalidCosts: Array<[unknown, string]> = [
-    [null, "cost"],
-    [{}, "cost.number"],
-    [{ number: 188.79365, currency: "EUR" }, "cost.number"],
-    [{ number: "-1", currency: "EUR" }, "cost.number"],
-    [{ number: "NaN", currency: "EUR" }, "cost.number"],
-    [{ number: "1e2", currency: "EUR" }, "cost.number"],
-    [{ number: "١", currency: "EUR" }, "cost.number"],
-    [{ number: "1\n2020-01-01 open Assets:Injected", currency: "EUR" }, "cost.number"],
-    [{ number: "1" }, "cost.currency"],
-    [{ number: "1", currency: "EUR}" }, "cost.currency"],
-    [{ number: "1", currency: "EUR", date: "2026-02-30" }, "cost.date"],
-    [{ number: "1", currency: "EUR", date: null }, "cost.date"],
-    [{ number: "1", currency: "EUR", date: "2026-1-01" }, "cost.date"],
-    [{ number: "1", currency: "EUR", total: "100" }, "cost"],
-    [{ number: "1", currency: "EUR", label: "lot" }, "cost"],
-  ];
-  for (const [cost, suffix] of invalidCosts) {
-    const issues = rejected({ operations: [operationWithCost(kind, cost)] });
-    assert(issues.some((issue) => issue.path.join(".") === `operations.0.transaction.postings.0.${suffix}`));
-    assert(issues.every((issue) => !issue.message.includes("Injected")));
-  }
-}
-
-const detailWithCost = {
-  status: "ok",
-  result: { transaction: { postings: [{
-    account: "Assets:Test:Shares",
-    cost: "legacy cost representation",
-    cost_basis: { number: "188.7936500", currency: "EUR", date: "2026-10-06", label: "lot-A" },
-  }] } },
 };
-assert.deepEqual(
-  await parseRuntimeResponse(new Response(JSON.stringify(detailWithCost))), detailWithCost,
-);
-
-const structuredError = new Response(JSON.stringify({
-  status: "error",
-  error: {
-    code: "INVALID_ARGUMENTS",
-    message: "units.number must be a decimal string",
-    retryable: false,
-    details: {
-      path: "operations[0].transaction.postings[1].units.number",
-      remediation: "Provide units.number as a decimal string.",
-      provider_output: "secret-provider-payload",
-    },
-  },
-}), { status: 400, headers: { "content-type": "application/json" } });
-await assert.rejects(
-  parseRuntimeResponse(structuredError),
-  (error: unknown) => {
-    assert(error instanceof McpRuntimeError);
-    assert.equal(error.payload.error.code, "INVALID_ARGUMENTS");
-    assert.equal(error.payload.error.details?.path, "operations[0].transaction.postings[1].units.number");
-    assert.equal(error.payload.error.remediation, "Provide units.number as a decimal string.");
-    assert.equal(error.payload.error.details?.provider_output, undefined);
-    assert.doesNotMatch(error.message, /secret-provider-payload/);
-    return true;
-  },
-);
-
-await assert.rejects(
-  parseRuntimeResponse(new Response("provider-secret-output", { status: 502 })),
-  (error: unknown) => {
-    assert(error instanceof McpRuntimeError);
-    assert.equal(error.payload.error.code, "RUNTIME_INVALID_RESPONSE");
-    assert.doesNotMatch(error.message, /provider-secret-output/);
-    return true;
-  },
-);
-
-await assert.rejects(
-  parseRuntimeResponse(new Response(JSON.stringify({
-    status: "error",
-    error: {
-      code: "INVALID_ARGUMENTS",
-      message: "Authorization bearer leaked-value",
-      details: {
-        path: "/private/repository/data/main.beancount",
-        remediation: "Use token secret-value and Assets:Private:Account",
-      },
-    },
-  }), { status: 400 })),
-  (error: unknown) => {
-    assert(error instanceof McpRuntimeError);
-    assert.equal(error.payload.error.message, "Ledger runtime returned a sanitized error");
-    assert.equal(error.payload.error.details, undefined);
-    assert.doesNotMatch(error.message, /leaked-value|secret-value|Assets:Private/);
-    return true;
-  },
-);
-
-const validRuntime = await parseRuntimeResponse(new Response(JSON.stringify({
-  status: "approval_required",
-  action: {
-    status: "PENDING_ACTION",
-    pending_action_id: `pa_${"1".repeat(16)}`,
-    action_type: "change_set",
-    schema_version: 2,
-    execution_spec: {
-      mutation_plan: {
-        version: 3,
-        operations: [{ operation: "append", target_file: "data/agent_inc/main.beancount" }],
-        commit_message: "Record lunch",
-        remediation: "Correct the change set.",
-        preconditions: [{ path: "data/agent_inc/main.beancount", digest: null }],
-        semantic_facts: [],
-      },
-      runtime_binding: {
-        owner: "user_1",
-        branch: "main",
-        ledger: { entry_path: "data/main.beancount", sidecar_main_path: null, sidecar_write_dir: "data/agent_inc" },
-        base_head_sha: "a".repeat(40),
-      },
-    },
-    display: { kind: "change_set_preview" },
-    validation: { status: "validated" },
-    policy: { version: "pending-action-v1", requires_approval: true },
-    expires_at: "2026-09-14T12:00:00+00:00",
-    idempotency_key: "b".repeat(64),
-    continue_after_approval: false,
-    continuation_reason: "",
-    next_intent_summary: "",
-    digest: "c".repeat(64),
-    signature: `sha256:${"c".repeat(64)}`,
-    message: "Prepared action is awaiting explicit user approval.",
-  },
-  review: {
-    title: "Review ledger change set",
-    owner: "user_1",
-    branch: "main",
-    base_head_sha: "a".repeat(40),
-    operations: [{ kind: "transaction_preview" }],
-    validation: { status: "validated" },
-    target_files: ["data/agent_inc/main.beancount"],
-  },
-  base_head_sha: "a".repeat(40),
-}), { status: 200, headers: { "content-type": "application/json" } }));
-assert.equal(validRuntime.status, "approval_required");
-assert.equal(validRuntime.base_head_sha, "a".repeat(40));
-assert.equal(parsePreparedRuntimeProposal(validRuntime).baseHeadSha, "a".repeat(40));
-
-assert.throws(
-  () => parsePreparedRuntimeProposal({ status: "approval_required", action: {}, review: {}, base_head_sha: "x" }),
-  (error: unknown) => error instanceof McpRuntimeError && error.payload.error.code === "RUNTIME_INVALID_RESPONSE",
-);
-
+assert.deepEqual(projectLedgerRead("ledger_accounts", accounts, "main", { as_of: accounts.as_of }), accounts);
+assert.equal(projectLedgerRead("ledger_accounts", accounts, "main", { as_of: "2026-07-02" }), null);
+assert.equal(projectLedgerRead("ledger_accounts", { ...accounts, as_of: "2026-02-29" }, "main", {}), null);
+const query = { ...snapshot, count: 1, rows: [{ arbitrary: "1.23000000000" }] };
+const injected = { action: { private: "canary" }, binding: {}, internal: 42, diagnostics: "hidden" };
+assert.deepEqual(projectLedgerRead("ledger_query", { ...query, ...injected }, "main", {}), query);
+for (const result of [{ ...query, count: 0 }, { ...query, branch: "other" },
+  { ...query, rows: [injected] }, { ...query, error: "secret" }, { ...query, status: "approval_required" }]) {
+  assert.equal(projectLedgerRead("ledger_query", result, "main", {}), null);
+}
+assert.equal(projectLedgerRead("ledger_query", query, "main", { expected_head_sha: "0".repeat(40) }), null);
+const page = { rows: [], total: 0, truncated: false };
+const review = {
+  title: "Test", owner: "user", branch: "main", base_head_sha: head, diff: "diff",
+  operations: [{ kind: "transaction", type: "insert", summary: "Insert", diff: directive }],
+  target_files: ["data/agent_inc/2026-01.beancount"],
+  validation: { status: "validated", operation_count: 1, historical_edit_count: 0, transaction_count: 1,
+    assertion_count: 0, account_closure_count: 0, error_count: 0 },
+  impact: { assertions: page, positions: page, padding: page },
+};
+const action = {
+  action_type: "change_set", schema_version: 1, digest: "fixture", signature: "fixture",
+  expires_at: new Date(Date.now() + 60_000).toISOString(),
+  execution_spec: { mutation_plan: { operations: [insert], preconditions: [{}], output_digest: "0".repeat(64) },
+    runtime_binding: {} },
+  display: { kind: "change_set_preview", review },
+};
+const preview = { ...snapshot, status: "approval_required", review, action, base_head_sha: head };
+const args = { operations: [insert], expected_head_sha: head };
+assert.equal(parsePreparedRuntimeProposal(preview, args).baseHeadSha, head);
+for (const other of [{ ...args, expected_head_sha: "a".repeat(40) }, { ...args, operations: [remove] },
+  { ...args, operations: [{ ...insert, directive: "other" }] }, { ...args, operations: [insert, insert] }]) {
+  assert.throws(() => parsePreparedRuntimeProposal(preview, other), McpRuntimeError);
+}
+const old = directive + "\n";
+const fingerprint = "sha256:" + createHash("sha256").update(old).digest("hex");
+const historical = {
+  ...review,
+  validation: { ...review.validation, historical_edit_count: 1 },
+  operations: [{
+    type: "delete", kind: "transaction", summary: "Delete", risk: "high", diff: old, old_directive: old,
+    source_path: review.target_files[0], source_start_line: 1, ref, revision: fingerprint, review_reason: remove.reason,
+  }],
+};
+const removal = { ...preview, review: historical,
+  action: { ...action, display: { ...action.display, review: historical } } };
+const correct = { ...remove, revision: fingerprint };
+assert.equal(parsePreparedRuntimeProposal(removal, { ...args, operations: [correct] }).baseHeadSha, head);
+for (const other of [remove, { ...correct, ref: "dir1_" + "0".repeat(64) }, { ...correct, reason: "other" }]) {
+  assert.throws(() => parsePreparedRuntimeProposal(removal, { ...args, operations: [other] }), McpRuntimeError);
+}
+for (const invalid of [{}, { ...preview, review: { ...review, diff: "forged" } }, { ...preview, action: {} },
+  { ...preview, base_head_sha: "a".repeat(40) }, { ...preview, status: "ok" }]) {
+  assert.throws(() => parsePreparedRuntimeProposal(invalid, args), McpRuntimeError);
+}
+const response = Response.json({ status: "error", error: { code: "INVALID_DIRECTIVE", message: "private",
+  details: { operation_index: 127, private: "secret", path: "arguments.oops" } } }, { status: 400 });
+await assert.rejects(parseRuntimeResponse(response), (error: unknown) => {
+  assert(error instanceof McpRuntimeError);
+  assert.deepEqual(error.payload.error.details, { operation_index: 127, path: "operations[127]" });
+  assert(!/private|secret|oops/.test(String(error)));
+  return true;
+});
+for (const reply of [new Response("private", { status: 502 }), Response.json({ status: "error", error: { code: "SENSITIVE" } })]) {
+  await assert.rejects(parseRuntimeResponse(reply), (error: unknown) => error instanceof McpRuntimeError
+    && error.payload.error.code === "RUNTIME_INVALID_RESPONSE" && !/private|SENSITIVE/.test(String(error)));
+}
 const approval = approvalRequiredResult({ id: "proposal_1" }, "https://app.example/approve/proposal_1");
-const approvalPayload = JSON.parse(approval.content[0]?.text ?? "null") as Record<string, unknown>;
+const approvalPayload = JSON.parse(approval.content[0]?.text ?? "null");
 assert.equal(approvalPayload.status, "approval_required");
 assert.equal(approvalPayload.approval_url, "https://app.example/approve/proposal_1");
 
@@ -261,13 +193,39 @@ assert.deepEqual(projectGuide({ ...marked, state: "absent" }, true), { version: 
 for (const text of [undefined, "x".repeat(8193), "油".repeat(3000), "x\0y"]) {
   assert.throws(() => projectGuide({ ...marked, text }, true));
 }
-const expected_head_sha = "b".repeat(40);
-const edit = { action: "replace", before: "a", after: "b", expected_head_sha };
+const edit = { action: "replace", before: "a", after: "b", expected_head_sha: head };
 assert(guideChangeSchema.safeParse(edit).success);
 for (const invalid of [{ ...edit, before: undefined }, { ...edit, action: "clear" }, { ...edit, path: "other" },
   { ...edit, expected_head_sha: "HEAD" }, { ...edit, after: "x\ny" }, { ...edit, after: "x".repeat(501) }]) {
   assert(!guideChangeSchema.safeParse(invalid).success);
 }
-assert(prepareChangeSetInputSchema.safeParse({ operations: [canonicalTransaction], expected_head_sha }).success);
-assert(!prepareChangeSetInputSchema.safeParse({ operations: [canonicalTransaction], expected_head_sha: "HEAD" }).success);
-console.log("MCP gateway contract verification passed");
+const { publicationResult } = await import("../src/services/ledger-publication.js");
+const receipt = { status: "published", commit_sha: "e".repeat(40), branch: "main", operation_id: "one" };
+const published = (body: unknown, status = 200) =>
+  publicationResult({ status, ok: status >= 200 && status < 300 }, body, "one", "main", head);
+const failure = (code: string) => ({ status: "error", error: { code } });
+assert.deepEqual(published({ status: "ok", receipt: { ...receipt, changed_paths: ["private"] } }),
+  { outcome: "succeeded", receipt });
+for (const body of [
+  null, { status: "ok" }, { status: "ok", receipt: {} },
+  { status: "ok", receipt, error: { code: "REPO_AUTH_FAILED" } },
+  { status: "ok", receipt, publication_outcome: "not_published" },
+  { status: "ok", receipt, failure_code: "PUBLICATION_CONFLICT" },
+  { status: "ok", receipt: { ...receipt, failure_code: "LOCAL_COMMIT_FAILED" } },
+  { ...failure("LOCAL_COMMIT_FAILED"), publication_outcome: "published" },
+  { status: "ok", receipt: { ...receipt, branch: "other" } },
+  { status: "ok", receipt: { ...receipt, operation_id: "two" } },
+  { status: "ok", receipt: { ...receipt, commit_sha: head } },
+  { status: "ok", receipt: { ...receipt, commit_sha: "bad" } },
+  { ...failure("LOCAL_COMMIT_FAILED"), receipt },
+  failure("PUBLICATION_UNCONFIRMED"), failure("private"), { status: "APPLIED", result: receipt },
+]) {
+  assert.deepEqual(published(body), { outcome: "unknown" });
+}
+assert.deepEqual(published({ status: "ok", receipt }, 500), { outcome: "unknown" });
+assert.deepEqual(published(failure("LOCAL_COMMIT_FAILED"), 500), { outcome: "unknown" });
+assert.deepEqual(published(failure("LOCAL_COMMIT_FAILED"), 409), { outcome: "failed", code: "LOCAL_COMMIT_FAILED" });
+assert.deepEqual(published(failure("CONCURRENT_REVISION")), { outcome: "failed", code: "CONCURRENT_REVISION" });
+
+await import("./verify-balance-repair-guide.js");
+console.log("MCP discovery, schema parity, projections, repair guide access, browser-only approvals and verified receipts passed");

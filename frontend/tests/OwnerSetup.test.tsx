@@ -74,8 +74,9 @@ describe.each(['en', 'zh-CN'])('owner workspace in %s', language => {
     const workspace = renderToStaticMarkup(<App mode={{ mode: 'standalone', initialized: true }} />)
     expect(workspace).toContain('workspace-overview__heading')
     expect(workspace).toContain('href="/mcp"')
-    expect(workspace).toContain('id="mcp-connections"')
-    expect(workspace).not.toMatch(/GitHub|OAuth|playground|workspace-activity|app.betaBadge|邀请内测/)
+    expect(workspace).not.toContain('id="mcp-connections"')
+    expect(workspace).toContain('workspace-activity')
+    expect(workspace).not.toMatch(/GitHub|OAuth|playground|app.betaBadge|邀请内测/)
     for (const pathname of ['/approve/mcpp_123', '/mcp']) {
       location.pathname = pathname
       session.mockReturnValue({ data: null, isPending: false })
@@ -84,7 +85,7 @@ describe.each(['en', 'zh-CN'])('owner workspace in %s', language => {
       expect(signin).not.toMatch(/forgot-password|request-invite|GitHub|landing\//)
       session.mockReturnValue({ data: { user: { id: 'owner' } }, isPending: false })
       const page = renderToStaticMarkup(<App mode={{ mode: 'standalone', initialized: true }} />)
-      expect(page).toContain(pathname === '/mcp' ? 'mcp-management--detailed' : 'mcp-review__content')
+      expect(page).toContain(pathname === '/mcp' ? 'id="mcp-connections"' : 'mcp-review__content')
       expect(page).not.toMatch(/GitHub|OAuth|playground|workspace-activity/)
       if (pathname.startsWith('/approve/')) {
         expect(page).toEqual(renderToStaticMarkup(<App mode={{ mode: 'hosted' }} />))

@@ -2,9 +2,10 @@ import { createHash } from "node:crypto";
 import type { FastifyBaseLogger } from "fastify";
 import {
   ensureConversationForWorkspace,
-  findConversationByMessageSourceForWorkspace,
+  previousWalkthrough,
   Conversation,
 } from "../db/conversations.js";
+import { currentHostedLedger } from "../db/hosted-ledger.js";
 import {
   appendConversationMessage,
   noticeBlock,
@@ -14,6 +15,7 @@ import {
 import {
   AgentRunRecord,
   getActiveRun,
+  getRunByClientRequest,
   markRunFailed,
   markRunSucceeded,
   recordRunActivity,
@@ -59,23 +61,30 @@ export async function ensureOnboardingWelcomeConversation(input: {
   workspace: Workspace;
   requestId: string;
   setupKind: "existing_ledger" | "initialized_ledger";
+  selection?: ChatRequest["selection"];
   repositoryId: string;
+  bindingId: string;
   locale?: string | null;
 }): Promise<WelcomeConversation | null> {
-  // A background walkthrough has no explicit model selection or disclosure.
-  if (config.personalModels || config.standalone) return null;
-  const existing = await findConversationByMessageSourceForWorkspace(
-    input.workspace.id,
-    ONBOARDING_WELCOME_PROMPT_SOURCE,
-  );
-  if (existing) return welcomeSummary(existing);
-
+  // Only the explicit hosted walkthrough endpoint may use this fixed recipient.
+  if (config.personalModels || config.standalone || !config.llmApiKey) return null;
+  const ledger = await currentHostedLedger({ userId: input.userId, workspaceId: input.workspace.id });
+  if (!ledger || ledger.repositoryId !== input.repositoryId || ledger.bindingId !== input.bindingId) return null;
+  const previous = await previousWalkthrough(input.userId, input.workspace.id, ledger.bindingId,
+    onboardingWelcomeClientRequestId(input.workspace.id));
+  if (previous) return previous;
   const conversation = await ensureConversationForWorkspace({
-    id: onboardingWelcomeConversationId(input.workspace.id),
+    id: onboardingWelcomeConversationId(ledger.bindingId),
+    expectedBindingId: ledger.bindingId,
     userId: input.userId,
     workspaceId: input.workspace.id,
     name: ONBOARDING_WELCOME_NAME,
   });
+  if (!conversation) return null;
+  const existing = await getRunByClientRequest({
+    conversationId: conversation.id, clientRequestId: onboardingWelcomeClientRequestId(input.workspace.id),
+  });
+  if (existing) return welcomeSummary(conversation);
 
   const started = await startOnboardingWelcomeRun({
     ...input,
@@ -177,6 +186,7 @@ async function runOnboardingWelcomeAgent(input: {
   workspace: Workspace;
   requestId: string;
   setupKind: "existing_ledger" | "initialized_ledger";
+  selection?: ChatRequest["selection"];
   conversation: Conversation;
   run: AgentRunRecord;
   pendingActions: PendingActionSummary[];
@@ -226,11 +236,13 @@ async function runOnboardingWelcomeAgent(input: {
     },
     messages: [],
     ledger: {
+      management_id: null,
       entry_path: ledger.entry_path,
       sidecar_main_path: ledger.sidecar_main_path,
       sidecar_write_dir: ledger.sidecar_write_dir,
     },
     model: config.llmModel,
+    selection: input.selection,
   };
 
   logOperationalEvent(input.logger, "info", "onboarding.welcome.dispatch.start", {
@@ -401,10 +413,8 @@ function onboardingWelcomeClientRequestId(workspaceId: string): string {
   return `onboarding-welcome-${workspaceId}`;
 }
 
-function onboardingWelcomeConversationId(workspaceId: string): string {
-  return createHash("md5")
-    .update(`${workspaceId}:onboarding-welcome`)
-    .digest("hex");
+function onboardingWelcomeConversationId(bindingId: string): string {
+  return createHash("sha256").update(`${bindingId}:onboarding-welcome`).digest("hex").slice(0, 32);
 }
 
 function welcomeSummary(conversation: Conversation): WelcomeConversation {

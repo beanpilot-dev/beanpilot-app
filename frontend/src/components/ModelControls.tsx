@@ -1,4 +1,4 @@
-import { ChevronDown, Cloud, KeyRound, Settings2, ShieldCheck } from 'lucide-react'
+import { ChevronRight, Cloud, KeyRound, Settings2, ShieldCheck } from 'lucide-react'
 import { useState } from 'react'
 import { changeModel, type ModelChoice, type ModelSettings } from '../api/models'
 import { useModelMutation } from '../hooks/useModels'
@@ -74,16 +74,18 @@ export function ModelControls(props: Props) {
       <button type="button" className="model-link" onClick={onRefresh} disabled={busy}>{t('model.refresh')}</button>
       {onManage && <button type="button" className="model-link" onClick={onManage}>{t('model.settings')}</button>}
     </div>}
-    {settings ? <div className="model-card__row">
+    {settings ? <div className="model-controls__row">
       <button className="model-picker" type="button" data-model-action="pick" disabled={busy}
+        title={current ? current.model + ' · ' + sourceName(current) : t('model.pick')}
         aria-haspopup="dialog" onClick={() => setPanel({ view: 'pick' })}>
         <Icon size={15} aria-hidden="true" />
         <span>{current ? current.model + ' · ' + sourceName(current) : t('model.pick')}</span>
-        <ChevronDown size={14} aria-hidden="true" />
+        <ChevronRight size={14} aria-hidden="true" />
       </button>
       {current && <button type="button" className="model-link" data-model-action="scope"
         aria-haspopup="dialog" onClick={() => setPanel({ view: 'scope', choice: current })}>
-        <ShieldCheck size={15} aria-hidden="true" /> {current.domain} · {t('model.turnScope')}
+        <ShieldCheck size={15} aria-hidden="true" />
+        <span>{current.domain} · {t('chat.scope')}</span>
       </button>}
     </div> : !error && <span role="status">{t('app.loading')}</span>}
     {panel && settings && <ModelDialog {...props} settings={settings} panel={panel}

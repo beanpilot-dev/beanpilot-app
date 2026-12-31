@@ -2,7 +2,6 @@ import { chatPreview } from "./standalone-publication.js";
 import type { ChatUsageSummary } from "../db/usage-events.js";
 import { summarizePendingAction, type PendingActionSummary } from "../db/workflows.js";
 import {
-  buildProcessingState,
   extractPendingActionChunk,
   isApprovalRequiredChunk,
   isLegacyAgentErrorChunk,
@@ -11,6 +10,7 @@ import {
   normalizeProcessingStateChunk,
 } from "../routes/chat-sse.js";
 import type { AgentChunk } from "./agent.js";
+import type { ChatToolDetails } from "./chat-tool-details.js";
 import type {
   ChatApplicationEvent,
   ChatStreamDependencies,
@@ -21,6 +21,10 @@ import { logChatRequest } from "./chat-request-logging.js";
 import { guideChangeSchema, type GuideChange } from "./ledger-guide-contract.js";
 
 export interface ChatStreamState {
+  toolDetails?: ChatToolDetails;
+  lastActivitySequence?: number;
+  reviewWorkflowId?: string;
+  afterPublication?: "finished_on_publication" | "remaining_work";
   // undefined = no suggestion, null = a suggestion which must not be offered.
   guideDraft?: GuideChange | null;
   guideBlocked?: boolean;
@@ -29,7 +33,6 @@ export interface ChatStreamState {
   approvalReadyMs: number | null;
   snapshot: AgentChunk | null;
   fatalAgentChunk: ReturnType<typeof normalizeAgentErrorChunk> | null;
-  reviewProcessingStateSent: boolean;
   historySnapshotUsage: ChatUsageSummary | null;
   pendingActionSummaries: PendingActionSummary[];
 }
@@ -41,7 +44,6 @@ export function createChatStreamState(): ChatStreamState {
     approvalReadyMs: null,
     snapshot: null,
     fatalAgentChunk: null,
-    reviewProcessingStateSent: false,
     historySnapshotUsage: null,
     pendingActionSummaries: [],
   };
@@ -55,6 +57,11 @@ export async function* processChatChunk(
   deps: ChatStreamDependencies,
 ): AsyncGenerator<ChatApplicationEvent, boolean> {
   const { input, contextId, workspace, workflow, run } = prepared;
+  if (chunk.type === "tool_detail") {
+    const detail = !state.snapshot && state.toolDetails?.accept(chunk, Boolean(state.reviewWorkflowId), Boolean(state.guideDraft));
+    if (detail) yield { ...detail, content: "", is_task_complete: false, require_user_input: false };
+    return false;
+  }
   if (state.snapshot && chunk.type !== "history_snapshot" && chunk.type !== "fatal") {
     throw new Error("Unexpected event after agent snapshot");
   }
@@ -64,11 +71,10 @@ export async function* processChatChunk(
         processingState.state === "waiting_for_review" || processingState.require_user_input) {
       state.guideBlocked = true;
     }
-    if (processingState) {
+    // A provider can announce the tool call before sending the final reply.
+    // Only the terminal read can authorize browser review controls.
+    if (processingState && processingState.state !== "waiting_for_review" && !processingState.require_user_input) {
       yield processingState;
-      if (processingState.state === "waiting_for_review") {
-        state.reviewProcessingStateSent = true;
-      }
     }
     return false;
   }
@@ -82,8 +88,16 @@ export async function* processChatChunk(
       });
       return false;
     }
+    if (state.toolDetails) {
+      // Replayed frames cannot reassign an already observed sequence or
+      // collide with the unique activity key in hosted history.
+      if ((chunk.run_id !== undefined && chunk.run_id !== run.id)
+        || activity.record.sequence <= (state.lastActivitySequence ?? 0)) return false;
+      state.lastActivitySequence = activity.record.sequence;
+    }
     await deps.recordRunActivity(activity.record);
     if (activity.forward) {
+      state.toolDetails?.observe(chunk);
       yield activity.forward as unknown as Record<string, unknown>;
     }
     return false;
@@ -101,9 +115,14 @@ export async function* processChatChunk(
   const pendingAction = extractPendingActionChunk(chunk);
   if (pendingAction) {
     const binding = prepared.selection?.binding;
-    const preview = binding && chatPreview(pendingAction.opaquePayload, binding, input.userId);
+    const preview = binding && chatPreview(pendingAction.opaquePayload, binding, input.userId, prepared.ledger.management_id);
     const created = await deps.createPendingAction({
       standaloneDigest: preview?.digest,
+      reviewTarget: {
+        owner: input.userId, managementId: prepared.ledger.management_id ?? null,
+        branch: binding?.branch ?? prepared.repo.branch ?? "",
+        ...(binding ? { deployment: binding } : { hosted: { ledger: prepared.ledger, url: prepared.repo.url } }),
+      },
       workflowId: workflow.id,
       conversationId: contextId,
       workspaceId: workspace.id,
@@ -120,29 +139,17 @@ export async function* processChatChunk(
     // The host has persisted a reviewable action, even if delivery is cancelled.
     state.approvalReadyMs ??= Math.floor(performance.now() - state.startedAt);
     state.pendingActionSummaries.push(summarizePendingAction(created.action));
-    if (!state.reviewProcessingStateSent) {
-      yield buildProcessingState({
-        runId: run.id,
-        state: "waiting_for_review",
-        ledgerMutationState: "waiting_for_review",
-        requiresUserAction: true,
-        requireUserInput: true,
-        detail: (
-          "bean-check passed. Confirming will commit and push the reviewed ledger change."
-        ),
-      });
-      state.reviewProcessingStateSent = true;
+    if (chunk.type === "approval_required" && !created.reused && created.action.action_type === "change_set"
+      && created.action.workflow_id === workflow.id && created.action.creating_run_id === run.id
+      && created.action.conversation_id === contextId && created.action.workspace_id === workspace.id) {
+      state.reviewWorkflowId = workflow.id;
     }
-    const activePendingAction = state.pendingActionSummaries.at(-1) ?? null;
-    yield {
-      type: "approval_required",
-      pending_action: activePendingAction,
-      active_pending_action: activePendingAction,
-      pending_actions: state.pendingActionSummaries,
-      is_task_complete: false,
-      require_user_input: true,
-      content: "",
-    };
+    // This is private chat control data. Never take it from a tool argument,
+    // display text, a legacy signed payload, or a browser confirmation.
+    state.afterPublication = chunk.type === "approval_required" && pendingAction.actionType === "change_set"
+      && !created.reused && state.pendingActionSummaries.length === 1
+      && (chunk.after_publication === "remaining_work" || chunk.after_publication === "finished_on_publication")
+      ? chunk.after_publication : undefined;
     logChatRequest(input, "info", "chat.pending_action.persisted", {
       workspace_id: workspace.id,
       conversation_id: contextId,
@@ -181,11 +188,13 @@ export async function* processChatChunk(
     state.fatalAgentChunk = normalized;
     yield normalized;
     return true;
-  } else {
-    if (!chunk.type && typeof chunk.content === "string" && chunk.content.trim()) {
+  } else if (!chunk.type && typeof chunk.content === "string") {
+    if (chunk.content.trim()) {
       state.firstTextMs ??= Math.floor(performance.now() - state.startedAt);
     }
-    yield chunk as Record<string, unknown>;
+    // Future private events and unknown fields must never ride a public delta.
+    yield { content: chunk.content, is_task_complete: chunk.is_task_complete === true,
+      require_user_input: chunk.require_user_input === true };
   }
   return false;
 }

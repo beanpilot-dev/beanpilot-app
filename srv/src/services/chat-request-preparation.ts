@@ -3,9 +3,11 @@ import type { AgentRunRecord } from "../db/agent-runs.js";
 import { textBlock } from "../db/conversation-messages.js";
 import { TEMP_CONVERSATION_NAME } from "../routes/chat-run.js";
 import { ChatAttachmentError, discardChatAttachments, readChatAttachments } from "./chat-attachments.js";
+import { ModelError } from "./personal-vault.js";
 import { logChatRequest } from "./chat-request-logging.js";
 import { modelTargetId, modelBindingId } from "./model-policy.js";
-import { guideConflict } from "./guide-context.js";
+import { bindingFingerprint, guideConflict } from "./guide-context.js";
+import { followupScope } from "./chat-followup-policy.js";
 import type {
   ChatApplicationEvent,
   ChatRequestApplicationInput,
@@ -29,15 +31,14 @@ export async function prepareChatRequest(input: ChatRequestApplicationInput, dep
     ? await deps.getConversation(contextId)
     : null;
   if (providedContextId) {
-    const ownsConversation = conversation
-      && (conversation.workspace_id
-        ? conversation.workspace_id === workspace.id
-        : conversation.user_id === input.userId);
+    const ownsConversation = conversation && conversation.user_id === input.userId
+      && conversation.workspace_id === workspace.id;
     if (!ownsConversation) {
       logChatRequest(input, "warn", "chat.conversation.not_found", { conversation_id: contextId });
       return preparationError(404, "Conversation not found", input.requestId);
     }
   } else {
+    if (input.resolveGuide) input = { ...input, guide: await input.resolveGuide(), resolveGuide: undefined };
     selection = await deps.chooseModel?.(input.userId, contextId, false, input.modelChoice);
     conversation = selection ? await deps.getConversation(contextId)
       : await deps.createConversation(input.userId, TEMP_CONVERSATION_NAME);
@@ -69,6 +70,9 @@ export async function prepareChatRequest(input: ChatRequestApplicationInput, dep
     return recoveredResult(contextId, activeRun, input, deps);
   }
 
+  // A retry can carry the initial model revision after the first send has
+  // pinned it. Recover the existing run before fetching any new ledger data.
+  if (input.resolveGuide) input = { ...input, guide: await input.resolveGuide(), resolveGuide: undefined };
   if (providedContextId) selection = await deps.chooseModel?.(input.userId, contextId, true, input.modelChoice);
   if (input.guide && (!selection || input.guide.recipient !== modelTargetId(selection)
     || input.guide.status.workspaceId !== workspace.id || conversation.account_whitelist?.length)) guideConflict();
@@ -76,11 +80,10 @@ export async function prepareChatRequest(input: ChatRequestApplicationInput, dep
     await discardChatAttachments(input.filePaths, config.uploadDir);
     return preparationError(400, "Attachments are disabled", input.requestId);
   }
-  const model = selection?.model ?? deps.model;
   let uploadedFiles: Awaited<ReturnType<typeof readChatAttachments>>;
   try {
     uploadedFiles = await readChatAttachments(input.filePaths ?? [], config.uploadDir, {
-      textOnly: selection?.source === "personal",
+      textOnly: selection?.source === "personal", deferConsumption: true,
     });
   } catch (error) {
     const reason = error instanceof ChatAttachmentError ? error.code : "INVALID_PATH";
@@ -97,61 +100,20 @@ export async function prepareChatRequest(input: ChatRequestApplicationInput, dep
     return preparationError(400, "Uploaded file could not be processed", input.requestId);
   }
 
-  const storage = await deps.resolveWorkspaceStorage(workspace, {
-    logger: input.logger,
-    requestId: input.requestId,
-    userId: input.userId,
-    conversationId: contextId,
-  });
-  if (!storage) {
-    logChatRequest(input, "warn", "chat.ledger_config.unavailable", {
-      workspace_id: workspace.id,
-      conversation_id: contextId,
-    });
-    return preparationError(400, "Workspace ledger setup is incomplete", input.requestId);
+  // The final binding check runs inside the transaction that accepts the
+  // message. A rejected request must still be able to use its original uploads.
+  let consume = true;
+  let accepted: Awaited<ReturnType<typeof acceptTurn>>;
+  try {
+    accepted = await acceptTurn({ input, contextId, conversation, workspace, selection }, deps);
+  } catch (error) {
+    if (error instanceof ModelError && (error.code === "model_conflict" || error.code === "model_guide_conflict")) consume = false;
+    throw error;
+  } finally {
+    if (consume) await discardChatAttachments(input.filePaths ?? [], config.uploadDir);
   }
-
-  if (input.guide) {
-    const { repositoryId, configRevision, branch } = input.guide.status;
-    if (storage.kind === "ephemeral" ||
-      (storage.kind === "github" && storage.repositoryId !== repositoryId) ||
-      (storage.kind === "standalone" && modelBindingId(storage.binding) !== modelBindingId({
-        source_id: repositoryId, config_version: configRevision, branch,
-      }))) guideConflict();
-  }
-  const promptVersion = "srv-context-assembly-v1";
-  const ledgerHead = { validated_head_sha: storage.ledger.validated_head_sha ?? null };
-  const assembledContext = await deps.assembleConversationContext({
-    conversationId: contextId,
-    ...await deps.loadContextWindow(contextId),
-    trigger: message,
-    model,
-    promptVersion,
-    ledgerHead,
-  });
-  const workflow = await deps.createWorkflow({
-    conversationId: contextId,
-    workspaceId: workspace.id,
-    protocolMode: "pending_action",
-    metadata: { request_id: input.requestId, source: "chat" },
-  });
-  const runStart = await deps.startAgentRunWithMessage({
-    conversationId: contextId,
-    workflowId: workflow.id,
-    message: {
-      role: "user",
-      blocks: [textBlock(message)],
-      content: message,
-      source: "user",
-    },
-    clientRequestId,
-    requestId: input.requestId,
-    model,
-    agentVersion: "srv-chat-dispatch",
-    promptVersion,
-    contextManifest: assembledContext.manifest,
-    selection,
-  });
+  if (accepted.kind === "result") return accepted;
+  const { storage, assembledContext, workflow, runStart } = accepted;
 
   if (runStart.reused) {
     logRunRecovery(input, workspace.id, contextId, runStart.run, "idempotent_reuse");
@@ -206,8 +168,78 @@ export async function prepareChatRequest(input: ChatRequestApplicationInput, dep
       run: runStart.run,
       ledger: storage.ledger,
       repo,
+      isLedgerCurrent: storage.kind !== "ephemeral" ? storage.isLedgerCurrent : undefined,
     },
   };
+}
+
+async function acceptTurn(
+  { input, contextId, conversation, workspace, selection }: Pick<PreparedChatRequest,
+    "input" | "contextId" | "conversation" | "workspace" | "selection">,
+  deps: ChatPreparationDependencies,
+) {
+  const { message } = input;
+  const clientRequestId = input.clientRequestId || null;
+  const model = selection?.model ?? deps.model;
+  const storage = await deps.resolveWorkspaceStorage(workspace, {
+    logger: input.logger,
+    requestId: input.requestId,
+    userId: input.userId,
+    conversationId: contextId,
+  });
+  if (!storage) {
+    logChatRequest(input, "warn", "chat.ledger_config.unavailable", {
+      workspace_id: workspace.id,
+      conversation_id: contextId,
+    });
+    return preparationError(400, "Workspace ledger setup is incomplete", input.requestId);
+  }
+
+  if (input.guide) {
+    const { repositoryId, configRevision, branch } = input.guide.status;
+    if (storage.kind === "ephemeral" ||
+      (storage.kind === "github" && storage.repositoryId !== repositoryId) ||
+      (storage.kind === "standalone" && modelBindingId(storage.binding) !== modelBindingId({
+        source_id: repositoryId, config_version: configRevision, branch,
+      }))) guideConflict();
+  }
+  const promptVersion = "srv-context-assembly-v1";
+  const ledgerHead = { validated_head_sha: storage.ledger.validated_head_sha ?? null };
+  const assembledContext = await deps.assembleConversationContext({
+    conversationId: contextId, ...await deps.loadContextWindow(contextId), trigger: message, model, promptVersion, ledgerHead,
+  });
+  // Only a selection checked by the actual private chat worker proves the
+  // original recipient. A separate capabilities lookup might hit another
+  // worker. Unbound legacy requests can still publish but pause any follow-up.
+  const policy = selection && input.asOf && storage.kind !== "ephemeral" ? {
+    as_of: input.asOf, recipient: { id: modelTargetId(selection), revision: selection.revision },
+    scope: followupScope(conversation, storage),
+    guide: input.guide ? bindingFingerprint(input.guide.status) : null,
+  } : null;
+  const workflow = await deps.createWorkflow({
+    conversationId: contextId,
+    workspaceId: workspace.id,
+    protocolMode: "pending_action",
+    metadata: { request_id: input.requestId, source: "chat", ...(policy ? { followup: policy } : {}) },
+  });
+  const runStart = await deps.startAgentRunWithMessage({
+    conversationId: contextId,
+    workflowId: workflow.id,
+    message: {
+      role: "user",
+      blocks: [textBlock(message)],
+      content: message,
+      source: "user",
+    },
+    clientRequestId,
+    requestId: input.requestId,
+    model,
+    agentVersion: "srv-chat-dispatch",
+    promptVersion,
+    contextManifest: assembledContext.manifest,
+    selection,
+  });
+  return { kind: "started" as const, storage, assembledContext, workflow, runStart };
 }
 
 async function recoveredResult(
@@ -216,14 +248,18 @@ async function recoveredResult(
   input: ChatRequestApplicationInput,
   deps: ChatPreparationDependencies,
 ): Promise<{ kind: "result"; result: ChatRequestApplicationResult }> {
-  const recoveredEvents = await deps.buildRunEvents({
-    contextId,
-    run,
-    requestId: input.requestId,
-    incrementalHistory: input.incrementalHistory,
-  });
   async function* events(): AsyncGenerator<ChatApplicationEvent> {
-    for (const event of recoveredEvents) yield event;
+    const recovered = await deps.buildRunEvents({
+      contextId,
+      run,
+      requestId: input.requestId,
+      incrementalHistory: input.incrementalHistory,
+    });
+    // A replay can start late or pause between status and a complete history.
+    for (const event of recovered) {
+      if ((await deps.getConversation(contextId))?.user_id !== input.userId) return;
+      yield event;
+    }
   }
   return { kind: "result", result: { kind: "stream", contextId, events: events() } };
 }

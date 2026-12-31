@@ -1,24 +1,26 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { streamChat } from '../src/api/chat'
+import { ChatPreflightError, streamChat } from '../src/api/chat'
 import { ModelError } from '../src/api/models'
-import type { ChatChunk, PendingActionResolutionResponse } from '../src/api/contracts/chat'
+import type { AgentRunSummary, ChatChunk, PendingActionResolutionResponse } from '../src/api/contracts/chat'
 import { confirmPendingAction, discardPendingAction } from '../src/api/pending-actions'
 import { useChat } from '../src/hooks/useChat'
 import { clearPendingRequest, loadMessages, saveMessages } from '../src/hooks/useChatCache'
 
 const hydrateFromServer = vi.hoisted(() => vi.fn().mockResolvedValue(undefined))
-vi.mock('../src/api/chat', () => ({ streamChat: vi.fn() }))
+vi.mock(import('../src/api/chat'), async original => ({ ...await original(), streamChat: vi.fn() }))
 vi.mock('../src/api/pending-actions', () => ({
   confirmPendingAction: vi.fn(),
   discardPendingAction: vi.fn(),
 }))
 vi.mock('../src/hooks/useChatHydration', () => ({
-  useChatHydration: () => ({ hydrateFromServer, invalidateHydration: vi.fn() }),
+  useChatHydration: () => ({ hydrateFromServer, invalidateHydration: vi.fn(), publications: [],
+    observePublications: vi.fn(), trackUnconfirmed: vi.fn() }),
 }))
 vi.mock('../src/hooks/useChatCache', () => ({
   loadMessages: vi.fn(),
   saveMessages: vi.fn(),
+  createStreamCache: () => saveMessages,
   savePendingRequest: vi.fn(),
   clearPendingRequest: vi.fn(),
 }))
@@ -35,7 +37,7 @@ function chatSession(canSend = true, options: Parameters<typeof useChat>[1] = {}
   return chat
 }
 
-const receipt: PendingActionResolutionResponse = {
+const receipt = {
   status: 'confirmed',
   messages: [{ role: 'assistant', content: 'Complete' }],
   continuation: { continue_after_approval: true, next_intent_summary: '  Next step  ' },
@@ -112,9 +114,26 @@ describe('chat session callbacks', () => {
     const guideClient = { csrf: 'csrf', binding: 'e'.repeat(64), choice: { id: 'selection', revision: 'initial' } }
     chatSession(true, { onGuideConflict, onRejected, guideClient }).sendMessage('remember')
     const [request] = vi.mocked(streamChat).mock.calls
-    request[7](new ModelError(code), false)
+    const error = new ModelError(code)
+    request[7](error, false)
     expect(onGuideConflict).toHaveBeenCalledOnce()
-    expect(onRejected).toHaveBeenCalledOnce()
+    expect(onRejected).toHaveBeenCalledExactlyOnceWith(error.message)
+    expect(streamChat).toHaveBeenCalledOnce()
+  })
+
+  it('restores a preflight refusal without blocking the current model or resending', () => {
+    vi.mocked(loadMessages).mockReturnValue([])
+    const onGuideConflict = vi.fn()
+    const onModelError = vi.fn()
+    const onRejected = vi.fn()
+    chatSession(true, { onGuideConflict, onModelError, onRejected, guideClient, modelChoice: guideClient.choice })
+      .sendMessage('remember')
+    const [request] = vi.mocked(streamChat).mock.calls
+    const error = new ChatPreflightError('REPO_UNREACHABLE')
+    request[7](error, false)
+    expect(onRejected).toHaveBeenCalledExactlyOnceWith(error.message)
+    expect(onGuideConflict).not.toHaveBeenCalled()
+    expect(onModelError).not.toHaveBeenCalled()
     expect(streamChat).toHaveBeenCalledOnce()
   })
 
@@ -158,14 +177,22 @@ describe('chat session callbacks', () => {
     })
   })
 
-  it('accepts the confirmation snapshot before starting one follow-up turn', async () => {
+  it('accepts a legacy confirmation snapshot without impersonating the user', async () => {
     vi.mocked(confirmPendingAction).mockResolvedValue(receipt)
     chatSession().commit()
-    await vi.waitFor(() => expect(streamChat).toHaveBeenCalledTimes(1))
-    expect(vi.mocked(streamChat).mock.calls[0].slice(0, 2)).toEqual(['Next step', 'conversation'])
-    expect(saveMessages).toHaveBeenCalledBefore(vi.mocked(streamChat))
+    await vi.waitFor(() => expect(saveMessages).toHaveBeenCalledOnce())
+    expect(streamChat).not.toHaveBeenCalled()
     expect(hydrateFromServer).not.toHaveBeenCalled()
-    vi.mocked(streamChat).mock.calls[0][6]()
+  })
+
+  it('follows a server-owned run through history even when sending chat is unavailable', async () => {
+    vi.mocked(confirmPendingAction).mockResolvedValue({
+      ...receipt, agent_runs: [{ id: 'follow-up', triggering_action_id: 'action', status: 'queued' } as AgentRunSummary],
+    })
+    chatSession(false).commit()
+    await vi.waitFor(() => expect(hydrateFromServer).toHaveBeenCalledExactlyOnceWith('conversation', { pollUntilMessageCount: 0 }))
+    expect(saveMessages).toHaveBeenCalledBefore(hydrateFromServer)
+    expect(streamChat).not.toHaveBeenCalled()
   })
 
   it('never continues on discard, even if the response has a continuation hint', async () => {

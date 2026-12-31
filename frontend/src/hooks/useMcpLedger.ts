@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { getStandaloneWorkspace } from '../api/app'
 import { getMcpLedger } from '../api/mcp'
 import { ApiResponseError } from '../api/http'
@@ -15,11 +15,21 @@ export function connectionMatches(ledger: McpLedger, connection: McpConnectionSu
   const binding = ledger.binding
   if (!binding || connection.status !== 'active') return false
   // Hosted connections can target a verified branch other than the repository default.
-  if (connection.repository_id) return connection.repository_id === binding.source_id
-  return connection.branch === binding.branch
-    && connection.binding?.source_id === binding.source_id
-    && connection.binding.branch === binding.branch
-    && connection.binding.config_version === binding.config_version
+  if (connection.binding?.source_id !== binding.source_id
+    || connection.binding.config_version !== binding.config_version
+    || connection.binding.branch !== connection.branch) return false
+  return connection.repository_id
+    ? connection.repository_id === binding.source_id
+    : connection.branch === binding.branch
+}
+
+export function connectionCapabilities(ledger: McpLedger, connection: McpConnectionSummary): McpCapabilities | undefined {
+  if (!connectionMatches(ledger, connection)) return
+  if (connection.branch === ledger.binding?.branch) return ledger.capabilities
+  return {
+    ...ledger.capabilities, scopes: ['ledger:read'],
+    tools: ledger.capabilities.tools.filter(name => name.startsWith('ledger_') && name !== 'ledger_simulate'),
+  }
 }
 
 export function canPropose(capabilities: McpCapabilities): boolean {
@@ -51,13 +61,15 @@ export async function loadMcpLedger(standalone: boolean, signal: AbortSignal, ca
 
 export function useMcpLedger(standalone: boolean, enabled: boolean, source?: string, canManageConnections = true) {
   const [state, setState] = useState<LedgerState>({})
-  const [checking, setChecking] = useState(enabled)
   const [attempt, setAttempt] = useState(0)
+  // Fence the render before the effect runs. A return from chat must never
+  // display the previous management grant while its replacement is pending.
+  const request = useMemo(() => Symbol(), [standalone, enabled, source, canManageConnections, attempt])
+  const [checked, setChecked] = useState<typeof request>()
   useEffect(() => {
     if (!enabled) return
     const controller = new AbortController()
     const { signal } = controller
-    setChecking(true)
     void Promise.resolve().then(async () => {
       if (signal.aborted) return
       try {
@@ -67,14 +79,14 @@ export function useMcpLedger(standalone: boolean, enabled: boolean, source?: str
         const denied = error instanceof ApiResponseError && [401, 403].includes(error.status)
         if (!signal.aborted) setState({ check: { status: denied ? 'denied' : 'failed' } })
       } finally {
-        if (!signal.aborted) setChecking(false)
+        if (!signal.aborted) setChecked(request)
       }
     })
     return () => controller.abort()
-  }, [standalone, enabled, source, canManageConnections, attempt])
+  }, [standalone, enabled, canManageConnections, request])
   return {
     ...state,
-    checking,
+    checking: enabled && checked !== request,
     disabled: !enabled || !canManageConnections || Boolean(state.disabled) || state.check?.status === 'denied',
     refresh: () => setAttempt(value => value + 1),
   }

@@ -1,6 +1,5 @@
 import {
   AgentRunRecord,
-  listRecentRuns,
   listRunActivitiesForRuns,
 } from "../db/agent-runs.js";
 import {
@@ -16,8 +15,9 @@ import {
   PendingActionSummary,
   listActivePendingActions,
 } from "../db/workflows.js";
-import { Conversation, updateConversationNameIfCurrent } from "../db/conversations.js";
+import { Conversation, getConversation, updateConversationNameIfCurrent } from "../db/conversations.js";
 import { lastAssistantContent } from "../services/chat-completion.js";
+import { readConversationProgress, visibleTimeline } from "../services/conversation-history.js";
 import { dispatchConversationTitle } from "../services/agent.js";
 import { config } from "../config.js";
 import {
@@ -108,15 +108,19 @@ export async function buildRunEvents(input: {
   requestId: string;
   incrementalHistory?: boolean;
 }): Promise<Record<string, unknown>[]> {
-  const runs = await listRecentRuns(input.contextId);
-  const [activities, pendingActions, messages] = await Promise.all([
+  if (!await getConversation(input.contextId)) return [];
+  const { runs, publication_states } = await readConversationProgress(input.contextId);
+  const [activities, pending, history] = await Promise.all([
     listRunActivitiesForRuns(runs.map((run) => run.id)),
     listActivePendingActions(input.contextId),
     input.incrementalHistory ? undefined : listConversationMessages(input.contextId),
   ]);
+  const { pendingActions, messages } = await visibleTimeline(input.contextId, pending, history ?? []);
   const summarize = (run: AgentRunRecord) =>
     summarizeRun(run, activities.filter((activity) => activity.run_id === run.id));
   const shared = {
+    now: new Date().toISOString(),
+    publication_states,
     agent_runs: runs.map(summarize),
     pending_actions: pendingActions,
     active_pending_action: findActivePendingAction(pendingActions),
@@ -130,7 +134,7 @@ export async function buildRunEvents(input: {
     is_task_complete: input.run.status !== "queued" && input.run.status !== "running",
     ...shared,
   };
-  if (!messages) return [status];
+  if (!history) return [status];
   return [status, {
     type: "history_snapshot",
     messages: structuredMessagesToHistory(messages),
@@ -143,6 +147,7 @@ export async function buildRunEvents(input: {
 export async function appendFinalAssistantMessage(input: {
   conversationId: string;
   snapshotMessages: object[];
+  authorRunId?: string;
   requiresUserInput: boolean;
   pendingActions?: PendingActionSummary[];
 }): Promise<ConversationMessageRecord | null> {
@@ -160,13 +165,14 @@ export async function appendFinalAssistantMessage(input: {
       ...(content ? [markdownBlock(content)] : []),
       ...activePendingActions.map((action, index) =>
         pendingActionSummaryBlock(
-          action,
+          config.demo ? action : { ...action, display_summary: {} },
           !assistantContentFromSnapshot && activePendingActions.length === 1 && index === 0 ? content || null : null,
         ),
       ),
     ]
     : [markdownBlock(content)];
   return appendConversationMessage({
+    authorRunId: input.authorRunId,
     conversationId: input.conversationId,
     role: "assistant",
     blocks,

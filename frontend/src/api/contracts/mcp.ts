@@ -14,6 +14,7 @@ export interface McpCapabilities {
 }
 
 export interface McpLedger {
+  management_enabled?: boolean
   status: StandaloneWorkspace['status'] | 'unavailable'
   request_id: string
   binding: McpBinding | null
@@ -26,6 +27,7 @@ export interface McpProposalReview {
   action_type: string
   schema_version: string
   digest: string
+  review_revision?: string | null
   review: Record<string, unknown> | null
   target: { repository_id: string; branch: string; base_head_sha: string; config_revision: string }
   failure_code: string | null

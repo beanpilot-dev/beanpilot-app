@@ -29,10 +29,13 @@ import type { resolveWorkspaceStorage } from "./workspace-storage.js";
 
 export interface ChatRequestApplicationInput {
   userId: string;
+  allowToolDetails?: boolean;
+  asOf?: string;
   requestId: string;
   message: string;
   modelChoice?: unknown;
   guide?: ChatGuide;
+  resolveGuide?: () => Promise<ChatGuide | undefined>;
   contextId?: string;
   filePaths?: string[];
   clientRequestId?: string;
@@ -56,6 +59,7 @@ export type ChatRequestApplicationResult =
   };
 
 export interface ChatRequestApplicationDependencies {
+  checkStandaloneWorkspace: typeof import("./standalone-runtime.js").checkStandaloneWorkspace;
   chooseModel?: typeof chooseForChat;
   newContextId(): string;
   requireOwnerWorkspace: typeof requireOwnerWorkspace;
@@ -84,6 +88,7 @@ export interface ChatRequestApplicationDependencies {
 }
 
 export interface PreparedChatRequest {
+  resumeAfterPublication?: { commit_sha: string };
   input: ChatRequestApplicationInput;
   contextId: string;
   providedContextId: boolean;
@@ -97,6 +102,7 @@ export interface PreparedChatRequest {
   run: AgentRunRecord;
   ledger: LedgerPayload;
   repo: RepoInfo;
+  isLedgerCurrent?(): Promise<boolean>;
 }
 
 export type ChatPreparationDependencies = Pick<ChatRequestApplicationDependencies,
@@ -107,6 +113,7 @@ export type ChatPreparationDependencies = Pick<ChatRequestApplicationDependencie
 >;
 
 export type ChatStreamDependencies = Pick<ChatRequestApplicationDependencies,
+  | "checkStandaloneWorkspace"
   | "touchConversation" | "appendConversationMessage"
   | "markRunFailed" | "markRunSucceeded" | "recordRunActivity" | "createPendingAction"
   | "dispatchChat" | "generateTitle" | "appendFinalAssistantMessage" | "buildRunEvents"

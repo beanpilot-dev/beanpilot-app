@@ -1,17 +1,24 @@
-import { FastifyInstance } from "fastify";
+import { z } from "zod";
+import { config } from "../config.js";
+import { accessReference, ownerAccess, claimPreview, reservePreview, setupAccess, recordAccess } from "../db/ledger-access.js";
+import { currentHostedLedger } from "../db/hosted-ledger.js";
+import { getGitHubWorkspaceSnapshot } from "../db/github.js";
+import { browserCsrfToken, browserMutationError } from "../lib/mcp-browser.js";
+import { modelScope, modelTargetId, selectionState } from "../services/model-policy.js";
+import { FastifyInstance, FastifyReply } from "fastify";
 import { eq } from "drizzle-orm";
 import {
   completeSetup,
-  ensureLedgerConfig,
   getActiveSetupAttempt,
   getLedgerConfig,
+  rowToLedgerConfig,
   getOrCreateActiveSetupAttempt,
-  markSetupAttemptStatus,
+  cancelActiveSetup,
   updateSetupDiscovery,
   updateSetupPreview,
 } from "../db/onboarding.js";
 import { recordRequestUsage } from "../db/usage-events.js";
-import { requireOwnerWorkspace, transitionWorkspaceIntegrationStatus } from "../db/workspaces.js";
+import { requireOwnerWorkspace } from "../db/workspaces.js";
 import { requireAuth } from "../middleware/auth.js";
 import { getDb } from "../db/drizzle.js";
 import { users } from "../db/schema.js";
@@ -31,70 +38,105 @@ import {
 import { rateLimit } from "../middleware/rate-limit.js";
 import {
   ensureOnboardingWelcomeConversation,
-  WelcomeConversation,
 } from "../services/onboarding-welcome.js";
 
 interface EntryBody {
+  access_id: string;
   entry_path: string;
   expected_head_sha?: string | null;
 }
 
-interface SetupBody {
-  operation: "initialize_ledger" | "install_sidecar";
-  entry_path?: string | null;
-  sidecar_main_path?: string | null;
-  sidecar_write_dir?: string | null;
-  ledger_title?: string | null;
-  operating_currency?: string | null;
-  expected_head_sha?: string | null;
+const initialEntry = "data/main.beancount";
+const setupBody = z.strictObject({
+  access_id: z.string(),
+  operation: z.literal("initialize_ledger"),
+  entry_path: z.literal(initialEntry).nullish(),
+  ledger_title: z.string().nullish(),
+  operating_currency: z.string().nullish(),
+  expected_head_sha: z.string().nullish(),
+});
+type SetupBody = z.infer<typeof setupBody>;
+
+// Reject older two-file previews before minting write credentials. Only the
+// digest and setup metadata survive the request, never the entry file itself.
+const initialPreview = z.object({
+  status: z.literal("preview"),
+  operation: z.literal("initialize_ledger"),
+  head_sha: z.string().regex(/^(?:[0-9a-f]{40})?$/),
+  digest: z.string().regex(/^[0-9a-f]{64}$/),
+  entry_path: z.literal(initialEntry),
+  sidecar_main_path: z.null(),
+  sidecar_write_dir: z.null(),
+  include_line: z.null().optional(),
+  ledger_title: z.string().min(1),
+  operating_currency: z.string().min(1).nullable(),
+  changes: z.tuple([z.object({ action: z.literal("create"), path: z.literal(initialEntry) })]),
+});
+const initialPreviewWithFile = initialPreview.extend({
+  initial_files: z.strictObject({ [initialEntry]: z.string().min(1) }),
+});
+
+function bindingMismatch(reply: FastifyReply, requestId: string) {
+  return reply.code(409).send({ code: "BINDING_MISMATCH", request_id: requestId });
 }
 
 export default async function onboardingRoutes(app: FastifyInstance) {
   app.addHook("preHandler", requireAuth);
-
-  app.get("/onboarding/status", async (request, reply) => {
-    const requestId = getOrCreateRequestId(request, reply);
-    const context = await setupContext(request.user!.id, requestId, app);
-    if (!context.ok) {
-      reply.code(context.statusCode);
-      return context.body;
+  app.addHook("onRequest", async (request, reply) => {
+    reply.header("Cache-Control", "no-store").header("Vary", "Cookie, Authorization");
+    if (request.headers.authorization || (request.method === "POST" && browserMutationError(request))) {
+      return reply.code(403).send({ code: "BROWSER_REQUIRED", request_id: getOrCreateRequestId(request, reply) });
     }
-    const { workspace, repo } = context;
-    const config = await ensureLedgerConfig({
-      workspaceId: workspace.id,
-      repositoryId: repo.repositoryId,
-    });
-    const attempt = workspace.integration_status === "setting_up"
-      ? await getOrCreateActiveSetupAttempt({
-        workspaceId: workspace.id,
-        repositoryId: repo.repositoryId,
-      })
-      : await getActiveSetupAttempt(workspace.id);
-    const welcomeConversation = workspace.integration_status === "ready"
-      ? await ensureOnboardingWelcomeConversation({
-        logger: app.log,
-        userId: request.user!.id,
-        workspace,
-        requestId,
-        setupKind: setupKindFromAttempt(attempt),
-        repositoryId: repo.repositoryId,
-        locale: await getUserLocale(request.user!.id),
-      })
-      : null;
+  });
+
+  // Refreshes are local reads, including after setup has already finished.
+  app.get("/onboarding/status", async (request, reply) => {
+    const userId = request.user!.id;
+    const { id } = await requireOwnerWorkspace(userId);
+    const snapshot = await getGitHubWorkspaceSnapshot(id, userId);
+    if (!snapshot?.accessId) return bindingMismatch(reply, getOrCreateRequestId(request, reply));
+    const { workspace } = snapshot;
+    // Failed setup keeps a reservation even after GitHub removes access.
+    // A disconnected snapshot no longer represents a claim to release.
+    const reserved = snapshot.reserved ? snapshot.linked : null;
+    const linked = reserved?.repository.enabled_status === "enabled" ? reserved : null;
+    const attempt = linked && workspace.integration_status === "setting_up" ? await getActiveSetupAttempt(id) : null;
     return {
-      workspace: {
-        id: workspace.id,
-        name: workspace.name,
-        integration_status: workspace.integration_status,
-        integration_status_reason: workspace.integration_status_reason,
-      },
-      repository: {
-        full_name: repo.fullName,
-      },
-      ledger_config: config,
-      setup_attempt: attempt,
-      welcome_conversation: welcomeConversation,
+      csrf_token: browserCsrfToken(request, reply), access_id: snapshot.accessId, workspace,
+      reserved_repository: reserved && { full_name: reserved.repository.full_name },
+      repository: linked && { full_name: linked.repository.full_name, branch: linked.repository.default_branch,
+        contents: linked.installation.permissions.contents, user_permission: linked.installation.user_permission },
+      ledger_config: linked && rowToLedgerConfig(linked.ledger),
+      setup_attempt: attempt && attempt.repository_id === linked?.repository.id ? attempt : null,
+      welcome_conversation: null,
     };
+  });
+
+  app.post("/onboarding/welcome", { preHandler: rateLimit("onboardingMutation") }, async (request, reply) => {
+    const requestId = getOrCreateRequestId(request, reply);
+    const userId = request.user!.id;
+    const parsed = z.strictObject({ confirm: z.literal(true), recipient: z.string().max(128), access_id: z.string().regex(/^[a-f0-9]{64}$/) }).safeParse(request.body);
+    const workspace = await requireOwnerWorkspace(userId);
+    if (!parsed.success || workspace.integration_status !== "ready" || config.personalModels || !config.llmApiKey) {
+      return reply.code(409).send({ code: "MODEL_UNAVAILABLE", request_id: requestId });
+    }
+    const ledger = await currentHostedLedger({ userId, workspaceId: workspace.id });
+    if (!ledger || accessReference({ userId, workspaceId: workspace.id, version: ledger.managementVersion }) !== parsed.data.access_id) {
+      return reply.code(409).send({ code: "BINDING_MISMATCH", request_id: requestId });
+    }
+    const scope = await modelScope(userId);
+    const { response, targets } = await selectionState(scope, "", true);
+    const recipient = response.selected;
+    const target = targets.find(item => modelTargetId(item) === parsed.data.recipient);
+    if (!target || target.source !== "builtin" || !recipient?.available || !recipient.domain || recipient.source !== "builtin"
+      || recipient.id !== parsed.data.recipient) {
+      return reply.code(409).send({ code: "MODEL_UNAVAILABLE", request_id: requestId });
+    }
+    return { welcome_conversation: await ensureOnboardingWelcomeConversation({
+      logger: app.log, userId, workspace, requestId, setupKind: "existing_ledger",
+      selection: { ...scope, ...target, revision: response.revision },
+      repositoryId: ledger.repositoryId, bindingId: ledger.bindingId, locale: await getUserLocale(userId),
+    }) };
   });
 
   app.post("/onboarding/discover", { preHandler: rateLimit("onboardingMutation") }, async (request, reply) => {
@@ -104,16 +146,16 @@ export default async function onboardingRoutes(app: FastifyInstance) {
       reply.code(context.statusCode);
       return context.body;
     }
+    if (accessReference(context.scope) !== asRecord(request.body).access_id) {
+      return bindingMismatch(reply, requestId);
+    }
     const { workspace, repo } = context;
-    await ensureLedgerConfig({ workspaceId: workspace.id, repositoryId: repo.repositoryId });
-    const attempt = await getOrCreateActiveSetupAttempt({
-      workspaceId: workspace.id,
-      repositoryId: repo.repositoryId,
-    });
+    const attempt = await getOrCreateActiveSetupAttempt({ scope: context.scope, repositoryId: repo.repositoryId });
+    if (!attempt) return bindingMismatch(reply, requestId);
 
     const result = await dispatchOnboardingDiscovery(
       {
-        repo: { url: repo.url, token: repo.token },
+        repo: selectedRepo(repo),
         user_id: request.user!.id,
         request_id: requestId,
       },
@@ -121,12 +163,15 @@ export default async function onboardingRoutes(app: FastifyInstance) {
     );
     const data = asRecord(result.data);
     if (!result.ok) {
+      const current = await setupAccess(request.user!.id, workspace.id, repo.repositoryId);
+      if (current?.version !== context.scope.version) return bindingMismatch(reply, requestId);
       reply.code(result.status);
       return data;
     }
     const stage = stageFromDiscovery(data);
     const sidecar = asRecord(data.sidecar);
     const updated = await updateSetupDiscovery({
+      scope: context.scope,
       attemptId: attempt.id,
       stage,
       headSha: headShaOrNull(data.head_sha),
@@ -136,6 +181,7 @@ export default async function onboardingRoutes(app: FastifyInstance) {
       result: safeAgentResult(data),
       errorCode: stringOrNull(asRecord(data.error).code),
     });
+    if (!updated) return bindingMismatch(reply, requestId);
     logOperationalEvent(app.log, "info", "onboarding.discovery.completed", {
       ...requestLogContext(request, requestId),
       user_id: request.user!.id,
@@ -171,14 +217,15 @@ export default async function onboardingRoutes(app: FastifyInstance) {
       reply.code(context.statusCode);
       return context.body;
     }
+    if (accessReference(context.scope) !== asRecord(request.body).access_id) {
+      return bindingMismatch(reply, requestId);
+    }
     const { workspace, repo } = context;
-    const attempt = await getOrCreateActiveSetupAttempt({
-      workspaceId: workspace.id,
-      repositoryId: repo.repositoryId,
-    });
+    const attempt = await getOrCreateActiveSetupAttempt({ scope: context.scope, repositoryId: repo.repositoryId });
+    if (!attempt) return bindingMismatch(reply, requestId);
     const result = await dispatchOnboardingDiscovery(
       {
-        repo: { url: repo.url, token: repo.token },
+        repo: selectedRepo(repo),
         user_id: request.user!.id,
         request_id: requestId,
         entry_path: request.body.entry_path,
@@ -188,14 +235,16 @@ export default async function onboardingRoutes(app: FastifyInstance) {
     );
     const data = asRecord(result.data);
     if (!result.ok) {
+      const current = await setupAccess(request.user!.id, workspace.id, repo.repositoryId);
+      if (current?.version !== context.scope.version) return bindingMismatch(reply, requestId);
       reply.code(result.status);
       return data;
     }
     const discoveryStatus = stringOrNull(data.discovery_status);
-    const sidecar = asRecord(data.sidecar);
     if (discoveryStatus !== "one_candidate") {
       const errorCode = stringOrNull(asRecord(data.error).code) ?? "INVALID_ENTRY_PATH";
       const updated = await updateSetupDiscovery({
+        scope: context.scope,
         attemptId: attempt.id,
         stage: "manual_entry_invalid",
         headSha: headShaOrNull(data.head_sha),
@@ -205,6 +254,7 @@ export default async function onboardingRoutes(app: FastifyInstance) {
         result: safeAgentResult(data),
         errorCode,
       });
+      if (!updated) return bindingMismatch(reply, requestId);
       reply.code(400);
       await recordOnboardingUsage(app, {
         requestId,
@@ -220,73 +270,25 @@ export default async function onboardingRoutes(app: FastifyInstance) {
       });
       return { ...data, setup_attempt: updated };
     }
-    const sidecarStatus = stringOrNull(sidecar.status);
-    const stage = sidecarStatus === "configured" ? "ready_to_complete" : "sidecar_required";
-    const updated = await updateSetupDiscovery({
-      attemptId: attempt.id,
-      stage,
-      headSha: headShaOrNull(data.head_sha),
-      selectedEntryPath: stringOrNull(data.selected_entry_path),
-      sidecarMainPath: stringOrNull(sidecar.sidecar_main_path),
-      sidecarWriteDir: stringOrNull(sidecar.sidecar_write_dir),
-      result: safeAgentResult(data),
-      errorCode: stringOrNull(asRecord(data.error).code),
-    });
-
-    if (sidecarStatus === "configured") {
-      const entryPath = stringOrNull(data.selected_entry_path);
-      const sidecarMainPath = stringOrNull(sidecar.sidecar_main_path);
-      const sidecarWriteDir = stringOrNull(sidecar.sidecar_write_dir);
-      const headSha = stringOrNull(data.head_sha);
-      if (entryPath && sidecarMainPath && sidecarWriteDir && headSha) {
-        await completeSetup({
-          workspaceId: workspace.id,
-          attemptId: attempt.id,
-          repositoryId: repo.repositoryId,
-          entryPath,
-          sidecarMainPath,
-          sidecarWriteDir,
-          validatedHeadSha: headSha,
-        });
-        await transitionWorkspaceIntegrationStatus(workspace.id, "ready", null);
-        const readyWorkspace = { ...workspace, integration_status: "ready" as const, integration_status_reason: null };
-        const welcomeConversation = await ensureOnboardingWelcomeConversation({
-          logger: app.log,
-          userId: request.user!.id,
-          workspace: readyWorkspace,
-          requestId,
-          setupKind: "existing_ledger",
-          repositoryId: repo.repositoryId,
-          locale: await getUserLocale(request.user!.id),
-        });
-        await recordOnboardingUsage(app, {
-          requestId,
-          userId: request.user!.id,
-          workspaceId: workspace.id,
-          eventType: "onboarding.discovery.request",
-          status: "succeeded",
-          metadata: {
-            source: "onboarding",
-            discovery_status: discoveryStatus,
-            setup_status: "completed",
-          },
-        });
-        return { ...data, setup_attempt: updated, welcome_conversation: welcomeConversation };
-      }
+    const candidate = Array.isArray(data.candidates)
+      ? data.candidates.find(item => asRecord(item).path === data.selected_entry_path) : null;
+    const validation = asRecord(asRecord(candidate).validation).status;
+    const head = stringOrNull(data.head_sha);
+    if (!head || !/^[0-9a-f]{40}$/.test(head) || data.selected_entry_path !== request.body.entry_path
+      || (validation !== "valid" && validation !== "balance_errors")) {
+      return reply.code(409).send({ code: "INVALID_BEANCOUNT_ENTRY", request_id: requestId });
     }
-
-    await recordOnboardingUsage(app, {
-      requestId,
-      userId: request.user!.id,
-      workspaceId: workspace.id,
-      eventType: "onboarding.discovery.request",
-      status: "succeeded",
-      metadata: {
-        source: "onboarding",
-        discovery_status: discoveryStatus,
-      },
+    const completed = await completeSetup({
+      ...context.scope, attemptId: attempt.id, repositoryId: repo.repositoryId,
+      entryPath: request.body.entry_path, validation, validatedHeadSha: head,
+      operation: "select_entry",
     });
-    return { ...data, setup_attempt: updated, welcome_conversation: null };
+    if (!completed) return bindingMismatch(reply, requestId);
+    await recordOnboardingUsage(app, { requestId, workspaceId: workspace.id, userId: request.user!.id,
+      eventType: "onboarding.discovery.request", status: "succeeded", metadata: { source: "onboarding", validation } });
+    await recordAccess(app.log, request.user!.id, workspace.id, requestId, "read_only", head);
+    return { ...data, ready: true, validation_status: validation, branch: repo.branch,
+      ledger_config: await getLedgerConfig(workspace.id), welcome_conversation: null };
     },
   );
 
@@ -295,7 +297,7 @@ export default async function onboardingRoutes(app: FastifyInstance) {
     { preHandler: rateLimit("onboardingMutation") },
     async (request, reply) => {
     const requestId = getOrCreateRequestId(request, reply);
-    if (!isValidSetupBody(request.body)) {
+    if (!setupBody.safeParse(request.body).success) {
       reply.code(400);
       return { detail: "Invalid setup request", request_id: requestId };
     }
@@ -304,11 +306,12 @@ export default async function onboardingRoutes(app: FastifyInstance) {
       reply.code(context.statusCode);
       return context.body;
     }
+    if (accessReference(context.scope) !== asRecord(request.body).access_id) {
+      return bindingMismatch(reply, requestId);
+    }
     const { workspace, repo } = context;
-    const attempt = await getOrCreateActiveSetupAttempt({
-      workspaceId: workspace.id,
-      repositoryId: repo.repositoryId,
-    });
+    const attempt = await getOrCreateActiveSetupAttempt({ scope: context.scope, repositoryId: repo.repositoryId });
+    if (!attempt) return bindingMismatch(reply, requestId);
     const setupReq = setupRequest(request.body, repo, request.user!.id, requestId, attempt);
     const result = await dispatchOnboardingSetupPreview(setupReq, {
       logger: app.log,
@@ -317,16 +320,16 @@ export default async function onboardingRoutes(app: FastifyInstance) {
     });
     const data = asRecord(result.data);
     if (!result.ok) {
-      await updateSetupPreview({
+      const updated = await updateSetupPreview({
+        scope: context.scope,
         attemptId: attempt.id,
         stage: `${request.body.operation}_preview_failed`,
         headSha: headShaOrNull(data.head_sha),
         selectedEntryPath: stringOrNull(data.entry_path),
-        sidecarMainPath: stringOrNull(data.sidecar_main_path),
-        sidecarWriteDir: stringOrNull(data.sidecar_write_dir),
         result: safeAgentResult(data),
         errorCode: stringOrNull(data.code),
       });
+      if (!updated) return bindingMismatch(reply, requestId);
       await recordOnboardingUsage(app, {
         requestId,
         userId: request.user!.id,
@@ -343,16 +346,20 @@ export default async function onboardingRoutes(app: FastifyInstance) {
       reply.code(result.status);
       return data;
     }
+    const checked = initialPreviewWithFile.safeParse(data);
+    if (!checked.success || checked.data.operating_currency !== (setupReq.operating_currency?.trim().toUpperCase() || null)) {
+      return reply.code(409).send({ code: "PREVIEW_REQUIRED", request_id: requestId });
+    }
     const updated = await updateSetupPreview({
+      scope: context.scope,
       attemptId: attempt.id,
-      stage: `${request.body.operation}_preview`,
+      stage: "initialize_ledger_preview",
       headSha: headShaOrNull(data.head_sha),
       selectedEntryPath: stringOrNull(data.entry_path),
-      sidecarMainPath: stringOrNull(data.sidecar_main_path),
-      sidecarWriteDir: stringOrNull(data.sidecar_write_dir),
-      result: safeAgentResult(data),
+      result: { ...safeAgentResult(data), branch: repo.branch },
       errorCode: stringOrNull(data.code),
     });
+    if (!updated) return bindingMismatch(reply, requestId);
     await recordOnboardingUsage(app, {
       requestId,
       userId: request.user!.id,
@@ -365,137 +372,90 @@ export default async function onboardingRoutes(app: FastifyInstance) {
         status_code: result.status,
       },
     });
-    return { ...data, setup_attempt: updated };
+    const previewId = await reservePreview(context.scope, checked.data.digest);
+    if (!previewId) return bindingMismatch(reply, requestId);
+    return { ...data, repository: repo.fullName, branch: repo.branch, setup_attempt: updated, preview_id: previewId };
     },
   );
 
-  app.post<{ Body: SetupBody }>(
-    "/onboarding/setup/confirm",
-    { preHandler: rateLimit("onboardingMutation") },
-    async (request, reply) => {
+  app.post("/onboarding/setup/confirm", { preHandler: rateLimit("onboardingMutation") }, async (request, reply) => {
     const requestId = getOrCreateRequestId(request, reply);
-    if (!isValidSetupBody(request.body)) {
-      reply.code(400);
-      return { detail: "Invalid setup request", request_id: requestId };
-    }
-    const context = await setupContext(request.user!.id, requestId, app);
-    if (!context.ok) {
-      reply.code(context.statusCode);
-      return context.body;
-    }
+    const userId = request.user!.id;
+    const parsed = z.strictObject({ preview_id: z.string().regex(/^[0-9a-f]{64}$/) }).safeParse(request.body);
+    const stale = () => reply.code(409).send({ code: "PREVIEW_REQUIRED", request_id: requestId });
+    if (!parsed.success) return stale();
+    const context = await setupContext(userId, requestId, app);
+    if (!context.ok) return reply.code(context.statusCode).send(context.body);
     const { workspace, repo } = context;
-    const attempt = await getOrCreateActiveSetupAttempt({
-      workspaceId: workspace.id,
-      repositoryId: repo.repositoryId,
-    });
-    const setupReq = setupRequest(request.body, repo, request.user!.id, requestId, attempt);
-    if (setupReq.expected_head_sha === null || setupReq.expected_head_sha === undefined) {
-      reply.code(400);
-      return { detail: "expected_head_sha is required", request_id: requestId };
+    const attempt = await getActiveSetupAttempt(workspace.id);
+    const checked = initialPreview.safeParse(attempt?.preview_result);
+    if (!attempt || attempt.stage !== "initialize_ledger_preview" || !checked.success
+      || attempt.repository_id !== repo.repositoryId || attempt.preview_result?.branch !== repo.branch
+      || attempt.selected_entry_path !== initialEntry
+      || attempt.sidecar_main_path !== null || attempt.sidecar_write_dir !== null
+      || checked.data.head_sha !== attempt.expected_head_sha) return stale();
+    const preview = checked.data;
+    const setup = setupRequest(preview, repo, userId, requestId, attempt);
+    const logs = { logger: app.log, requestId, userId, workspaceId: workspace.id };
+    const recheck = await dispatchOnboardingSetupPreview(setup, logs);
+    const current = initialPreviewWithFile.safeParse(recheck.data);
+    if (!recheck.ok || !current.success || current.data.digest !== preview.digest
+      || current.data.head_sha !== preview.head_sha) return stale();
+    const claim = await claimPreview(context.scope, parsed.data.preview_id, preview.digest);
+    if (!claim) return stale();
+    const write = await getWorkspaceSetupRepoWithLog(workspace.id, userId, logs,
+      { purpose: "initialize", version: claim.version });
+    if (!write || write.repositoryId !== repo.repositoryId || write.branch !== repo.branch) {
+      return reply.code(403).send({ code: "WRITE_DISABLED", request_id: requestId });
     }
-    const result = await dispatchOnboardingSetupConfirm(setupReq, {
-      logger: app.log,
-      requestId,
-      userId: request.user!.id,
-    });
-    const data = asRecord(result.data);
-    if (!result.ok) {
-      await recordOnboardingUsage(app, {
-        requestId,
-        userId: request.user!.id,
-        workspaceId: workspace.id,
-        eventType: "onboarding.setup_confirm.request",
-        status: "failed",
-        metadata: {
-          source: "onboarding",
-          operation: request.body.operation,
-          status_code: result.status,
-          error_code: stringOrNull(data.code),
-        },
+    const result = await dispatchOnboardingSetupConfirm({
+      ...setup, repo: selectedRepo(write), approved_digest: preview.digest,
+    }, logs).catch(() => null);
+    const data = asRecord(result?.data);
+    const head = stringOrNull(data.head_sha);
+    const ok = result?.ok && data.status === "success" && head && /^[0-9a-f]{40}$/.test(head)
+      && head !== preview.head_sha && data.operation === preview.operation && data.push_status === "PUSHED: ok"
+      && data.entry_path === initialEntry && data.sidecar_main_path === null
+      && data.sidecar_write_dir === null && await completeSetup({
+        ...claim, attemptId: attempt.id, repositoryId: repo.repositoryId, entryPath: initialEntry,
+        operation: "initialize_ledger", validatedHeadSha: head,
       });
-      reply.code(result.status);
-      return data;
-    }
-    const status = stringOrNull(data.status);
-    let welcomeConversation: WelcomeConversation | null = null;
-    if (status === "success") {
-      const entryPath = requiredString(data.entry_path, "entry_path");
-      const sidecarMainPath = requiredString(data.sidecar_main_path, "sidecar_main_path");
-      const sidecarWriteDir = requiredString(data.sidecar_write_dir, "sidecar_write_dir");
-      const headSha = requiredString(data.head_sha, "head_sha");
-      await completeSetup({
-        workspaceId: workspace.id,
-        attemptId: attempt.id,
-        repositoryId: repo.repositoryId,
-        entryPath,
-        sidecarMainPath,
-        sidecarWriteDir,
-        validatedHeadSha: headSha,
-      });
-      await transitionWorkspaceIntegrationStatus(workspace.id, "ready", null);
-      const readyWorkspace = { ...workspace, integration_status: "ready" as const, integration_status_reason: null };
-      welcomeConversation = await ensureOnboardingWelcomeConversation({
-        logger: app.log,
-        userId: request.user!.id,
-        workspace: readyWorkspace,
-        requestId,
-        setupKind: request.body.operation === "initialize_ledger" ? "initialized_ledger" : "existing_ledger",
-        repositoryId: repo.repositoryId,
-        locale: await getUserLocale(request.user!.id),
-      });
-    } else if (status === "stale") {
-      await markSetupAttemptStatus({
-        workspaceId: workspace.id,
-        status: "stale",
-        reason: "stale_repository",
-      });
-    } else if (status === "validation_failed") {
-      await markSetupAttemptStatus({
-        workspaceId: workspace.id,
-        status: "failed",
-        reason: "beancount_check_failed",
-      });
-      await transitionWorkspaceIntegrationStatus(workspace.id, "failed", "beancount_check_failed")
-        .catch(() => undefined);
-    }
-    await recordOnboardingUsage(app, {
-      requestId,
-      userId: request.user!.id,
-      workspaceId: workspace.id,
-      eventType: "onboarding.setup_confirm.request",
-      status: status === "success" ? "succeeded" : "failed",
-      metadata: {
-        source: "onboarding",
-        operation: request.body.operation,
-        agent_status: status,
-      },
-    });
-    return { ...data, welcome_conversation: welcomeConversation };
-    },
-  );
+    const code = ok ? null : ["PUSH_REJECTED", "PUBLICATION_CONFLICT", "STALE_REPOSITORY", "BEANCOUNT_CHECK_FAILED"]
+      .includes(String(data.code)) ? data.code : "PUBLICATION_UNCONFIRMED";
+    await recordOnboardingUsage(app, { requestId, userId, workspaceId: workspace.id,
+      eventType: "onboarding.setup_confirm.request", status: ok ? "succeeded" : "failed",
+      metadata: { source: "onboarding", operation: "initialize_ledger", error_code: code } });
+    if (!ok) return reply.code(409).send({ code, request_id: requestId });
+    await recordAccess(app.log, userId, workspace.id, requestId, "read_only", head!);
+    return { ...data, branch: repo.branch, ready: true, welcome_conversation: null };
+  });
 
-  app.post("/onboarding/cancel", { preHandler: rateLimit("onboardingMutation") }, async (request) => {
-    const requestId = getOrCreateRequestId(request);
+  app.post("/onboarding/cancel", { preHandler: rateLimit("onboardingMutation") }, async (request, reply) => {
+    const requestId = getOrCreateRequestId(request, reply);
     const workspace = await requireOwnerWorkspace(request.user!.id);
-    await markSetupAttemptStatus({
-      workspaceId: workspace.id,
-      status: "cancelled",
-      reason: "user_cancelled",
-    });
-    await transitionWorkspaceIntegrationStatus(workspace.id, "failed", "user_cancelled")
-      .catch(() => undefined);
+    const current = await ownerAccess(request.user!.id, workspace.id);
+    if (!current || accessReference(current) !== asRecord(request.body).access_id
+      || !await cancelActiveSetup(workspace.id, request.user!.id, current.version)) {
+      return reply.code(409).send({ code: "SETUP_UNAVAILABLE", request_id: requestId });
+    }
     return { status: "cancelled", request_id: requestId };
   });
+}
+
+function selectedRepo(repo: { url: string; token: string; branch?: string; repoId?: number }) {
+  return { url: repo.url, token: repo.token, branch: repo.branch,
+    github_repository_id: repo.repoId && String(repo.repoId) || undefined };
 }
 
 async function setupContext(userId: string, requestId: string, app: FastifyInstance) {
   try {
     const workspace = await requireOwnerWorkspace(userId);
-    if (!["setting_up", "ready"].includes(workspace.integration_status)) {
+    if (workspace.integration_status !== "setting_up") {
       return {
         ok: false as const,
         statusCode: 409,
         body: {
+          code: "BINDING_MISMATCH",
           detail: "Workspace is not in onboarding setup",
           integration_status: workspace.integration_status,
           request_id: requestId,
@@ -508,14 +468,15 @@ async function setupContext(userId: string, requestId: string, app: FastifyInsta
       userId,
       workspaceId: workspace.id,
     });
-    if (!repo) {
+    const scope = repo && await setupAccess(userId, workspace.id, repo.repositoryId);
+    if (!repo || !scope) {
       return {
         ok: false as const,
         statusCode: 400,
         body: { detail: "No selected repository is available", request_id: requestId },
       };
     }
-    return { ok: true as const, workspace, repo };
+    return { ok: true as const, workspace, repo, scope };
   } catch (error) {
     logOperationalEvent(app.log, "error", "onboarding.context.failed", {
       request_id: requestId,
@@ -531,22 +492,20 @@ async function setupContext(userId: string, requestId: string, app: FastifyInsta
 }
 
 export function setupRequest(
-  body: SetupBody,
-  repo: { url: string; token: string },
+  body: Omit<SetupBody, "access_id">,
+  repo: { url: string; token: string; branch?: string; repoId?: number },
   userId: string,
   requestId: string,
-  attempt: { expected_head_sha: string | null; selected_entry_path: string | null; sidecar_main_path: string | null; sidecar_write_dir: string | null },
+  attempt: { expected_head_sha: string | null },
 ): OnboardingSetupRequest {
   return {
-    repo: { url: repo.url, token: repo.token },
+    repo: selectedRepo(repo),
     user_id: userId,
     request_id: requestId,
     operation: body.operation,
-    entry_path: body.entry_path ?? attempt.selected_entry_path,
-    sidecar_main_path: body.sidecar_main_path ?? attempt.sidecar_main_path,
-    sidecar_write_dir: body.sidecar_write_dir ?? attempt.sidecar_write_dir,
-    ledger_title: body.operation === "initialize_ledger" ? body.ledger_title ?? null : null,
-    operating_currency: body.operation === "initialize_ledger" ? body.operating_currency ?? null : null,
+    entry_path: initialEntry,
+    ledger_title: body.ledger_title ?? null,
+    operating_currency: body.operating_currency ?? null,
     expected_head_sha: body.expected_head_sha ?? attempt.expected_head_sha,
   };
 }
@@ -554,12 +513,7 @@ export function setupRequest(
 function stageFromDiscovery(data: Record<string, unknown>): string {
   const status = stringOrNull(data.discovery_status);
   if (status === "clean_repo") return "initialize_available";
-  if (status === "one_candidate") {
-    const sidecar = asRecord(data.sidecar);
-    return stringOrNull(sidecar.status) === "configured"
-      ? "entry_confirmation_required"
-      : "sidecar_required";
-  }
+  if (status === "one_candidate") return "entry_confirmation_required";
   if (status === "multiple_candidates") return "entry_selection_required";
   if (status === "no_candidate") return "manual_entry_required";
   return "failed";
@@ -577,38 +531,14 @@ export function headShaOrNull(value: unknown): string | null {
   return typeof value === "string" ? value : null;
 }
 
-function requiredString(value: unknown, field: string): string {
-  const result = stringOrNull(value);
-  if (!result) throw new Error(`Missing ${field}`);
-  return result;
-}
-
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
-}
-
-function isNullableString(value: unknown): boolean {
-  return value === undefined || value === null || typeof value === "string";
-}
-
-function isSetupOperation(value: unknown): value is SetupBody["operation"] {
-  return value === "initialize_ledger" || value === "install_sidecar";
-}
-
-function isValidSetupBody(value: unknown): value is SetupBody {
-  const body = asRecord(value);
-  return isSetupOperation(body.operation)
-    && isNullableString(body.entry_path)
-    && isNullableString(body.sidecar_main_path)
-    && isNullableString(body.sidecar_write_dir)
-    && isNullableString(body.ledger_title)
-    && isNullableString(body.operating_currency)
-    && isNullableString(body.expected_head_sha);
 }
 
 export function safeAgentResult(data: Record<string, unknown>): Record<string, unknown> {
   const error = asRecord(data.error);
   return {
+    operation: stringOrNull(data.operation), digest: stringOrNull(data.digest),
     status: stringOrNull(data.status),
     discovery_status: stringOrNull(data.discovery_status),
     head_sha: headShaOrNull(data.head_sha),
@@ -626,14 +556,6 @@ export function safeAgentResult(data: Record<string, unknown>): Record<string, u
     error: error.code ? { code: stringOrNull(error.code) } : null,
     code: stringOrNull(data.code),
   };
-}
-
-function setupKindFromAttempt(
-  attempt: { preview_result: Record<string, unknown> | null } | null,
-): "existing_ledger" | "initialized_ledger" {
-  return stringOrNull(attempt?.preview_result?.operation) === "initialize_ledger"
-    ? "initialized_ledger"
-    : "existing_ledger";
 }
 
 async function recordOnboardingUsage(app: FastifyInstance, input: {

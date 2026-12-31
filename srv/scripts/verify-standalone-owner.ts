@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import Fastify from "fastify";
 import pg from "pg";
+import { queryDetail } from "./tool-detail-fixture.js";
 
 const adminUrl = process.env.STANDALONE_TEST_ADMIN_URL;
 if (!adminUrl) throw new Error("STANDALONE_TEST_ADMIN_URL required. Refusing the application database.");
@@ -96,7 +97,7 @@ try {
   await assert.rejects(verifyDeploymentDatabase(), /deployment mode/);
   await db.query("DELETE FROM workspaces WHERE id='hosted'");
   const binding = { source_id: "sha256:" + "1".repeat(64), branch: "main", config_version: "sha256:" + "2".repeat(64) };
-  const clean = { status: "ok", binding, preflight: { status: "CLEAN" }, capabilities: ["preflight"] };
+  const clean = { status: "ok", binding, preflight: { status: "CLEAN" }, capabilities: ["preflight", "ledger_status"] };
   const failure = (code: string) => ({ status: "error", error: { code, message: "sensitive-fixture" } });
   let response = Response.json(failure("UNAUTHORIZED"), { status: 401 });
   const calls: { body: Record<string, unknown>; authenticated: boolean }[] = [];
@@ -262,6 +263,27 @@ try {
   const workspaceId = owner.workspace.id;
   const scope = { workspaceId, userId: owner.userId };
   const chat = await createConversationForWorkspace({ ...scope, name: "private-message-marker" });
+  assert.ok(chat);
+  const { readToolDetails, retainToolDetails } = await import("../src/db/tool-details.js");
+  const original = { ...scope, binding, conversationId: chat.id, runId: "tool-1" };
+  const toolWorkflow = await actions.createWorkflow({ workspaceId, conversationId: chat.id, protocolMode: "pending_action" });
+  await db.query(`INSERT INTO agent_runs(id,conversation_id,workflow_id,status)
+    VALUES ('tool-1',$1,$2,'succeeded'),('tool-2',$1,$2,'succeeded')`, [chat.id, toolWorkflow.id]);
+  const userSession = authenticated.session.id;
+  assert.deepEqual(await readToolDetails(original, userSession), [], "old runs never replay tools");
+  const detail = queryDetail(original.runId);
+  Object.assign(config, { retainToolDetails: false });
+  await retainToolDetails(original, toolWorkflow.id, [detail]);
+  Object.assign(config, { retainToolDetails: true });
+  assert.deepEqual(await readToolDetails(original, userSession), []);
+  await retainToolDetails(original, toolWorkflow.id, [detail]);
+  await retainToolDetails(original, toolWorkflow.id, [{ ...detail, arguments: {} }]);
+  assert.deepEqual(await readToolDetails(original, userSession), [detail]);
+  for (const patch of [{ userId: "other" }, { workspaceId: "other" }, { binding: next },
+    { conversationId: "other" }, { runId: "other" }]) {
+    assert.equal(await readToolDetails({ ...original, ...patch }, userSession), null);
+  }
+  assert.equal(await readToolDetails(original, "stale"), null);
   const prepare = async (label: string) => {
     const wf = await actions.createWorkflow({ workspaceId, conversationId: chat.id, protocolMode: "pending_action" });
     const { action } = await actions.createPendingAction({ workflowId: wf.id, workspaceId, conversationId: chat.id,
@@ -277,12 +299,18 @@ try {
   assert(!await beginChatPublication({ ...sent, binding: next }));
   assert(await beginChatPublication(sent));
   assert(!await beginChatPublication(sent));
+  // The pending-action routes are mounted for an owner with chat history,
+  // even when a personal model is no longer available.
+  config.modelHistory.present = true;
   for (const command of ["request-changes", "discard"]) {
+    step = "in-flight standalone " + command;
     const response = await app.inject({ method: "POST", url: "/pending-actions/" + sent.actionId + "/" + command,
-      headers: { ...headers, cookie: prior }, payload: {} });
+      headers: { ...headers, cookie: prior + "; mcp_csrf=" + "a".repeat(32), "x-csrf-token": "a".repeat(32) }, payload: {} });
     assert.equal(response.statusCode, 409);
     assert.equal(response.json().error.code, "PENDING_ACTION_CONFLICT");
   }
+  config.modelHistory.present = false;
+  step = "standalone receipt recovery";
   assert.equal((await db.query("SELECT FROM conversation_messages WHERE conversation_id=$1", [chat.id])).rowCount, 0);
   assert(!await beginChatPublication(before));
   await recoverStandaloneChat();
@@ -298,10 +326,46 @@ try {
   assert.equal(receipts.rowCount, 2);
   assert(!JSON.stringify(receipts.rows).includes("private-"));
   assert(JSON.stringify(receipts.rows).includes("a".repeat(12)));
+  const { appendConversationMessage, listConversationMessages, readReviewMessages } = await import("../src/db/conversation-messages.js");
+  const { appendPendingActionUserReceipt } = await import("../src/services/pending-action-history.js");
+  const sentAction = await actions.getPendingAction(sent.actionId);
+  assert(sentAction);
+  const review = await appendConversationMessage({
+    conversationId: chat.id, role: "assistant", source: "agent",
+    blocks: [{ type: "batch_preview", text: "private-preview-marker", id: "memory", pending_action_id: "transient" }],
+  });
+  for (let i = 0; i < 2; i++) {
+    await appendPendingActionUserReceipt({
+      action: { ...sentAction, id: "transient" }, actionKind: "confirm", text: "private-action-marker",
+    });
+  }
+  const memory = await listConversationMessages(chat.id);
+  assert.equal(memory.length, 4);
+  const uiBlock = memory.at(-1)?.blocks[0];
+  assert(uiBlock?.type === "ui_action");
+  assert.equal(uiBlock.target_message_id, review.id);
+  assert.equal(uiBlock.target_block_id, "memory");
+  const matching = await readReviewMessages(chat.id, ["transient"], "confirm");
+  assert.deepEqual(matching.map((row) => row.id), [review.id, memory.at(-1)?.id]);
+  assert.deepEqual(await readReviewMessages(chat.id, ["unrelated"], "confirm"), []);
+  const legacy = await appendConversationMessage({
+    conversationId: chat.id, role: "system", source: "ui_action",
+    blocks: [{ type: "ui_action", id: "legacy", text: "private-legacy", action: "cancel",
+      target_message_id: review.id, target_block_id: "memory" }],
+  });
+  await appendPendingActionUserReceipt({
+    action: { ...sentAction, id: "transient" }, actionKind: "cancel", text: "duplicate",
+  });
+  assert.equal((await listConversationMessages(chat.id)).at(-1)?.id, legacy.id);
+  const stored = await db.query("SELECT blocks,content FROM conversation_messages WHERE conversation_id=$1 AND sequence>2", [chat.id]);
+  assert(stored.rows.length === 3 && stored.rows.every((row) => row.content === null && row.blocks.length === 0));
   await db.query(`INSERT INTO personal_model_credentials VALUES ($1,$2,'prior','openai','test','prior','',false)`,
     [workspaceId, owner.userId]);
   assert((await configureStandaloneOwner("rebind", credentials)).ok);
   assert.equal(await getConversation(chat.id), null);
+  await retainToolDetails({ ...original, runId: "tool-2" }, toolWorkflow.id, [queryDetail("tool-2")]);
+  assert.equal((await db.query("SELECT FROM agent_run_tool_details")).rowCount, 0);
+  assert.equal((await db.query("SELECT FROM agent_run_activities WHERE run_id LIKE 'tool-%'")).rowCount, 0);
   assert.equal((await db.query("SELECT FROM personal_model_credentials")).rowCount, 0);
   assert.deepEqual((await getStandaloneOwner())?.binding, next);
   assert.equal((await read(workspaceUrl, prior)).statusCode, 401);

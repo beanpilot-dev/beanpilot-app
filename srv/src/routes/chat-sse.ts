@@ -1,8 +1,6 @@
 import {
   AgentActivityVisibility,
   AgentRunActivityInput,
-  AgentRunActivityRecord,
-  AgentRunRecord,
 } from "../db/agent-runs.js";
 import { AgentChunk } from "../services/agent.js";
 import { PendingActionSummary } from "../db/workflows.js";
@@ -45,6 +43,11 @@ const ALLOWED_NUMERIC_ACTIVITY_KEYS = new Set([
   "sequence",
   "count",
 ]);
+const TOOL_LABELS = new Set([
+  "Tool started", "Tool completed", "Tool failed",
+  "Reading attachment", "Finished reading attachment", "Failed to read attachment",
+  "Searching attachment", "Finished searching attachment", "Failed to search attachment",
+]);
 
 export type ProcessingStateName = keyof typeof PROCESSING_STATE_LABELS;
 export type LedgerMutationState =
@@ -78,6 +81,7 @@ export function normalizeActivityChunk(chunk: AgentChunk, runId: string): {
     || typeof chunk.sequence !== "number"
     || !Number.isInteger(chunk.sequence)
     || chunk.sequence <= 0
+    || chunk.sequence > 2147483647
     || typeof chunk.category !== "string"
     || typeof chunk.state !== "string"
   ) {
@@ -85,19 +89,21 @@ export function normalizeActivityChunk(chunk: AgentChunk, runId: string): {
   }
 
   const visibility = safeActivityVisibility(chunk.visibility);
+  const category = safeActivityToken(chunk.category);
+  const fallback = safeNullableText(chunk.fallback_text);
   const record = {
     runId,
     eventId: safeActivityToken(chunk.event_id),
     sequence: chunk.sequence,
-    category: safeActivityToken(chunk.category),
+    category,
     state: safeActivityToken(chunk.state),
     phase: safeNullableActivityToken(chunk.phase),
     actor: safeNullableActivityToken(chunk.actor),
     taskIdentifier: safeNullableActivityToken(chunk.task_id),
     visibility,
     displayKey: safeNullableDisplayKey(chunk.display_key),
-    displayArgs: safeDisplayArgs(chunk.display_args),
-    safeDetailSummary: safeNullableText(chunk.safe_detail_summary),
+    displayArgs: category === "tool" ? {} : safeDisplayArgs(chunk.display_args),
+    safeDetailSummary: category === "tool" ? null : safeNullableText(chunk.safe_detail_summary),
   };
 
   const forward = visibility === "timeline" || visibility === "details"
@@ -114,7 +120,7 @@ export function normalizeActivityChunk(chunk: AgentChunk, runId: string): {
       visibility,
       display_key: record.displayKey ?? undefined,
       display_args: record.displayArgs,
-      fallback_text: safeNullableText(chunk.fallback_text) ?? undefined,
+      fallback_text: fallback && (category !== "tool" || TOOL_LABELS.has(fallback)) ? fallback : undefined,
       safe_detail_summary: record.safeDetailSummary ?? undefined,
       is_task_complete: false,
       require_user_input: false,
@@ -166,7 +172,7 @@ export function safeDisplayArgs(value: unknown): Record<string, unknown> {
   const safe: Record<string, unknown> = {};
   for (const [key, item] of Object.entries(value).slice(0, 20)) {
     const safeKey = safeActivityToken(key);
-    if (containsSensitiveActivityKey(safeKey)) continue;
+    if (safeKey === "detail_start_sequence" || containsSensitiveActivityKey(safeKey)) continue;
     const safeValue = safeDisplayValue(safeKey, item);
     if (safeValue !== undefined) safe[safeKey] = safeValue;
   }
@@ -190,7 +196,7 @@ export function safeDisplayValue(key: string, value: unknown): unknown {
 }
 
 export function containsSensitiveActivityKey(key: string): boolean {
-  return /token|secret|password|api|repo|url|path|command|stdout|stderr|prompt|ledger|account|amount|balance|total|value|usage/.test(key);
+  return /token|secret|password|api|repo|url|path|command|stdout|stderr|prompt|ledger|account|amount|balance|total|value|usage|argument|result|tool_detail|payload|signature|reasoning/.test(key);
 }
 
 export function isLegacyAgentErrorChunk(chunk: AgentChunk): boolean {
@@ -322,7 +328,7 @@ export function extractPendingActionChunk(chunk: AgentChunk): {
     opaquePayload,
     integrityDigest: safeDigest(source.integrity_digest) ?? safeDigest(source.digest),
     displaySummary,
-    baseHeadSha: safeSha(source.base_head_sha),
+    baseHeadSha: safeSha(source.base_head_sha) ?? safeSha(firstPlainObject(source.execution_spec)?.base_head_sha),
     expiresAt: safeExpiry(source.expires_at),
   };
 }
@@ -372,51 +378,7 @@ export function safeExpiry(value: unknown): Date {
   return new Date(Date.now() + 30 * 60 * 1000);
 }
 
-export function summarizeRun(run: AgentRunRecord, activities: AgentRunActivityRecord[] = []) {
-  return {
-    id: run.id,
-    conversation_id: run.conversation_id,
-    workflow_id: run.workflow_id,
-    triggering_message_id: run.triggering_message_id,
-    triggering_action_id: run.triggering_action_id,
-    final_assistant_message_id: run.final_assistant_message_id,
-    status: run.status,
-    phase: run.phase,
-    client_request_id: run.client_request_id,
-    request_id: run.request_id,
-    context_manifest: run.context_manifest,
-    failure_code: run.failure_code,
-    failure_message: run.failure_message,
-    failure_metadata: run.failure_metadata,
-    started_at: run.started_at,
-    ended_at: run.ended_at,
-    created_at: run.created_at,
-    updated_at: run.updated_at,
-    activities: activities
-      .filter((activity) => activity.visibility === "timeline" || activity.visibility === "details")
-      .map(summarizeActivity),
-  };
-}
-
-export function summarizeActivity(activity: AgentRunActivityRecord) {
-  return {
-    id: activity.id,
-    run_id: activity.run_id,
-    event_id: activity.event_id,
-    sequence: activity.sequence,
-    category: activity.category,
-    state: activity.state,
-    phase: activity.phase,
-    actor: activity.actor,
-    task_id: activity.task_identifier,
-    visibility: activity.visibility,
-    display_key: activity.display_key,
-    display_args: activity.display_args,
-    safe_detail_summary: activity.safe_detail_summary,
-    created_at: activity.created_at,
-    updated_at: activity.updated_at,
-  };
-}
+export { summarizeRun, summarizeActivity } from "../services/run-summary.js";
 
 export function safeAgentCode(code: string | undefined): string {
   return code && /^[A-Z0-9_]{2,80}$/.test(code) ? code : "AGENT_CORE_ERROR";

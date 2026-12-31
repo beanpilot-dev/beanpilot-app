@@ -8,7 +8,7 @@ import { config } from "../config.js";
 import { requireAuth } from "../middleware/auth.js";
 import { rateLimit } from "../middleware/rate-limit.js";
 import {
-  createMcpConnection, createStandaloneMcpConnection, getMcpConnection, issueMcpDeveloperToken, listMcpConnections,
+  createBoundHostedMcpConnection, createStandaloneMcpConnection, getMcpConnection, issueMcpDeveloperToken, listMcpConnections,
   revokeMcpConnection, revokeMcpDeveloperToken, renameMcpConnection,
   isMcpConnectionBusy, McpConnectionUnavailable,
 } from "../db/mcp-connections.js";
@@ -16,15 +16,27 @@ import { getMcpRepoToken, validateMcpBranch } from "../services/github.js";
 import { getOrCreateRequestId, logOperationalEvent, requestLogContext } from "../lib/logging.js";
 import { handleMcpRequest } from "../services/mcp-gateway.js";
 import { checkMcpConnection, resolveHostedMcpTarget } from "../services/mcp-connections.js";
+import { hostedGuideBinding, standaloneGuideBinding } from "../services/guide-context.js";
+import { currentHostedLedger, validHostedBranch } from "../db/hosted-ledger.js";
+import { readOperations } from "../services/ledger-tool-contract.js";
 import { hostedMcpProposalsAvailable } from "../services/mcp-proposals.js";
-import { inspectStandaloneLedger, mcpReadTools, readScopes, proposalScopes, standaloneTools, validStandaloneScopes } from "../services/standalone-runtime.js";
+import { inspectStandaloneLedger, sameBinding, readScopes, proposalScopes, standaloneTools, validLedgerScopes } from "../services/standalone-runtime.js";
 import { recordWorkspaceActivity } from "../db/workspace-activity.js";
 import { registerMcpSetupRoutes } from "./mcp-setup.js";
 
-const hostedScopes = ["ledger:read", "ledger:propose", "ledger:execute"];
+const hostedScopes = proposalScopes;
 const standaloneLabel = z.strictObject({ label: z.string() });
+const newConnection = standaloneLabel.extend({
+  expected_binding: z.strictObject({
+    source_id: z.string().min(1).max(255), branch: z.string().min(1).max(255),
+    config_version: z.string().min(1).max(255),
+  }),
+});
+const newHostedConnection = newConnection.extend({
+  branch: z.string().optional(), repository_id: z.string().optional(),
+});
 const standaloneToken = z.strictObject({
-  scopes: z.array(z.string()).refine(validStandaloneScopes).optional(),
+  scopes: z.array(z.string()).refine(validLedgerScopes).optional(),
   expires_in_days: z.number().optional(),
 });
 
@@ -50,9 +62,9 @@ function rowView(row: Awaited<ReturnType<typeof getMcpConnection>>) {
   return {
     id: row.id, label: row.label, status: row.status, branch: row.branch,
     repository_id: row.repositoryId, resource: row.resource, endpoint: endpointFor(row.id),
-    ...(row.standaloneSourceId && { binding: {
-      source_id: row.standaloneSourceId, branch: row.branch, config_version: row.configRevision,
-    } }),
+    binding: {
+      source_id: row.standaloneSourceId ?? row.repositoryId, branch: row.branch, config_version: row.configRevision,
+    },
     created_at: row.createdAt.toISOString(), revoked_at: row.revokedAt?.toISOString() ?? null,
   };
 }
@@ -78,6 +90,7 @@ export default async function mcpConnectionRoutes(app: FastifyInstance): Promise
       const check = await inspectStandaloneLedger(owner.userId, requestId, owner.binding);
       return {
         status: check.status, binding: owner.binding, request_id: requestId,
+        management_enabled: check.status === "ready" && !!check.managementId,
         capabilities: {
           developer_token: check.status === "ready", oauth: false,
           scopes: check.status !== "ready" ? [] : check.proposals ? proposalScopes : readScopes,
@@ -87,13 +100,14 @@ export default async function mcpConnectionRoutes(app: FastifyInstance): Promise
     }
     const target = await resolveHostedMcpTarget(request.user!.id, { requestId, logger: request.log });
     const ready = !!target && !!config.ledgerRuntimeSecret.trim();
-    const proposals = ready && hostedMcpProposalsAvailable();
-    const tools: string[] = ready ? Object.values(mcpReadTools) : [];
-    if (proposals) tools.push("prepare_change_set", "prepare_guide_change", "proposal_get", "proposal_apply", "operation_get");
+    const proposals = ready && !!target.ledger.management_id && hostedMcpProposalsAvailable();
+    const tools: string[] = ready ? readOperations.filter(name => name !== "ledger_simulate" || !!target.ledger.management_id) : [];
+    if (proposals) tools.push("prepare_change_set", "prepare_guide_change", "proposal_get", "operation_get");
     return {
       status: ready ? "ready" : "unavailable", request_id: requestId,
+      management_enabled: !!target?.ledger.management_id,
       binding: target && {
-        source_id: target.linked.repository.id, branch: target.linked.repository.default_branch || "main",
+        source_id: target.linked.repository.id, branch: target.defaultBranch,
         config_version: target.revision,
       },
       capabilities: {
@@ -110,7 +124,7 @@ export default async function mcpConnectionRoutes(app: FastifyInstance): Promise
       return {
         resource: config.mcpPublicBaseUrl,
         authorization_servers: [new URL("/api/auth", config.betterAuthUrl).toString().replace(/\/$/, "")],
-        scopes_supported: ["ledger:read", "ledger:propose", "ledger:execute"],
+        scopes_supported: ["ledger:read", "ledger:propose"],
         bearer_methods_supported: ["header"],
       };
     }
@@ -121,7 +135,7 @@ export default async function mcpConnectionRoutes(app: FastifyInstance): Promise
     return {
       resource: connection.resource,
       authorization_servers: [new URL("/api/auth", config.betterAuthUrl).toString().replace(/\/$/, "")],
-      scopes_supported: ["ledger:read", "ledger:propose", "ledger:execute"],
+      scopes_supported: ["ledger:read", "ledger:propose"],
       bearer_methods_supported: ["header"],
     };
   });
@@ -131,7 +145,7 @@ export default async function mcpConnectionRoutes(app: FastifyInstance): Promise
     return {
       resource: config.mcpPublicBaseUrl,
       authorization_servers: [new URL("/api/auth", config.betterAuthUrl).toString().replace(/\/$/, "")],
-      scopes_supported: ["ledger:read", "ledger:propose", "ledger:execute"],
+      scopes_supported: ["ledger:read", "ledger:propose"],
       bearer_methods_supported: ["header"],
     };
   });
@@ -143,7 +157,7 @@ export default async function mcpConnectionRoutes(app: FastifyInstance): Promise
     return {
       resource: connection.resource,
       authorization_servers: [new URL("/api/auth", config.betterAuthUrl).toString().replace(/\/$/, "")],
-      scopes_supported: ["ledger:read", "ledger:propose", "ledger:execute"],
+      scopes_supported: ["ledger:read", "ledger:propose"],
       bearer_methods_supported: ["header"],
     };
   });
@@ -158,7 +172,7 @@ export default async function mcpConnectionRoutes(app: FastifyInstance): Promise
     return {
       resource: connection.resource,
       authorization_servers: [new URL("/api/auth", config.betterAuthUrl).toString().replace(/\/$/, "")],
-      scopes_supported: ["ledger:read", "ledger:propose", "ledger:execute"],
+      scopes_supported: ["ledger:read", "ledger:propose"],
       bearer_methods_supported: ["header"],
     };
   });
@@ -166,7 +180,17 @@ export default async function mcpConnectionRoutes(app: FastifyInstance): Promise
   app.get("/mcp/connections", { preHandler: requireAuth }, async (request, reply) => {
     if (!config.mcpEnabled) return reply.code(404).send({ detail: "MCP is disabled" });
     const token = browserCsrfToken(request, reply);
-    return { csrf_token: token, connections: (await listMcpConnections(request.user!.id)).map(rowView) };
+    // This browser read runs on every visit, even when the ledger preflight
+    // remains mounted. Never trigger a second Git checkout to check a grant.
+    const userId = request.user!.id;
+    const owner = request.standaloneOwner;
+    const [connections, binding] = await Promise.all([
+      listMcpConnections(userId),
+      owner ? standaloneGuideBinding(owner.workspace.id, owner.binding,
+        owner.workspace.managementEnabled ? owner.workspace.managementVersion : null)
+        : currentHostedLedger({ userId, requireFreshHealth: true }).then(hostedGuideBinding),
+    ]);
+    return { csrf_token: token, connections: connections.map(rowView), guide_binding: binding };
   });
 
   app.post<{ Body: { branch?: string; repository_id?: string; label?: string } }>("/mcp/connections", { preHandler: requireAuth }, async (request, reply) => {
@@ -176,9 +200,13 @@ export default async function mcpConnectionRoutes(app: FastifyInstance): Promise
     if (!label) return reply.code(400).send({ detail: "Connection name must contain 1 to 120 characters" });
     const requestId = getOrCreateRequestId(request, reply);
     const rowId = randomUUID();
+    const parsed = (config.standalone ? newConnection : newHostedConnection).safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ detail: "A reviewed ledger binding is required", request_id: requestId });
+    const expected = parsed.data.expected_binding;
+    const changed = () => reply.code(409).send({ detail: "Ledger binding changed", request_id: requestId });
     if (config.standalone) {
-      if (!standaloneLabel.safeParse(request.body).success) return reply.code(400).send({ detail: "Only a connection name is accepted" });
       const owner = request.standaloneOwner!;
+      if (!sameBinding(owner.binding, expected)) return changed();
       const check = await inspectStandaloneLedger(owner.userId, requestId, owner.binding);
       if (check.status !== "ready") return reply.code(409).send({ detail: "Ledger unavailable", code: check.status, request_id: requestId });
       const row = await createStandaloneMcpConnection({
@@ -194,18 +222,26 @@ export default async function mcpConnectionRoutes(app: FastifyInstance): Promise
     const target = await resolveHostedMcpTarget(request.user!.id, { requestId, logger: request.log });
     if (!target) return reply.code(409).send({ detail: "GitHub and ledger setup must be verified before creating a connection." });
     const { workspace, linked, revision } = target;
+    if (!sameBinding({ source_id: linked.repository.id, branch: target.defaultBranch, config_version: revision }, expected)) return changed();
     if (request.body?.repository_id && request.body.repository_id !== linked.repository.id) return reply.code(400).send({ detail: "Repository is not enabled for this workspace" });
-    const branch = request.body?.branch?.trim() || linked.repository.default_branch || "main";
-    const token = await getMcpRepoToken({ workspaceId: workspace.id, installationId: linked.installation.installation_id, repositoryId: linked.repository.repo_id, accessMode: "read" });
-    if (!await validateMcpBranch({ fullName: linked.repository.full_name, branch, token })) return reply.code(400).send({ detail: "Branch does not exist" });
+    const branch = request.body?.branch ?? target.defaultBranch;
+    if (!validHostedBranch(branch)) return reply.code(400).send({ detail: "Invalid branch", request_id: requestId });
+    const token = await getMcpRepoToken({ workspaceId: workspace.id, installationId: linked.installation.installation_id, repositoryId: linked.repository.repo_id, userId: request.user!.id });
+    const branchStatus = await validateMcpBranch({ fullName: linked.repository.full_name, branch, token });
+    if (branchStatus === "missing") return reply.code(400).send({ detail: "Branch does not exist", request_id: requestId });
+    if (branchStatus === "denied") return reply.code(409).send({ code: "REPO_AUTH_FAILED", request_id: requestId });
+    if (branchStatus !== "ok") return reply.code(503).send({ code: "REPO_UNREACHABLE", request_id: requestId });
     // Every immutable connection endpoint is its own canonical OAuth resource.
     // Client links and token audiences use this endpoint; a token for the
     // server-wide base resource does not authorize a particular connection.
-    const row = await createMcpConnection({ id: rowId, userId: request.user!.id, workspaceId: workspace.id, repositoryId: linked.repository.id, branch, configRevision: revision, resource: endpointFor(rowId), label });
+    const row = await createBoundHostedMcpConnection({
+      id: rowId, userId: request.user!.id, workspaceId: workspace.id, repositoryId: linked.repository.id,
+      branch, configRevision: revision, resource: endpointFor(rowId), label,
+    }, expected.branch);
     if (config.mcpOAuthEnabled) {
       const oauthResourceBody = {
         name: `BeanPilot ${linked.repository.full_name}:${branch}`,
-        allowedScopes: ["openid", "profile", "email", "offline_access", "ledger:read", "ledger:propose", "ledger:execute"],
+        allowedScopes: ["openid", "profile", "email", "offline_access", "ledger:read", "ledger:propose"],
         accessTokenTtl: 15 * 60,
         refreshTokenTtl: 30 * 24 * 60 * 60,
       };
@@ -308,9 +344,8 @@ export default async function mcpConnectionRoutes(app: FastifyInstance): Promise
     if (config.standalone && !standaloneToken.safeParse(request.body ?? {}).success) {
       return reply.code(400).send({ detail: "Request ledger:read, optionally followed by ledger:propose" });
     }
-    const allowedScopes = config.standalone ? proposalScopes : hostedScopes;
-    const scopes = request.body?.scopes ?? (config.standalone ? readScopes : hostedScopes);
-    if (!Array.isArray(scopes) || scopes.length === 0 || scopes.length > 3 || scopes.some((scope) => !allowedScopes.includes(scope))) return reply.code(400).send({ detail: "Unsupported developer token scope" });
+    const scopes = request.body?.scopes ?? readScopes;
+    if (!Array.isArray(scopes) || !validLedgerScopes(scopes)) return reply.code(400).send({ detail: "Unsupported developer token scope" });
     const days = request.body?.expires_in_days ?? 90;
     if (![7, 30, 90].includes(days)) return reply.code(400).send({ detail: "Unsupported token lifetime" });
     // Apply the same live workspace, repository and ledger-binding gate used

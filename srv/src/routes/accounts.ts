@@ -59,7 +59,7 @@ export default async function accountRoutes(app: FastifyInstance) {
     }
 
     const agentReq: AccountsRequest = {
-      repo: { url: repo.url, token: repo.token },
+      repo,
       user_id: userId,
       request_id: requestId,
       ledger: storage.ledger,
@@ -85,6 +85,12 @@ export default async function accountRoutes(app: FastifyInstance) {
         user_id: userId,
         workspace_id: workspace.id,
       });
+      if (storage.kind === "github" && !await storage.isLedgerCurrent()) {
+        return reply.code(409).send({
+          status: "error", accounts: [], raw_accounts: [],
+          error: { code: "REPO_AUTH_FAILED", message: "Ledger selection changed", request_id: requestId },
+        });
+      }
       return result.data;
     }
 

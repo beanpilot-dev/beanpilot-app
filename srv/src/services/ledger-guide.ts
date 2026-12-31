@@ -1,3 +1,4 @@
+import { approvedVersion, runtimeLedger } from "./ledger-access.js";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
@@ -7,15 +8,24 @@ import { STANDALONE_TTL_MS } from "../lib/standalone-proposal-memory.js";
 import { getMcpRepoToken, invalidateExecutionToken } from "./github.js";
 import { resolveHostedMcpTarget, type ResolvedMcpConnection } from "./mcp-connections.js";
 import { canonicalJson, type RuntimeDispatchResult } from "./mcp-proposals.js";
-import { sameBinding, standaloneRequest, type DeploymentBinding } from "./standalone-runtime.js";
-import { standaloneFailure } from "./standalone-publication.js";
+import { bindingSchema, sameBinding, standaloneRequest, type DeploymentBinding } from "./standalone-runtime.js";
+import { publishSealedAction } from "./ledger-publication.js";
 import {
   guideChangeSchema, guideFailureCode, guideReviewSchema, GuideUnavailable,
   ledgerRevision, projectGuide, type GuideChange, type GuideInfo, type GuideReview,
 } from "./ledger-guide-contract.js";
 
 export { guideChangeSchema, guideReviewSchema, GuideUnavailable, type GuideChange, type GuideReview };
+
+// Keep the read failure separate from the public guide-edit error contract.
+// Only an explicit mismatch is evidence that a different ledger was selected.
+export class LedgerPreflightError extends GuideUnavailable {
+  constructor(readonly reason: "REPO_UNREACHABLE" | "REPO_AUTH_FAILED" | "BINDING_MISMATCH" | "LEDGER_UNAVAILABLE" = "LEDGER_UNAVAILABLE") {
+    super();
+  }
+}
 interface GuideBinding {
+  managementId?: string | null;
   workspaceId: string;
   repositoryId: string;
   branch: string;
@@ -39,46 +49,57 @@ const hash = (value: string) => createHash("sha256").update(value).digest("hex")
 const bindingOf = (target: Target): DeploymentBinding => ({
   source_id: target.repositoryId, branch: target.branch, config_version: target.configRevision,
 });
-const identity = ({ workspaceId, repositoryId, configRevision, branch }: Target): GuideBinding =>
-  ({ workspaceId, repositoryId, configRevision, branch });
+const identity = ({ workspaceId, repositoryId, configRevision, branch, managementId }: Target): GuideBinding =>
+  ({ workspaceId, repositoryId, configRevision, branch, managementId });
 export function sameGuideTarget(a: GuideBinding, b: GuideBinding): boolean {
-  return a.workspaceId === b.workspaceId && sameBinding(bindingOf(a), bindingOf(b));
+  return a.managementId === b.managementId && a.workspaceId === b.workspaceId && sameBinding(bindingOf(a), bindingOf(b));
 }
 
-async function ownerTarget(userId: string, requestId: string, write = false): Promise<Target> {
+async function ownerTarget(userId: string, requestId: string, approved?: OwnerGuidePreview): Promise<Target> {
   if (config.demo || !config.ledgerRuntimeSecret) throw new GuideUnavailable();
   if (config.standalone) {
     const owner = await getStandaloneOwner();
     if (!owner || owner.userId !== userId) throw new GuideUnavailable();
     const { source_id, branch, config_version } = owner.binding;
-    return { workspaceId: owner.workspace.id, repositoryId: source_id, branch, configRevision: config_version };
+    const managementId = owner.workspace.managementEnabled ? owner.workspace.managementVersion : null;
+    const target = { workspaceId: owner.workspace.id, repositoryId: source_id, branch, configRevision: config_version, managementId };
+    if (approved && (!managementId || !sameGuideTarget(approved, target)
+      || approvedVersion(approved.canonicalAction) !== managementId)) throw new GuideUnavailable();
+    return target;
   }
   const target = await resolveHostedMcpTarget(userId, { requestId });
   if (!target) throw new GuideUnavailable();
   const { workspace, linked: { installation, repository }, ledger, revision } = target;
+  const managementId = ledger.management_id;
+  const selected = { workspaceId: workspace.id, repositoryId: repository.id, branch: target.defaultBranch,
+    configRevision: revision, managementId };
+  if (approved && (!managementId || !sameGuideTarget(approved, selected)
+    || approvedVersion(approved.canonicalAction) !== managementId)) throw new GuideUnavailable();
   const token = await getMcpRepoToken({
     workspaceId: workspace.id, installationId: installation.installation_id,
-    repositoryId: repository.repo_id, accessMode: write ? "write" : "read",
+    repositoryId: repository.repo_id, userId,
+    publication: approved ? { purpose: "ledger", version: target.managementVersion } : undefined,
   });
-  return { workspaceId: workspace.id, repositoryId: repository.id, branch: repository.default_branch || "main",
-    configRevision: revision, hosted: { ledger, repo: { url: `https://github.com/${repository.full_name}.git`, token } } };
+  return { ...selected, hosted: { ledger, repo: {
+      url: `https://github.com/${repository.full_name}.git`, token, github_repository_id: String(repository.repo_id),
+    } } };
 }
 
 function hostedLayout({ ledger }: HostedAccess) {
   return { entry_path: ledger.entry_path, sidecar_main_path: ledger.sidecar_main_path, sidecar_write_dir: ledger.sidecar_write_dir };
 }
 
-async function callRuntime(target: Target, userId: string, requestId: string, operation: "preflight" | "prepare_guide_change" | "apply_sealed_plan",
-  args: Record<string, unknown>, approved?: { execution_id: string; expected_head_sha: string; sealed_action: Record<string, unknown> }) {
+async function callRuntime(target: Target, userId: string, requestId: string, operation: "preflight" | "prepare_guide_change",
+  args: Record<string, unknown>) {
   if (!config.ledgerRuntimeSecret || config.demo || config.standalone === Boolean(target.hosted)) throw new GuideUnavailable();
   const response = target.hosted ? await fetch(`${config.agentCoreUrl.replace(/\/$/, "")}/ledger/v1/execute`, {
-    method: "POST", redirect: "error", signal: AbortSignal.timeout(approved ? 110_000 : 30_000),
+    method: "POST", redirect: "error", signal: AbortSignal.timeout(30_000),
     headers: { "Content-Type": "application/json", "X-Agent-Core-Secret": config.ledgerRuntimeSecret, "X-Request-Id": requestId },
     body: JSON.stringify({
-      protocol_version: "ledger.v1", execution_id: randomUUID(), request_id: requestId, ...approved,
-      user_id: userId, operation, branch: target.branch, repo: target.hosted.repo, ledger: hostedLayout(target.hosted), arguments: args,
+      protocol_version: "ledger.v1", execution_id: randomUUID(), request_id: requestId,
+      user_id: userId, operation, branch: target.branch, repo: target.hosted.repo, ledger: runtimeLedger(target.hosted.ledger), arguments: args,
     }),
-  }) : await standaloneRequest(userId, requestId, operation, bindingOf(target), args, approved);
+  }) : await standaloneRequest(userId, requestId, operation, bindingOf(target), args);
   const body: unknown = await response.json();
   const failure = z.object({ status: z.literal("error"), receipt: z.never().optional(), error: z.object({ code: z.string() }) }).safeParse(body);
   if (target.hosted && failure.success && failure.data.error.code === "REPO_AUTH_FAILED") invalidateExecutionToken(target.hosted.repo.token);
@@ -87,39 +108,43 @@ async function callRuntime(target: Target, userId: string, requestId: string, op
 
 const preflight = z.object({
   status: z.literal("ok"), error: z.never().optional(), branch: z.string(), head_sha: ledgerRevision,
-  preflight: z.object({ status: z.literal("CLEAN") }), binding: z.unknown().optional(), guide: z.unknown().optional(),
-});
-
-const repairSnapshot = z.object({
-  status: z.literal("error"), branch: z.string(), head_sha: ledgerRevision,
-  preflight: z.object({ balance_errors_only: z.literal(true) }),
+  preflight: z.object({ status: z.enum(["CLEAN", "BALANCE_ERRORS", "UNCHECKED"]) }),
+  binding: z.unknown().optional(), guide: z.unknown().optional(),
 });
 
 export async function readGuideStatus(userId: string, requestId: string, target: Target,
   include = false, allowRepair = false): Promise<OwnerGuideStatus> {
-  const { response, body } = await callRuntime(target, userId, requestId, "preflight", include ? { include_guide: true } : {});
-  if (allowRepair && target.hosted) {
-    // Let the existing restricted balance-repair workflow load the ledger.
-    // It must never receive preferences or a memory mutation tool.
-    const repair = repairSnapshot.safeParse(body);
-    if (repair.success && repair.data.branch === target.branch) {
-      return { ...identity(target), head_sha: repair.data.head_sha };
-    }
+  const { response, body, failureCode } = await callRuntime(target, userId, requestId, "preflight", include ? { include_guide: true } : {});
+  if (failureCode === "REPO_UNREACHABLE" || failureCode === "REPO_AUTH_FAILED" || failureCode === "BINDING_MISMATCH") {
+    throw new LedgerPreflightError(failureCode);
   }
   const parsed = preflight.safeParse(body);
-  if (!response.ok || !parsed.success || parsed.data.branch !== target.branch
-    || (!target.hosted && !isDeepStrictEqual(parsed.data.binding, bindingOf(target)))) throw new GuideUnavailable();
+  if (!response.ok || !parsed.success || (!target.hosted && !bindingSchema.safeParse(parsed.data.binding).success)) {
+    throw new LedgerPreflightError();
+  }
+  if (parsed.data.branch !== target.branch || (!target.hosted && !isDeepStrictEqual(parsed.data.binding, bindingOf(target)))) {
+    throw new LedgerPreflightError("BINDING_MISMATCH");
+  }
+  const { status } = parsed.data.preflight;
+  // Preparation, clear and undo require clean validation. Raw reads keep only the binding.
+  if (status !== "CLEAN" && !allowRepair) throw new GuideUnavailable();
+  if (status === "UNCHECKED") return { ...identity(target), head_sha: parsed.data.head_sha };
   // Editability is private owner UI metadata, never part of MCP's guide projection.
-  const editable = include && z.object({ editable: z.literal(true) }).safeParse(parsed.data.guide).success;
+  const editable = status === "CLEAN" && include && z.object({ editable: z.literal(true) }).safeParse(parsed.data.guide).success;
   return { ...identity(target), head_sha: parsed.data.head_sha, editable, guide: projectGuide(parsed.data.guide, include) };
 }
 
+export async function readBoundGuide(userId: string, requestId: string, include: boolean, allowRepair: boolean): Promise<OwnerGuideStatus> {
+  const target = await ownerTarget(userId, requestId);
+  const status = await readGuideStatus(userId, requestId, target, include, allowRepair);
+  if (!sameGuideTarget(target, await ownerTarget(userId, requestId))) throw new LedgerPreflightError("BINDING_MISMATCH");
+  return status;
+}
+
+// Document and edit callers only need to know whether a verified view exists.
 export async function ownerGuideStatus(userId: string, requestId: string, include = false, allowRepair = false): Promise<OwnerGuideStatus | null> {
-  try {
-    const target = await ownerTarget(userId, requestId);
-    const status = await readGuideStatus(userId, requestId, target, include, allowRepair);
-    return (status.guide || allowRepair) && sameGuideTarget(target, await ownerTarget(userId, requestId)) ? status : null;
-  } catch { return null; }
+  const status = await readBoundGuide(userId, requestId, include, allowRepair).catch(() => null);
+  return status?.guide || allowRepair ? status : null;
 }
 
 const reviewSchema = z.object({
@@ -145,7 +170,8 @@ export function projectGuidePreview(body: unknown, userId: string, target: Targe
   if (!result.success) throw new GuideUnavailable();
   const { base_head_sha, head_sha, branch, action, review } = result.data;
   const safe = reviewSchema.safeParse(review);
-  const binding = { base_head_sha, branch, owner: userId, ...(target.hosted
+  if (!target.managementId) throw new GuideUnavailable();
+  const binding = { base_head_sha, branch, owner: userId, management_id: target.managementId, ...(target.hosted
     ? { ledger: hostedLayout(target.hosted), source_digest: hash(target.hosted.repo.url) }
     : { deployment: bindingOf(target) }) };
   if (!safe.success || branch !== target.branch || base_head_sha !== head_sha || head_sha !== args.expected_head_sha
@@ -183,9 +209,16 @@ export async function prepareGuide(userId: string, requestId: string, target: Ta
   return preview;
 }
 
-export async function prepareOwnerGuide(userId: string, requestId: string, args: GuideChange, undoParent?: string): Promise<OwnerGuidePreview | null> {
+export async function prepareOwnerGuide(
+  userId: string, requestId: string, expected: OwnerGuideStatus, args: GuideChange, undoParent?: string,
+): Promise<OwnerGuidePreview | null> {
   try {
     const target = await ownerTarget(userId, requestId);
+    // Two branches or repositories can point at exactly the same commit.
+    // Never dispatch a private draft to a new selection, even for a preview.
+    if (!sameGuideTarget(expected, target) || expected.head_sha !== args.expected_head_sha) {
+      throw new GuideUnavailable();
+    }
     const preview = await prepareGuide(userId, requestId, target, args, undoParent);
     if (!sameGuideTarget(target, await ownerTarget(userId, requestId))) throw new GuideUnavailable();
     return preview;
@@ -194,33 +227,16 @@ export async function prepareOwnerGuide(userId: string, requestId: string, args:
   }
 }
 
-export async function publishGuide(userId: string, requestId: string, operationId: string,
-  target: Target, baseHeadSha: string, action: Record<string, unknown>): Promise<RuntimeDispatchResult> {
-  try {
-    const { response, body, failureCode } = await callRuntime(target, userId, requestId, "apply_sealed_plan", {}, {
-      execution_id: operationId, expected_head_sha: baseHeadSha, sealed_action: {
-        owner_user_id: userId, branch: target.branch, base_head_sha: baseHeadSha,
-        payload_digest: "sha256:" + hash(canonicalJson(action, true)), canonical_action: action,
-      },
-    });
-    const parsed = z.object({ status: z.literal("ok"), error: z.never().optional(), receipt: z.object({
-      status: z.literal("published"), commit_sha: ledgerRevision, branch: z.literal(target.branch), operation_id: z.literal(operationId),
-    }) }).safeParse(body);
-    if (response.ok && parsed.success && parsed.data.receipt.commit_sha !== baseHeadSha) {
-      return { outcome: "succeeded", receipt: parsed.data.receipt };
-    }
-    if (response.status < 500 && failureCode && standaloneFailure(failureCode)) {
-      return { outcome: "failed", code: failureCode };
-    }
-  } catch { /* No retry after an ambiguous handoff. */ }
-  return { outcome: "unknown" };
-}
-
 export async function publishOwnerGuide(userId: string, requestId: string, operationId: string,
   preview: OwnerGuidePreview): Promise<RuntimeDispatchResult> {
   try {
-    const target = await ownerTarget(userId, requestId, true);
+    if (preview.expiresAt.getTime() <= Date.now()) return { outcome: "failed", code: "BINDING_MISMATCH" };
+    const target = await ownerTarget(userId, requestId, preview);
     if (!sameGuideTarget(target, preview) || preview.expiresAt.getTime() <= Date.now()) return { outcome: "failed", code: "BINDING_MISMATCH" };
-    return publishGuide(userId, requestId, operationId, target, preview.baseHeadSha, preview.canonicalAction);
+    return publishSealedAction(bindingOf(target), operationId, requestId, {
+      owner_user_id: userId, branch: target.branch, base_head_sha: preview.baseHeadSha,
+      payload_digest: "sha256:" + hash(canonicalJson(preview.canonicalAction, true)),
+      canonical_action: preview.canonicalAction,
+    }, target.hosted);
   } catch { return { outcome: "failed", code: "BINDING_MISMATCH" }; }
 }

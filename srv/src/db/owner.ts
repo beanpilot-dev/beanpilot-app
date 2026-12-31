@@ -4,7 +4,7 @@ import { requireStandaloneConfig } from "../config.js";
 import { checkDatabaseConnection, closePool, verifyDatabaseSchema } from "./pool.js";
 import { configureStandaloneOwner } from "./standalone.js";
 
-async function readCredentials(command: "init" | "rebind"): Promise<unknown> {
+async function readCredentials(command: "init" | "rebind" | "model-import"): Promise<unknown> {
   if (!process.stdin.isTTY) {
     let data = "";
     for await (const chunk of process.stdin.setEncoding("utf8")) {
@@ -37,19 +37,26 @@ async function readCredentials(command: "init" | "rebind"): Promise<unknown> {
 
 async function run() {
   const command = process.argv[2];
-  if (process.argv.length !== 3 || (command !== "init" && command !== "rebind")) {
-    return { ok: false, code: "expected_init_or_rebind" };
+  const replace = command === "model-import" && process.argv.length === 4 && process.argv[3] === "--replace";
+  if ((!replace && process.argv.length !== 3) || (command !== "init" && command !== "rebind" && command !== "model-import")) {
+    return { ok: false, code: "expected_init_rebind_or_model_import" };
   }
   requireStandaloneConfig();
   await checkDatabaseConnection();
   await verifyDatabaseSchema();
-  return configureStandaloneOwner(command, await readCredentials(command));
+  const input = await readCredentials(command);
+  if (command === "model-import") {
+    const { importStandaloneModel } = await import("./model-import.js");
+    return importStandaloneModel(input, replace);
+  }
+  return configureStandaloneOwner(command, input);
 }
 
 try {
   const result = await run();
   if (result.ok) {
-    console.log("Owner configured. Ledger status", result.code);
+    if (process.argv[2] === "model-import") console.log("Personal model configured.", result.code);
+    else console.log("Owner configured. Ledger status", result.code);
   } else {
     console.error("Owner configuration failed", result.code);
     process.exitCode = 1;

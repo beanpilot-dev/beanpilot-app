@@ -1,4 +1,4 @@
-import { Cable, History, KeyRound, LayoutDashboard, LogOut, PanelLeftClose, PanelLeftOpen, SquarePen, X } from 'lucide-react'
+import { BookOpen, Cable, ClipboardCheck, History, KeyRound, LayoutDashboard, LogOut, PanelLeftClose, PanelLeftOpen, SquarePen, X } from 'lucide-react'
 import { useEffect, useRef, useState, type MouseEvent } from 'react'
 import type { Conversation } from '../api/contracts/chat'
 import { isPendingConversationTitle } from '../api/conversations'
@@ -7,9 +7,13 @@ import { t } from '../i18n'
 import { appPath } from '../runtime'
 import { Brand } from './Brand'
 import { Dialog } from './Dialog'
+import type { ApprovalIndicator } from '../hooks/useApprovalSummary'
+import { ApprovalBadge, approvalLabel } from './ApprovalIndicator'
 
 export const workspacePages = {
   overview: { path: '/', section: 'overview.pageMenuLabel', label: 'overview.navOverview', icon: LayoutDashboard },
+  approvals: { path: '/approvals', section: 'overview.pageMenuLabel', label: 'approvals.title', icon: ClipboardCheck },
+  guide: { path: '/ledger-guide', section: 'overview.pageMenuLabel', label: 'guide.title', icon: BookOpen },
   mcp: { path: '/mcp', section: 'nav.manage', label: 'mcpConnections.title', icon: Cable },
   models: { path: '/models', section: 'nav.manage', label: 'model.settings', icon: KeyRound },
 } as const
@@ -24,11 +28,13 @@ interface HistoryProps {
 export interface SidebarProps extends HistoryProps {
   page: keyof typeof workspacePages | 'playground'
   connections: boolean
+  guide?: boolean
   models?: boolean
+  approvals?: ApprovalIndicator
   canCreate: boolean
   canReadHistory: boolean
   draftActive?: boolean
-  onNavigate: (path: '/' | '/mcp' | '/models') => void
+  onNavigate: (path: (typeof workspacePages)[keyof typeof workspacePages]['path']) => void
   onNew: () => void
   onSignOut: () => void
 }
@@ -90,7 +96,7 @@ function ConversationHistory({ activeId, conversations, loading, onSelect }: His
 }
 
 export function SidebarView({
-  page, connections, models, canCreate, canReadHistory, onNavigate, onSignOut,
+  page, connections, guide, models, approvals, canCreate, canReadHistory, onNavigate, onSignOut,
   activeId, draftActive, onSelect, onNew, collapsed, onToggle, onClose, conversations, loading,
 }: Props) {
   const [recentsOpen, setRecentsOpen] = useState(false)
@@ -101,6 +107,7 @@ export function SidebarView({
     onSelect={(conversation) => { setRecentsOpen(false); onClose?.(); onSelect(conversation) }} />
   const toggleLabel = onClose ? t('nav.close') : collapsed ? t('app.pinSidebar') : t('app.unpinSidebar')
   const management = [...(connections ? [workspacePages.mcp] : []), ...(models ? [workspacePages.models] : [])]
+  const workspace = [workspacePages.overview, ...(approvals ? [workspacePages.approvals] : []), ...(guide ? [workspacePages.guide] : [])]
   const Toggle = onClose ? X : collapsed ? PanelLeftOpen : PanelLeftClose
 
   return (
@@ -114,15 +121,18 @@ export function SidebarView({
           </button>
         </div>
         <div className="sidebar__scroll">
-          {[[workspacePages.overview], management].map(group => group.length > 0 && (
+          {[workspace, management].map(group => group.length > 0 && (
             <div className="sidebar__group" key={group[0].section}>
               <div className="sidebar__heading">{t(group[0].section)}</div>
               {group.map(({ path, label, icon: Icon }) => (
-                <a key={path} className="sidebar__item" href={appPath(path)} title={t(label)} aria-label={t(label)}
+                <a key={path} className="sidebar__item" href={appPath(path)}
+                  title={path === '/approvals' && approvals ? approvalLabel(approvals) : t(label)}
+                  aria-label={path === '/approvals' && approvals ? approvalLabel(approvals) : t(label)}
                   aria-current={page !== 'playground' && workspacePages[page].path === path ? 'page' : undefined}
                   onClick={(event) => follow(event, () => { onClose?.(); onNavigate(path) })}>
                   <Icon size={18} aria-hidden="true" />
                   <span>{t(label)}</span>
+                  {path === '/approvals' && approvals && <ApprovalBadge {...approvals} />}
                 </a>
               ))}
             </div>

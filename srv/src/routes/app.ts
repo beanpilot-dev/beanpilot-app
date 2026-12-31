@@ -1,10 +1,12 @@
 import { FastifyInstance } from "fastify";
 import { getPool } from "../db/pool.js";
+import { hasVisibleConversation } from "../db/conversations.js";
 import { modelScope, selectionState } from "../services/model-policy.js";
 import { config } from "../config.js";
 import { getStandaloneOwner } from "../db/standalone.js";
 import { getOrCreateRequestId, logOperationalEvent } from "../lib/logging.js";
 import { requireAuth } from "../middleware/auth.js";
+import { browserCsrfToken } from "../lib/mcp-browser.js";
 import { rateLimit } from "../middleware/rate-limit.js";
 import { checkStandaloneWorkspace } from "../services/standalone-runtime.js";
 
@@ -33,6 +35,7 @@ export default async function appRoutes(app: FastifyInstance) {
     // a separate check, so a failed preflight never hides the repair path.
     app.get("/app/capabilities", { preHandler: requireAuth }, async (request, reply) => {
       reply.header("Cache-Control", "no-store");
+      if (!request.headers.authorization) browserCsrfToken(request, reply);
       let canCreateConversation = !config.standalone && Boolean(config.llmApiKey);
       let canReadConversations = canCreateConversation;
       let canManageModels = false;
@@ -47,14 +50,11 @@ export default async function appRoutes(app: FastifyInstance) {
         canManageModels = hasModelSettings;
         if (hasModelSettings || config.standalone) canCreateConversation = Boolean(response.selected?.available);
         if (scope.binding || !canCreateConversation) {
-          const previous = await getPool().query(`SELECT 1 FROM conversations WHERE workspace_id=$1 AND user_id=$2
-            AND standalone_binding_id IS NOT DISTINCT FROM $3::text LIMIT 1`, [scope.workspaceId, scope.userId, scope.binding ? scope.bindingId : null]);
-          canReadConversations = canCreateConversation || Boolean(previous.rowCount);
+          canReadConversations = canCreateConversation || await hasVisibleConversation(scope.userId);
           if (scope.binding) hasModelSettings ||= canReadConversations;
         } else canReadConversations = true;
       } else if (!config.standalone && !canReadConversations) {
-        const previous = await getPool().query("SELECT 1 FROM conversations WHERE user_id=$1 LIMIT 1", [request.user!.id]);
-        canReadConversations = Boolean(previous.rowCount);
+        canReadConversations = await hasVisibleConversation(request.user!.id);
       }
       return {
         canCreateConversation, canReadConversations, canManageModels, hasModelSettings,

@@ -55,6 +55,10 @@ interface PendingActionPreviewItem extends ReconciliationPreviewFields {
 
 export interface PendingActionDisplaySummary extends ReconciliationPreviewFields {
   items?: PendingActionPreviewItem[]
+  review?: Record<string, unknown>
+  impact?: unknown
+  target_files?: string[]
+  base_head_sha?: string
   kind?: string | null
   title?: string | null
   summary?: string | null
@@ -76,9 +80,12 @@ export interface PendingActionDisplaySummary extends ReconciliationPreviewFields
 }
 
 export interface PendingActionSummary {
+  /** In-memory deadline derived from the server clock. Never sent to a decision endpoint. */
+  localDeadline?: number
   id: string
   conversation_id?: string | null
   workflow_id?: string | null
+  payload_digest?: string
   state?: 'pending' | 'awaiting_approval' | 'active' | 'claimed' | 'applied' | 'confirmed' | 'discarded' | 'superseded' | 'expired' | 'failed' | string
   action_type?: string | null
   title?: string | null
@@ -99,7 +106,15 @@ export interface PendingActionSummary {
   metadata?: Record<string, unknown> | null
 }
 
+// A publication may be running without a model run or an active preview.
+export interface PublicationState {
+  workflow_id: string
+  state: 'publishing' | 'queued' | 'confirming_receipt' | 'reconciliation_required'
+}
+
 export interface PendingActionResolutionResponse {
+  now?: string
+  publication_states?: PublicationState[]
   status: 'confirmed' | 'discarded' | 'superseded' | 'running' | 'succeeded' | 'failed' | string
   summary?: {
     total?: number
@@ -128,21 +143,18 @@ export interface PendingActionResolutionResponse {
   updated_at?: string | null
   message?: string | null
   request_id?: string | null
-  continuation?: {
-    continue_after_approval: true
-    continuation_reason?: string | null
-    next_intent_summary: string
-  } | null
 }
 
 export interface ChatChunk {
+  now?: string
+  publication_states?: PublicationState[]
   is_task_complete: boolean
   require_user_input: boolean
   content: string
   review_id?: string
   guide?: unknown
   diff?: string
-  type?: 'guide_updated' | 'guide_unknown' | 'guide_skipped' | 'guide_review' | 'guide_unchanged' | 'error' | 'fatal' | 'history_snapshot' | 'conversation_created' | 'conversation_title_updated' | 'activity' | 'run_status' | 'processing_state' | 'approval_required' | 'awaiting_approval' | 'pending_action'
+  type?: 'guide_updated' | 'guide_unknown' | 'guide_skipped' | 'guide_review' | 'guide_unchanged' | 'error' | 'fatal' | 'history_snapshot' | 'conversation_created' | 'conversation_title_updated' | 'activity' | 'run_status' | 'processing_state' | 'approval_required' | 'awaiting_approval' | 'pending_action' | 'tool_detail'
   messages?: PersistedHistoryMessage[]
   structured_messages?: StructuredConversationMessage[]
   agent_runs?: AgentRunSummary[]
@@ -235,6 +247,7 @@ export interface StructuredConversationMessage {
   blocks: ConversationBlock[]
   content: string | null
   source: string | null
+  stored_tool_run?: { id: string; workflow_id: string | null; status: 'succeeded' | 'failed' }
   created_at: string
   updated_at: string
 }
@@ -281,6 +294,8 @@ export interface AgentRunSummary {
 }
 
 export interface ConversationHistory {
+  now?: string
+  publication_states?: PublicationState[]
   history_page?: { after: number; anchor_id: string | null; has_more: boolean; revision: string }
   conversation: Conversation
   messages: PersistedHistoryMessage[]

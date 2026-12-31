@@ -1,20 +1,20 @@
+import { browserMutationError } from "../lib/mcp-browser.js";
+import { chatDecisionAccess, publicReceipt } from "../services/approval-inbox.js";
 import { config } from "../config.js";
 import { getConversation } from "../db/conversations.js";
 import { FastifyInstance } from "fastify";
 import { resolveWorkspaceStorage } from "../services/workspace-storage.js";
-import { PendingActionApplicationService, requireClaimId, continuationFromAction } from "../services/pending-action-application.js";
+import { PendingActionApplicationService, requireClaimId } from "../services/pending-action-application.js";
 import {
-  appendPendingActionBatchUserReceipts,
-  appendPendingActionResolutionMessage,
   appendPendingActionUserReceipt,
   buildPendingActionResolutionHistory,
-  terminalReceiptText,
+  PendingHistoryUnavailable,
+  recordDecisionHistory,
   userReceiptText,
 } from "../services/pending-action-history.js";
 import {
   type BatchActionResult,
   batchConfirmResponse,
-  batchStatusForResolvedAction,
   confirmActiveBatch,
 } from "../services/pending-action-batch.js";
 import { requireAuth } from "../middleware/auth.js";
@@ -22,15 +22,14 @@ import { requireOwnerWorkspace } from "../db/workspaces.js";
 import {
   claimPendingAction,
   discardPendingAction,
-  failActivePendingAction,
-  getPendingAction,
-  listActivePendingActionsForWorkflow,
+  pendingActionSource,
+  matchesReviewedMembers,
+  sameReviewedMembers,
   listPendingActionsForWorkflow,
   PendingActionRecord,
   releaseClaimBeforePublish,
-  setWorkflowTerminalStatus,
   summarizePendingAction,
-  supersedeActivePendingActionsForWorkflow,
+  resolveReviewedBatch,
   supersedePendingAction,
 } from "../db/workflows.js";
 import { recordRequestUsage } from "../db/usage-events.js";
@@ -46,18 +45,34 @@ import { rateLimit } from "../middleware/rate-limit.js";
 interface ResolutionBody {
   idempotency_key?: string;
   instructions?: string;
+  reviewed_members?: unknown;
 }
 
 const pendingActionApplication = new PendingActionApplicationService();
 
-export default async function pendingActionRoutes(app: FastifyInstance) {
+export default async function pendingActionRoutes(app: FastifyInstance, options: { wakeFollowups?: () => void } = {}) {
   app.addHook("preHandler", requireAuth);
   app.addHook("preHandler", rateLimit("pendingAction"));
+  if (!config.demo) app.addHook("preHandler", async (request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    if (request.headers.authorization || browserMutationError(request)) {
+      return reply.code(403).send({ status: "error", error: { code: "BROWSER_ONLY",
+        message: "Use the signed-in browser to review this change.", request_id: getOrCreateRequestId(request, reply) } });
+    }
+  });
+  app.setErrorHandler((error, request, reply) => {
+    if (!(error instanceof PendingHistoryUnavailable)) throw error;
+    return reply.code(404).send({
+      status: "error", error: { code: "NOT_FOUND", message: "Conversation not found",
+        request_id: getOrCreateRequestId(request, reply) },
+    });
+  });
   if (config.standalone) app.addHook("preHandler", async (request, reply) => {
     // Core combines a standalone turn into one sealed change set.
     const { id } = request.params as { id?: string };
-    const action = id ? await getPendingAction(id) : null;
-    const conversation = action && await getConversation(action.conversation_id);
+    const workspaceId = request.standaloneOwner?.workspace.id;
+    const source = id && workspaceId ? await pendingActionSource(id, workspaceId) : null;
+    const conversation = source && await getConversation(source.conversationId);
     if (request.headers.authorization || !conversation || conversation.user_id !== request.user!.id
       || conversation.workspace_id !== request.standaloneOwner?.workspace.id) {
       return reply.code(404).send({ detail: "Not found" });
@@ -73,37 +88,24 @@ export default async function pendingActionRoutes(app: FastifyInstance) {
       const workspace = await requireOwnerWorkspace(userId);
       const workflowId = request.params.workflowId;
       const resolutionIdempotencyKey = safeResolutionKey(request.body?.idempotency_key) ?? requestId;
-      const allWorkflowActions = await listPendingActionsForWorkflow({ workflowId, workspaceId: workspace.id });
-      if (allWorkflowActions.length === 0) {
+      const { actions, reviewable } = await visibleWorkflowActions(workflowId, workspace.id, userId);
+      if (actions.length === 0) {
         reply.code(404);
         return { status: "error", error: { code: "NOT_FOUND", message: "Workflow not found", request_id: requestId } };
       }
 
-      const conversationId = allWorkflowActions[0].conversation_id;
-      const activeActions = await listActivePendingActionsForWorkflow({ workflowId, workspaceId: workspace.id });
-      if (activeActions.length === 0) {
-        const results: BatchActionResult[] = [];
-        const appliedActions = allWorkflowActions.filter((action) => action.state === "applied");
-        await appendPendingActionBatchUserReceipts({
-          actions: appliedActions,
-          actionKind: "confirm",
-          textForAction: (_action, index, total) => userReceiptText("confirm", index, total),
-        });
-        for (const action of allWorkflowActions) {
-          results.push({
-            pending_action_id: action.id,
-            status: batchStatusForResolvedAction(action),
-            receipt: action.result_receipt,
-          });
-          await appendPendingActionResolutionMessage({
-            action,
-            text: terminalReceiptText(action),
-          });
+      const members = request.body?.reviewed_members;
+      if (!reviewable || actions.length < 2 || !matchesReviewedMembers(actions, members)) {
+        // A crash after publication may leave only the durable result. An
+        // exact retry can repair the timeline, never claim a remaining member.
+        if (actions.length > 1 && sameReviewedMembers(actions, members)
+          && actions.some(action => action.claimed_by_user_id === userId && ["applied", "failed"].includes(action.state))
+          && actions.every(action => !action.claimed_by_user_id || action.claimed_by_user_id === userId)) {
+          await recordDecisionHistory("confirm", actions);
         }
-        const history = await buildPendingActionResolutionHistory(conversationId, requestId);
-        return batchConfirmResponse(results, history);
+        return reply.code(409).send(resolutionConflict(requestId));
       }
-
+      const conversationId = actions[0].conversation_id;
       const storage = await resolveWorkspaceStorage(workspace, {
         logger: app.log,
         requestId,
@@ -115,50 +117,44 @@ export default async function pendingActionRoutes(app: FastifyInstance) {
         return { status: "error", error: { code: "SETUP_REQUIRED", message: "Workspace ledger setup is incomplete", request_id: requestId } };
       }
 
-      // A running publication must be reconciled before any sibling is retried.
-      if (activeActions.some((action) => action.state !== "active")) {
-        const history = await buildPendingActionResolutionHistory(conversationId, requestId);
-        return batchConfirmResponse(allWorkflowActions.map((action) => ({
-          pending_action_id: action.id, status: batchStatusForResolvedAction(action), receipt: action.result_receipt,
-        })), history);
+      const checked = await dispatchCheckPendingActionBatch({
+        pending_actions: actions.map((action) => action.opaque_payload), ledger: storage.ledger,
+      }, { logger: app.log, requestId, userId, conversationId }).catch(() => null);
+      if (!checked?.ok || !checked.data || !["ok", "error"].includes(checked.data.status ?? "")) {
+        reply.code(502);
+        return { status: "error", error: { code: "BATCH_CHECK_UNAVAILABLE", message: "Could not verify this change set. No changes were attempted.", request_id: requestId } };
       }
-      if (activeActions.length > 1) {
-        const checked = await dispatchCheckPendingActionBatch({
-          pending_actions: activeActions.map((action) => action.opaque_payload), ledger: storage.ledger,
-        }, { logger: app.log, requestId, userId, conversationId }).catch(() => null);
-        if (!checked?.ok || !checked.data || !["ok", "error"].includes(checked.data.status ?? "")) {
+      // Older Core releases checked only file and semantic conflicts. Any
+      // member sealed to a particular HEAD also depends on the entire ledger.
+      // One publish changes that HEAD even when all written files are disjoint.
+      const revisionBound = actions.some(({ opaque_payload }) => {
+        const spec = opaque_payload.execution_spec;
+        return spec && typeof spec === "object" && ("base_head_sha" in spec || "runtime_binding" in spec);
+      });
+      if (checked.data.status === "error" || revisionBound) {
+        if (checked.data.status === "error" && checked.data.publication_outcome !== "not_published") {
           reply.code(502);
           return { status: "error", error: { code: "BATCH_CHECK_UNAVAILABLE", message: "Could not verify this change set. No changes were attempted.", request_id: requestId } };
         }
-        if (checked.data.status === "error") {
-          if (checked.data.publication_outcome !== "not_published") {
-            reply.code(502);
-            return { status: "error", error: { code: "BATCH_CHECK_UNAVAILABLE", message: "Could not verify this change set. No changes were attempted.", request_id: requestId } };
-          }
-          const results: BatchActionResult[] = [];
-          const code = checked.data.error?.code === "INTEGRITY_FAILED" ? "INTEGRITY_FAILED" : "BATCH_REPREPARE_REQUIRED";
-          for (const action of activeActions) {
-            const failed = await failActivePendingAction({
-              actionId: action.id, workspaceId: workspace.id, userId, resolutionIdempotencyKey,
-              failureCode: code, receipt: { status: "not_published", failure_code: code }, updateWorkflowStatus: false,
-            });
-            if (failed) await appendPendingActionResolutionMessage({ action: failed, text: terminalReceiptText(failed) });
-            results.push({ pending_action_id: action.id, status: failed ? "failed" : "in_progress",
-              error: { code, message: "No changes were attempted. Prepare and review a new change set.", request_id: requestId } });
-          }
-          if (results.every((result) => result.status === "failed")) await setWorkflowTerminalStatus({ workflowId, status: "failed" });
-          return batchConfirmResponse(results, await buildPendingActionResolutionHistory(conversationId, requestId));
+        const code = checked.data.error?.code === "INTEGRITY_FAILED" ? "INTEGRITY_FAILED" : "BATCH_REPREPARE_REQUIRED";
+        const failed = await resolveReviewedBatch({
+          workflowId, workspaceId: workspace.id, members, userId, resolutionIdempotencyKey, state: "failed", failureCode: code,
+          onDecision: (group, tx) => recordDecisionHistory("confirm", group, tx),
+        });
+        if (!failed) return reply.code(409).send(resolutionConflict(requestId));
+        const results: BatchActionResult[] = [];
+        for (const action of failed) {
+          results.push({ pending_action_id: action.id, status: "failed",
+            error: { code, message: "No changes were attempted. Prepare and review a new change set.", request_id: requestId } });
         }
+        return {
+          ...batchConfirmResponse(results, await buildPendingActionResolutionHistory(conversationId, requestId)),
+          status: "failed", publication_outcome: "not_published",
+        };
       }
 
-      const { results, continuation, authorizationDenied } = await confirmActiveBatch({
-        workflowId,
-        userId,
-        workspaceId: workspace.id,
-        requestId,
-        resolutionIdempotencyKey,
-        actions: allWorkflowActions,
-        activeActions,
+      const batch = await confirmActiveBatch({
+        workflowId, userId, workspaceId: workspace.id, requestId, resolutionIdempotencyKey, actions, members,
         apply: (action) => pendingActionApplication.apply({
           logger: app.log,
           logContext: requestLogContext(request, requestId),
@@ -172,6 +168,8 @@ export default async function pendingActionRoutes(app: FastifyInstance) {
         }),
       });
 
+      if (!batch) return reply.code(409).send(resolutionConflict(requestId));
+      const { authorizationDenied, results } = batch;
       if (authorizationDenied && !results.some(({ status }) => status === "applied" || status === "in_progress")) {
         reply.code(400);
         return { status: "error", error: { code: "REPO_AUTH_FAILED", message: "Repository authorization failed", request_id: requestId } };
@@ -183,7 +181,7 @@ export default async function pendingActionRoutes(app: FastifyInstance) {
         workspace_id: workspace.id,
         conversation_id: conversationId,
         workflow_id: workflowId,
-        action_count: activeActions.length,
+        action_count: actions.length,
         applied_count: results.filter((result) => result.status === "applied" || result.status === "already_resolved").length,
         failed_count: results.filter((result) => result.status === "failed" || result.status === "not_claimable").length,
         skipped_count: results.filter((result) => result.status === "skipped").length,
@@ -201,146 +199,51 @@ export default async function pendingActionRoutes(app: FastifyInstance) {
         },
       });
       const history = await buildPendingActionResolutionHistory(conversationId, requestId);
-      return batchConfirmResponse(results, history, continuation);
-    },
-  );
-
-  app.post<{ Params: { workflowId: string }; Body: ResolutionBody }>(
-    "/workflows/:workflowId/request-changes-all",
-    async (request, reply) => {
-      const requestId = getOrCreateRequestId(request, reply);
-      const userId = request.user!.id;
-      const workspace = await requireOwnerWorkspace(userId);
-      const workflowId = request.params.workflowId;
-      const resolutionIdempotencyKey = safeResolutionKey(request.body?.idempotency_key) ?? requestId;
-      const actions = await listPendingActionsForWorkflow({ workflowId, workspaceId: workspace.id });
-      if (actions.length === 0) {
-        reply.code(404);
-        return { status: "error", error: { code: "NOT_FOUND", message: "Workflow not found", request_id: requestId } };
-      }
-      const superseded = await supersedeActivePendingActionsForWorkflow({
-        workflowId,
-        workspaceId: workspace.id,
-        userId,
-        resolutionIdempotencyKey,
-      });
-      if (superseded === null) {
-        reply.code(409);
-        return { status: "error", error: {
-          code: "PENDING_ACTION_IN_PROGRESS", message: "An action is already being applied", request_id: requestId,
-        } };
-      }
-      const resultActions = superseded.length > 0 ? superseded : actions;
-      await appendPendingActionBatchUserReceipts({
-        actions: resultActions.filter((action) =>
-          action.state === "superseded" || superseded.some((supersededAction) => supersededAction.id === action.id),
-        ),
-        actionKind: "request_changes",
-        textForAction: (_action, index, total) => userReceiptText("request_changes", index, total),
-      });
-      for (const action of resultActions) {
-        await appendPendingActionResolutionMessage({
-          action,
-          text: terminalReceiptText(action),
-        });
-      }
-      const history = await buildPendingActionResolutionHistory(actions[0].conversation_id, requestId);
-      await recordPendingActionUsage(app, {
-        requestId,
-        userId,
-        workspaceId: workspace.id,
-        conversationId: actions[0].conversation_id,
-        eventType: "pending_action.request_changes_all.request",
-        status: "succeeded",
-        metadata: {
-          source: "pending_action",
-          action: "request_changes_all",
-        },
-      });
-      return {
-        status: "ok",
-        results: resultActions.map((action) => ({
-          pending_action_id: action.id,
-          status: action.state === "superseded" ? "already_resolved" : "skipped",
-          receipt: action.result_receipt,
-        })),
-        ...history,
-      };
-    },
-  );
-
-  app.post<{ Params: { workflowId: string }; Body: ResolutionBody }>(
-    "/workflows/:workflowId/discard-all",
-    async (request, reply) => {
-      const requestId = getOrCreateRequestId(request, reply);
-      const userId = request.user!.id;
-      const workspace = await requireOwnerWorkspace(userId);
-      const workflowId = request.params.workflowId;
-      const resolutionIdempotencyKey = safeResolutionKey(request.body?.idempotency_key) ?? requestId;
-      const actions = await listPendingActionsForWorkflow({ workflowId, workspaceId: workspace.id });
-      if (actions.length === 0) {
-        reply.code(404);
-        return { status: "error", error: { code: "NOT_FOUND", message: "Workflow not found", request_id: requestId } };
-      }
-      const results: BatchActionResult[] = [];
-      const discardedReceiptActions: PendingActionRecord[] = [];
-      const resolutionReceiptActions: PendingActionRecord[] = [];
-      for (const action of actions) {
-        if (action.state !== "active") {
-          results.push({
-            pending_action_id: action.id,
-            status: batchStatusForResolvedAction(action),
-            receipt: action.result_receipt,
-          });
-          continue;
-        }
-        const result = await discardPendingAction({
-          actionId: action.id,
-          workspaceId: workspace.id,
-          userId,
-          resolutionIdempotencyKey,
-        });
-        if (result.action && (result.status === "discarded" || result.status === "already_resolved") && result.action.state === "discarded") {
-          discardedReceiptActions.push(result.action);
-          resolutionReceiptActions.push(result.action);
-          results.push({ pending_action_id: result.action.id, status: "discarded", receipt: result.action.result_receipt });
-        } else if (result.action && result.status === "already_resolved") {
-          results.push({
-            pending_action_id: result.action.id,
-            status: batchStatusForResolvedAction(result.action),
-            receipt: result.action.result_receipt,
-          });
-        } else {
-          results.push({ pending_action_id: action.id, status: "failed" });
-        }
-      }
-      await appendPendingActionBatchUserReceipts({
-        actions: discardedReceiptActions,
-        actionKind: "cancel",
-        textForAction: (_action, index, total) => userReceiptText("cancel", index, total),
-      });
-      for (const action of resolutionReceiptActions) {
-        await appendPendingActionResolutionMessage({
-          action,
-          text: terminalReceiptText(action),
-        });
-      }
-      const history = await buildPendingActionResolutionHistory(actions[0].conversation_id, requestId);
-      await recordPendingActionUsage(app, {
-        requestId,
-        userId,
-        workspaceId: workspace.id,
-        conversationId: actions[0].conversation_id,
-        eventType: "pending_action.discard_all.request",
-        status: results.some((result) => result.status === "failed") ? "failed" : "succeeded",
-        metadata: {
-          source: "pending_action",
-          action: "discard_all",
-        },
-      });
       return batchConfirmResponse(results, history);
     },
   );
+
+  for (const route of ["request-changes-all", "discard-all"] as const) {
+    app.post<{ Params: { workflowId: string }; Body: ResolutionBody }>(
+      `/workflows/:workflowId/${route}`,
+      async (request, reply) => {
+        const requestId = getOrCreateRequestId(request, reply);
+        const userId = request.user!.id;
+        const workspace = await requireOwnerWorkspace(userId);
+        const { workflowId } = request.params;
+        const { actions, reviewable } = await visibleWorkflowActions(workflowId, workspace.id, userId);
+        if (!actions.length) return reply.code(404).send({
+          status: "error", error: { code: "NOT_FOUND", message: "Workflow not found", request_id: requestId },
+        });
+        const members = request.body?.reviewed_members;
+        const revise = route === "request-changes-all";
+        const actionKind = revise ? "request_changes" : "cancel";
+        const state = revise ? "superseded" : "discarded";
+        if (!reviewable || actions.length < 2 || !matchesReviewedMembers(actions, members)) {
+          if (actions.length > 1 && actions.every(action => action.state === state) && sameReviewedMembers(actions, members)) {
+            await recordDecisionHistory(actionKind, actions);
+          }
+          return reply.code(409).send(resolutionConflict(requestId));
+        }
+        const resolved = await resolveReviewedBatch({
+          workflowId, workspaceId: workspace.id, userId, members, state,
+          resolutionIdempotencyKey: safeResolutionKey(request.body?.idempotency_key) ?? requestId,
+          onDecision: (group, tx) => recordDecisionHistory(actionKind, group, tx),
+        });
+        if (!resolved) return reply.code(409).send(resolutionConflict(requestId));
+        const conversationId = actions[0].conversation_id;
+        const operation = revise ? "request_changes_all" : "discard_all";
+        await recordPendingActionUsage(app, {
+          requestId, userId, workspaceId: workspace.id, conversationId,
+          eventType: `pending_action.${operation}.request`, status: "succeeded",
+          metadata: { source: "pending_action", action: operation },
+        });
+        return batchConfirmResponse(resolved.map(action => ({
+          pending_action_id: action.id, status: revise ? "already_resolved" : "discarded", receipt: publicReceipt(action),
+        })), await buildPendingActionResolutionHistory(conversationId, requestId));
+      },
+    );
+  }
 
   app.post<{ Params: { id: string }; Body: ResolutionBody }>(
     "/pending-actions/:id/confirm",
@@ -349,7 +252,7 @@ export default async function pendingActionRoutes(app: FastifyInstance) {
       const userId = request.user!.id;
       const workspace = await requireOwnerWorkspace(userId);
       const resolutionIdempotencyKey = safeResolutionKey(request.body?.idempotency_key) ?? requestId;
-      const singleActionGuard = await requireSingleActionWorkflow(request.params.id, workspace.id);
+      const singleActionGuard = await requireSingleActionWorkflow(request.params.id, workspace.id, userId, requestId);
       if (!singleActionGuard.ok) {
         reply.code(singleActionGuard.statusCode);
         return singleActionGuard.body;
@@ -366,26 +269,20 @@ export default async function pendingActionRoutes(app: FastifyInstance) {
         return { status: "error", error: { code: "NOT_FOUND", message: "Pending action not found", request_id: requestId } };
       }
       if (claim.status === "already_resolved") {
-        if (claim.action.state === "applied") {
-          await appendPendingActionUserReceipt({
-            action: claim.action,
-            actionKind: "confirm",
-            text: userReceiptText("confirm", 0, 1),
-          });
+        if (claim.action.state === "failed" || claim.action.state === "applied") {
+          await recordDecisionHistory(claim.action.claimed_by_user_id === userId ? "confirm" : null, [claim.action]);
         }
-        await appendPendingActionResolutionMessage({
-          action: claim.action,
-          text: terminalReceiptText(claim.action),
-        });
+        if (claim.action.state !== "applied") return reply.code(409).send(resolutionConflict(requestId));
         const history = await buildPendingActionResolutionHistory(claim.action.conversation_id, requestId);
         return {
           status: "ok",
-          pending_action: summarizePendingAction(claim.action),
-          receipt: claim.action.result_receipt,
+          pending_action: decisionSummary(claim.action),
+          receipt: publicReceipt(claim.action),
           ...history,
         };
       }
       if (claim.status !== "claimed") {
+        if (!(await getConversation(claim.action.conversation_id))) throw new PendingHistoryUnavailable();
         reply.code(409);
         return {
           status: "error",
@@ -394,7 +291,7 @@ export default async function pendingActionRoutes(app: FastifyInstance) {
             message: claim.status === "in_progress" ? "Pending action is already being applied" : "Pending action is not claimable",
             request_id: requestId,
           },
-          pending_action: summarizePendingAction(claim.action),
+          pending_action: decisionSummary(claim.action),
         };
       }
       await appendPendingActionUserReceipt({
@@ -432,11 +329,14 @@ export default async function pendingActionRoutes(app: FastifyInstance) {
         mode: "single",
       });
       if (result.status !== "applied") {
+        if (result.status === "in_progress" && !(await getConversation(claim.action.conversation_id))) {
+          throw new PendingHistoryUnavailable();
+        }
         reply.code(result.statusCode);
         return {
           status: "error",
           error: { code: result.code, message: result.message, request_id: requestId },
-          ...(result.status === "in_progress" ? { pending_action: summarizePendingAction(claim.action) } : {}),
+          ...(result.status === "in_progress" ? { pending_action: decisionSummary(claim.action) } : {}),
         };
       }
       const resolved = result.action;
@@ -462,11 +362,13 @@ export default async function pendingActionRoutes(app: FastifyInstance) {
         },
       });
       const history = await buildPendingActionResolutionHistory(claim.action.conversation_id, requestId);
+      if (history.agent_runs.some(run => run.triggering_action_id === resolved.id && run.status === "queued")) {
+        options.wakeFollowups?.();
+      }
       return {
         status: "ok",
-        pending_action: resolved ? summarizePendingAction(resolved) : summarizePendingAction(claim.action),
-        receipt: result.receipt,
-        continuation: resolved ? continuationFromAction(claim.action) : null,
+        pending_action: decisionSummary(resolved),
+        receipt: publicReceipt(resolved),
         ...history,
       };
     },
@@ -479,12 +381,13 @@ export default async function pendingActionRoutes(app: FastifyInstance) {
       const userId = request.user!.id;
       const workspace = await requireOwnerWorkspace(userId);
       const resolutionIdempotencyKey = safeResolutionKey(request.body?.idempotency_key) ?? requestId;
-      const singleActionGuard = await requireSingleActionWorkflow(request.params.id, workspace.id);
+      const singleActionGuard = await requireSingleActionWorkflow(request.params.id, workspace.id, userId, requestId);
       if (!singleActionGuard.ok) {
         reply.code(singleActionGuard.statusCode);
         return singleActionGuard.body;
       }
       const result = await discardPendingAction({
+        onDecision: (group, tx) => recordDecisionHistory("cancel", group, tx),
         actionId: request.params.id,
         workspaceId: workspace.id,
         userId,
@@ -495,17 +398,7 @@ export default async function pendingActionRoutes(app: FastifyInstance) {
         return { status: "error", error: { code: "NOT_FOUND", message: "Pending action not found", request_id: requestId } };
       }
       if (result.action.state !== "discarded") return reply.code(409).send(resolutionConflict(requestId));
-      if (result.status === "discarded" || result.status === "already_resolved") {
-        await appendPendingActionUserReceipt({
-          action: result.action,
-          actionKind: "cancel",
-          text: userReceiptText("cancel", 0, 1),
-        });
-        await appendPendingActionResolutionMessage({
-          action: result.action,
-          text: terminalReceiptText(result.action),
-        });
-      }
+      if (result.status === "already_resolved") await recordDecisionHistory("cancel", [result.action]);
       logOperationalEvent(app.log, "info", "pending_action.discard.completed", {
         ...requestLogContext(request, requestId),
         user_id: userId,
@@ -529,7 +422,7 @@ export default async function pendingActionRoutes(app: FastifyInstance) {
         },
       });
       const history = await buildPendingActionResolutionHistory(result.action.conversation_id, requestId);
-      return { status: "ok", pending_action: summarizePendingAction(result.action), ...history };
+      return { status: "ok", pending_action: decisionSummary(result.action), ...history };
     },
   );
 
@@ -540,13 +433,13 @@ export default async function pendingActionRoutes(app: FastifyInstance) {
       const userId = request.user!.id;
       const workspace = await requireOwnerWorkspace(userId);
       const resolutionIdempotencyKey = safeResolutionKey(request.body?.idempotency_key) ?? requestId;
-      const singleActionGuard = await requireSingleActionWorkflow(request.params.id, workspace.id);
+      const singleActionGuard = await requireSingleActionWorkflow(request.params.id, workspace.id, userId, requestId);
       if (!singleActionGuard.ok) {
         reply.code(singleActionGuard.statusCode);
         return singleActionGuard.body;
       }
-      const existing = await getPendingAction(request.params.id);
       const result = await supersedePendingAction({
+        onDecision: (group, tx) => recordDecisionHistory("request_changes", group, tx),
         actionId: request.params.id,
         workspaceId: workspace.id,
         userId,
@@ -556,19 +449,9 @@ export default async function pendingActionRoutes(app: FastifyInstance) {
         reply.code(404);
         return { status: "error", error: { code: "NOT_FOUND", message: "Pending action not found", request_id: requestId } };
       }
-      if (result.action.state !== "superseded") return reply.code(409).send(resolutionConflict(requestId));
-      if (result.status === "superseded" || result.status === "already_resolved") {
-        await appendPendingActionUserReceipt({
-          action: result.action,
-          actionKind: "request_changes",
-          text: userReceiptText("request_changes", 0, 1),
-        });
-      }
-      if (result.status === "superseded" || result.status === "already_resolved") {
-        await appendPendingActionResolutionMessage({
-          action: result.action,
-          text: terminalReceiptText(result.action),
-        });
+      if (result.status !== "superseded") {
+        if (result.action.state === "superseded") await recordDecisionHistory("request_changes", [result.action]);
+        return reply.code(409).send(resolutionConflict(requestId));
       }
       logOperationalEvent(app.log, "info", "pending_action.request_changes.superseded", {
         ...requestLogContext(request, requestId),
@@ -583,11 +466,11 @@ export default async function pendingActionRoutes(app: FastifyInstance) {
       const history = await buildPendingActionResolutionHistory(result.action.conversation_id, requestId);
       return {
         status: "ok",
-        pending_action: summarizePendingAction(result.action),
+        pending_action: decisionSummary(result.action),
         next_run: {
           route: "POST /chat",
           conversation_id: result.action.conversation_id,
-          supersedes_pending_action_id: existing?.id ?? result.action.id,
+          supersedes_pending_action_id: result.action.id,
           required_body: {
             context_id: result.action.conversation_id,
             message: "User revision instructions",
@@ -605,29 +488,54 @@ function resolutionConflict(requestId: string) {
     message: "The review changed in another request. Refresh before continuing.", request_id: requestId } };
 }
 
+function decisionSummary(action: PendingActionRecord) {
+  // A decision response is a receipt. A stale browser must not get the
+  // original display through a retry, an in-flight conflict, or a revision.
+  return { ...summarizePendingAction(action), display_summary: {} };
+}
+
 function safeResolutionKey(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const safe = value.replace(/[^A-Za-z0-9_.:-]+/g, "_").slice(0, 180);
   return safe || null;
 }
 
-async function requireSingleActionWorkflow(actionId: string, workspaceId: string): Promise<
+// Check every resolution path, including duplicate confirmations, before
+// returning a preview, claiming an action or appending any review receipts.
+async function visibleWorkflowActions(workflowId: string, workspaceId: string, userId: string) {
+  const actions = await listPendingActionsForWorkflow({ workflowId, workspaceId });
+  const hidden = { actions: [], reviewable: false };
+  if (!actions.length || actions.some(a => a.conversation_id !== actions[0].conversation_id)) return hidden;
+  if (!config.demo) {
+    const access = await chatDecisionAccess(userId, workspaceId, workflowId, actions);
+    return access ? { actions, reviewable: access === "review" } : hidden;
+  }
+  const conversation = await getConversation(actions[0].conversation_id);
+  return conversation?.workspace_id === workspaceId && conversation.user_id === userId
+    ? { actions, reviewable: true } : hidden;
+}
+
+async function requireSingleActionWorkflow(actionId: string, workspaceId: string, userId: string, requestId: string): Promise<
   | { ok: true }
   | { ok: false; statusCode: number; body: Record<string, unknown> }
 > {
-  const action = await getPendingAction(actionId);
-  if (!action || action.workspace_id !== workspaceId) {
+  const source = await pendingActionSource(actionId, workspaceId);
+  const { actions: workflowActions, reviewable } = source
+    ? await visibleWorkflowActions(source.workflowId, workspaceId, userId) : { actions: [], reviewable: false };
+  if (!workflowActions.some(item => item.id === actionId)) {
     return {
       ok: false,
       statusCode: 404,
-      body: { status: "error", error: { code: "NOT_FOUND", message: "Pending action not found" } },
+      body: { status: "error", error: { code: "NOT_FOUND", message: "Pending action not found", request_id: requestId } },
     };
   }
-  const workflowActions = await listPendingActionsForWorkflow({
-    workflowId: action.workflow_id,
-    workspaceId,
-  });
-  if (workflowActions.length <= 1) return { ok: true };
+  if (workflowActions.length === 1) {
+    const current = workflowActions[0];
+    if (current.state === "active" && !reviewable) {
+      return { ok: false, statusCode: 409, body: resolutionConflict(requestId) };
+    }
+    return { ok: true };
+  }
   return {
     ok: false,
     statusCode: 409,
@@ -636,9 +544,9 @@ async function requireSingleActionWorkflow(actionId: string, workspaceId: string
       error: {
         code: "WORKFLOW_CHANGE_SET_REQUIRES_BATCH_RESOLUTION",
         message: "This workflow contains multiple pending actions. Resolve the change set as a batch.",
+        request_id: requestId,
       },
-      workflow_id: action.workflow_id,
-      pending_actions: workflowActions.map(summarizePendingAction),
+      workflow_id: workflowActions[0].workflow_id,
     },
   };
 }

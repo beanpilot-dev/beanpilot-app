@@ -105,7 +105,7 @@ export default async function cacheWarmupRoutes(app: FastifyInstance) {
       }
 
       const agentReq: CacheWarmupRequest = {
-        repo: { url: repo.url, token: repo.token },
+        repo,
         user_id: userId,
         request_id: requestId,
         ledger: storage.ledger,

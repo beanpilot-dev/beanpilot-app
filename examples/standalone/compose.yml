@@ -15,7 +15,8 @@ services:
       retries: 30
 
   agent:
-    build: ${CORE_BUILD_DIR:-/dev/null}
+    image: ${COMPOSE_PROJECT_NAME:?}-agent:${CORE_IMAGE_TAG:?}
+    pull_policy: never
     user: "${HOST_UID:?}:${HOST_GID:?}"
     read_only: true
     cap_drop: [ALL]
@@ -36,7 +37,8 @@ services:
       retries: 30
 
   srv:
-    build: ../../srv
+    image: ${COMPOSE_PROJECT_NAME:?}-srv:${CORE_IMAGE_TAG:?}
+    pull_policy: never
     networks:
       data: {}
       runtime: {}
@@ -49,6 +51,8 @@ services:
       # Bind the management API to the UI network only. Core shares runtime.
       HOST: control-api
       BEANPILOT_STANDALONE: "1"
+      BEANPILOT_RETAIN_TOOL_DETAILS: ${BEANPILOT_RETAIN_TOOL_DETAILS:-1}
+      MCP_ENABLED: ${MCP_ENABLED:-true}
       AGENT_CORE_URL: http://agent:8000
       DATABASE_URL: postgresql://postgres:${DB_PASSWORD:?}@db:5432/beanpilot
       BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?}
@@ -62,7 +66,8 @@ services:
       retries: 30
 
   ui:
-    build: ../../frontend
+    image: ${COMPOSE_PROJECT_NAME:?}-ui:${CORE_IMAGE_TAG:?}
+    pull_policy: never
     depends_on:
       srv: {condition: service_healthy}
     networks: [api, web]

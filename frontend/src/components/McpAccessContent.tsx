@@ -1,8 +1,10 @@
-import { FormEvent, useCallback, useEffect, useRef, useState } from 'react'
+import { FormEvent, useCallback, useContext, useEffect, useRef, useState } from 'react'
+import { BookOpen, Check, Clock3, Cloud, ExternalLink, Eye, FilePenLine, KeyRound, X } from 'lucide-react'
+import { ApprovalActivity } from '../hooks/useApprovalActivity'
 import { Dialog } from './Dialog'
 import { McpInformationPanel, McpInformationWindow, openMcpInformationWindow, closeMcpInformationWindow } from './McpInformationWindow'
 import type { McpInformationTarget, McpInformationValues } from './McpInformationWindow'
-import { t } from '../i18n'
+import { getInitialLocale, t } from '../i18n'
 import { getDocumentationUrl, getLandingUrl, useAppOrigins } from '../lib/host'
 import type { AppOrigins } from '../api/contracts/app'
 import { canPropose } from '../hooks/useMcpLedger'
@@ -40,7 +42,6 @@ export function resolveMcpDocumentationUrl(documentationUrl: string | null | und
 export function tokenScopes(capabilities: McpCapabilities, access: 'read' | 'reviewed_write'): string[] {
   if (access === 'read' || !canPropose(capabilities)) return ['ledger:read']
   const scopes = ['ledger:read', 'ledger:propose']
-  if (capabilities.scopes.includes('ledger:execute')) scopes.push('ledger:execute')
   return scopes
 }
 
@@ -51,6 +52,7 @@ export function McpAccessContent({ connection, repositoryName, csrf, onClose, ca
   onClose: () => void
   capabilities?: McpCapabilities
 }) {
+  const approvals = useContext(ApprovalActivity)
   const headingRef = useRef<HTMLHeadingElement>(null)
   const [acknowledged, setAcknowledged] = useState(false)
   const [setup, setSetup] = useState<McpSetup | null>(null)
@@ -130,7 +132,7 @@ export function McpAccessContent({ connection, repositoryName, csrf, onClose, ca
   async function execute(action: () => Promise<void>) {
     if (busy) return
     setBusy(true); setError('')
-    try { await action(); setRefresh(value => value + 1) }
+    try { await action(); approvals?.refresh?.(); setRefresh(value => value + 1) }
     catch { dismissInformation(); setError(t('mcpProfile.error')) }
     finally { setBusy(false) }
   }
@@ -195,83 +197,164 @@ export function McpAccessContent({ connection, repositoryName, csrf, onClose, ca
   }
   const origins = useAppOrigins()
   const documentationUrl = setup ? resolveMcpDocumentationUrl(setup.documentation_url, window.location.origin, origins) : null
+  const identity = {
+    name: connection.label || t('mcpConnections.defaultLabel'),
+    repository: repositoryName ?? t('mcpConnections.repositoryUnavailable'),
+    branch: connection.branch,
+  }
+  const editing = !configured && (oauth || token) && connection.status === 'active'
+  const viewEndpoint = setup && <button type="button" className="model-link" disabled={busy || credentialVisible}
+    onClick={() => showInformation({ endpoint: setup.endpoint })}>
+    {t('mcpProfile.viewInformation')}<ExternalLink size={15} aria-hidden="true" />
+  </button>
   return <>
-  <Dialog labelledBy="mcp-access-title" className="mcp-profile-dialog" busy={busy} onClose={closeDialog}>
-  <div className="mcp-profile">
-    <header className="mcp-profile__intro mcp-profile-dialog__heading"><p className="page-eyebrow">{connection.label}</p>
-      <h2 id="mcp-access-title" ref={headingRef} tabIndex={-1}>{configured ? t('mcpSetup.manageView') : t('mcpSetup.setupView')}</h2>
-      <button type="button" className="workspace-button mcp-profile-dialog__close" disabled={busy} onClick={closeDialog}>{t('mcpSetup.close')}</button>
-      <p className="mcp-access__binding">{repositoryName ?? t('mcpConnections.repositoryUnavailable')} · {t('mcpApproval.branch')}: <strong>{connection.branch}</strong></p>
-    </header>
-    {error && <div role="alert" className="mcp-profile__error"><p>{error}</p><button type="button" className="workspace-button" disabled={busy} onClick={() => setRefresh(value => value + 1)}>{t('mcpApproval.retry')}</button></div>}
-    {information && <div className="mcp-profile__information-notice"><span>{t('mcpProfile.informationOpen')}</span><button type="button" className="workspace-button" onClick={() => information.window.focus()}>{t('mcpProfile.viewInformation')}</button></div>}
-    {inlineInformation && <section className="mcp-profile__inline-info" aria-label={t('mcpProfile.information')}>
-      <div className="mcp-profile__information-notice" role="status">
-        <span>{t('mcpProfile.windowBlockedFallback')}</span>
-      </div>
-      <McpInformationPanel values={values} pending={informationPending} onDismiss={dismissInformation} />
-    </section>}
-    {!setup && !error && <p role="status">{t('mcpSetup.loading')}</p>}
-    {setup && <>
-      {!oauth && !token && <p className="workspace-github__notice workspace-github__notice--warning">{t('mcpConnections.activeUnavailable')}</p>}
-      {!configured && (oauth || token) && connection.status === 'active' ? <form onSubmit={create} className="mcp-profile__content">
-        <fieldset disabled={busy || !csrf || credentialVisible}>
-          <label>{t('mcpProfile.authentication')}<select value={mode} onChange={event => setPreferredAuth(event.target.value as typeof preferredAuth)}>
-            {oauth && <option value="oauth">{t('mcpProfile.authOptionOAuth')}</option>}
-            {token && <option value="token">{t('mcpProfile.authOptionToken')}</option>}
-          </select>
-          {oauth && token && <small>{t('mcpProfile.authModeGuide')}</small>}
-          </label>
-          {mode === 'oauth' ? <div className="mcp-profile__oauth">
-            <p>{t('mcpProfile.oauthHelp')}</p>
-            <div><button type="button" className="workspace-button" onClick={() => showInformation({ endpoint: setup.endpoint })}>{t('mcpProfile.viewInformation')}</button></div>
-            <label>{t('mcpSetup.callback')}<input type="url" value={callback} required maxLength={2048} onChange={event => setCallback(event.target.value)} placeholder="https://…" /><small>{t('mcpSetup.callbackHelp')}</small></label>
-            <label>{t('mcpSetup.type')}<select aria-label={t('mcpSetup.type')} value={clientType} onChange={event => setClientType(event.target.value as typeof clientType)}><option value="cloud">{t('mcpSetup.cloud')}</option><option value="public">{t('mcpSetup.public')}</option></select></label>
-          </div> : <div className="mcp-profile__oauth">
-            <p>{t('mcpProfile.bearerHelp')}</p>
-            <div><button type="button" className="workspace-button" onClick={() => showInformation({ endpoint: setup.endpoint })}>{t('mcpProfile.viewInformation')}</button></div>
+    <Dialog labelledBy="mcp-access-title" className="mcp-profile-dialog" busy={busy} onClose={closeDialog}>
+      <div className="mcp-profile">
+        <header className="mcp-profile-dialog__heading">
+          <h2 id="mcp-access-title" ref={headingRef} tabIndex={-1}>
+            <span className="visually-hidden">{configured ? t('mcpSetup.manageView') : t('mcpSetup.setupView')} · </span>
+            <bdi>{identity.name}</bdi>
+          </h2>
+          <button type="button" className="icon-btn" disabled={busy} onClick={closeDialog}
+            title={t('mcpSetup.close')} aria-label={t('mcpSetup.close')}><X size={19} aria-hidden="true" /></button>
+        </header>
+        {error && <div role="alert" className="mcp-profile__error">
+          <p>{error}</p>
+          <button type="button" className="model-link" disabled={busy} onClick={() => setRefresh(value => value + 1)}>{t('mcpApproval.retry')}</button>
+        </div>}
+        {information && <div className="mcp-profile__information-notice">
+          <span>{t('mcpProfile.informationOpen')}</span>
+          <button type="button" className="model-link" onClick={() => information.window.focus()}>{t('mcpProfile.viewInformation')}</button>
+        </div>}
+        {inlineInformation && <section className="mcp-profile__inline-info" aria-label={t('mcpProfile.information')}>
+          <div className="mcp-profile__information-notice" role="status">{t('mcpProfile.windowBlockedFallback')}</div>
+          <McpInformationPanel values={values} identity={identity} pending={informationPending} onDismiss={dismissInformation} />
+        </section>}
+        {!setup && !error && <p role="status">{t('mcpSetup.loading')}</p>}
+        {setup && <>
+          {!oauth && !token && <p className="mcp-profile__notice">{t('mcpConnections.activeUnavailable')}</p>}
+          <div>
+            <div className="settings-row">
+              <BookOpen size={18} aria-hidden="true" />
+              <div>
+                <strong>{t('mcpSetup.consentTarget')}</strong>
+                <small><bdi>{identity.repository}</bdi> / <bdi>{identity.branch}</bdi></small>
+              </div>
+              {viewEndpoint}
+            </div>
+            {!editing && <div className="settings-row">
+              <Clock3 size={18} aria-hidden="true" />
+              <div>
+                <strong>{t('mcpSetup.lastUsed')}</strong>
+                <small>{setup.last_used_at
+                  ? <time dateTime={setup.last_used_at}>{new Date(setup.last_used_at).toLocaleString(getInitialLocale())}</time>
+                  : t('mcpSetup.neverUsed')}</small>
+              </div>
+            </div>}
+          </div>
+          {editing ? <form onSubmit={create} className="mcp-profile__content">
+            <fieldset disabled={busy || !csrf || credentialVisible}>
+              <legend className="visually-hidden">{t('mcpSetup.setupView')}</legend>
+              <div>
+                <div className="mcp-profile__methods" role="group" aria-label={t('mcpProfile.authentication')}>
+                  {oauth && <button type="button" aria-pressed={mode === 'oauth'} onClick={() => setPreferredAuth('oauth')}>
+                    <Cloud size={17} aria-hidden="true" />{t('mcpProfile.authOptionOAuth')}
+                  </button>}
+                  {token && <button type="button" aria-pressed={mode === 'token'} onClick={() => setPreferredAuth('token')}>
+                    <KeyRound size={17} aria-hidden="true" />{t('mcpProfile.authOptionToken')}
+                  </button>}
+                </div>
+                <small>{oauth && token && <>{t('mcpProfile.authModeGuide')} </>}
+                  {mode === 'oauth' ? t('mcpProfile.oauthHelp') : t('mcpProfile.bearerHelp')}</small>
+              </div>
+              {mode === 'oauth' ? <>
+                <label>{t('mcpSetup.callback')}
+                  <input type="url" value={callback} required maxLength={2048} onChange={event => setCallback(event.target.value)} placeholder="https://…" />
+                  <small>{t('mcpSetup.callbackHelp')}</small>
+                </label>
+                <label>{t('mcpSetup.type')}
+                  <select value={clientType} onChange={event => setClientType(event.target.value as typeof clientType)}>
+                    <option value="cloud">{t('mcpSetup.cloud')}</option>
+                    <option value="public">{t('mcpSetup.public')}</option>
+                  </select>
+                </label>
+              </> : <label>{t('mcpSetup.days')}
+                <select value={days} onChange={event => setDays(Number(event.target.value))}>
+                  <option value={7}>{t('mcpSetup.days7')}</option>
+                  <option value={30}>{t('mcpSetup.days30')}</option>
+                  <option value={90}>{t('mcpSetup.days90')}</option>
+                </select>
+              </label>}
+              <section aria-labelledby="mcp-permissions">
+                <h3 id="mcp-permissions">{t('mcpSetup.permission')}</h3>
+                <div className="settings-row">
+                  <Eye size={18} aria-hidden="true" />
+                  <div><strong>{t('mcpConsent.read')}</strong><small>{t('mcpConsent.readDetail')}</small></div>
+                  <Check size={17} aria-hidden="true" />
+                </div>
+                {reviewedWrite && <label className="settings-row">
+                  <FilePenLine size={18} aria-hidden="true" />
+                  <span><strong>{t('mcpConsent.propose')}</strong><small>{t('mcpSetup.approve')}</small></span>
+                  <input type="checkbox" checked={access === 'reviewed_write'} onChange={event => setAccess(event.target.checked ? 'reviewed_write' : 'read')} />
+                </label>}
+              </section>
+              <div className="mcp-profile__actions">
+                <button type="button" className="model-link model-link--quiet" onClick={closeDialog}>{t('mcpSetup.cancel')}</button>
+                <button className="workspace-button workspace-button--primary" type="submit">
+                  {busy ? t('auth.pleaseWait') : mode === 'oauth' ? t('mcpSetup.generate') : t('mcpProfile.issue')}
+                </button>
+              </div>
+            </fieldset>
+          </form> : <div className="mcp-profile__content">
+            {setup.clients.length > 0 && <section>
+              <h3>{t('mcpSetup.clients')}</h3>
+              {setup.clients.map(client => <article className="settings-row mcp-access__row" key={client.client_id}>
+                <Cloud size={18} aria-hidden="true" />
+                <div>
+                  <strong><bdi>{client.name}</bdi> · {t(`mcpSetup.${client.status}`)}</strong>
+                  <small>{client.scopes.includes('ledger:propose') ? t('mcpSetup.write') : t('mcpSetup.read')}</small>
+                </div>
+                <div className="mcp-access__actions">
+                  <button type="button" className="model-link" disabled={busy || credentialVisible}
+                    onClick={() => showInformation({ endpoint: setup.endpoint, clientId: client.client_id, callback: client.redirect_uris[0], publicClient: client.auth_method === 'none' })}>
+                    {t('mcpSetup.details')}
+                  </button>
+                  {client.status !== 'revoked' && connection.status === 'active' && <>
+                    {oauth && client.auth_method !== 'none' && <button type="button" className="model-link" disabled={busy || credentialVisible}
+                      onClick={() => setConfirm({ kind: 'rotate', id: client.client_id })}>{t('mcpSetup.rotate')}</button>}
+                    <button type="button" className="model-link model-link--danger" disabled={busy || credentialVisible}
+                      onClick={() => setConfirm({ kind: 'revoke', id: client.client_id })}>{t('mcpSetup.revoke')}</button>
+                  </>}
+                </div>
+                {confirmation('rotate', client.client_id)}{confirmation('revoke', client.client_id)}
+              </article>)}
+            </section>}
+            {setup.tokens.length > 0 && <section>
+              <h3>{t('mcpSetup.tokens')}</h3>
+              {setup.tokens.map(item => <article className="settings-row mcp-access__row" key={item.id}>
+                <KeyRound size={18} aria-hidden="true" />
+                <div>
+                  <strong><code>{item.token_prefix}…</code> · {t(`mcpSetup.${item.status}`)}</strong>
+                  <small>{item.scopes.includes('ledger:propose') ? t('mcpSetup.write') : t('mcpSetup.read')}</small>
+                  <small>{t('mcpApproval.expires')} · <time dateTime={item.expires_at}>
+                    {new Date(item.expires_at).toLocaleString(getInitialLocale())}
+                  </time></small>
+                </div>
+                {item.status === 'active' && <div className="mcp-access__actions">
+                  <button className="model-link model-link--danger" type="button" disabled={busy || credentialVisible}
+                    onClick={() => setConfirm({ kind: 'token', id: item.id })}>{t('mcpSetup.revoke')}</button>
+                </div>}
+                {confirmation('token', item.id)}
+              </article>)}
+            </section>}
+            <small>{t('mcpProfile.reconfigure')}</small>
           </div>}
-          <label>{t('mcpSetup.permission')}<select value={access} onChange={event => setAccess(event.target.value as typeof access)}><option value="read">{t('mcpSetup.read')}</option>{reviewedWrite && <option value="reviewed_write">{t('mcpSetup.write')}</option>}</select></label>
-          {mode === 'token' && <label>{t('mcpSetup.days')}<select value={days} onChange={event => setDays(Number(event.target.value))}><option value={7}>{t('mcpSetup.days7')}</option><option value={30}>{t('mcpSetup.days30')}</option><option value={90}>{t('mcpSetup.days90')}</option></select></label>}
-          {access === 'reviewed_write' && <small>{t('mcpSetup.intro')}</small>}
-          <div className="mcp-profile__actions"><button className="workspace-button workspace-button--primary" type="submit">{busy ? t('auth.pleaseWait') : mode === 'oauth' ? t('mcpSetup.generate') : t('mcpProfile.issue')}</button></div>
-        </fieldset>
-      </form> : <div className="mcp-profile__content">
-        <div className="mcp-profile__activity"><span>{t('mcpSetup.lastUsed')}</span><strong>{setup.last_used_at ? new Date(setup.last_used_at).toLocaleString() : t('mcpSetup.neverUsed')}</strong></div>
-      {setup.clients.length > 0 && <section className="mcp-profile__section"><h3>{t('mcpSetup.clients')}</h3>
-        {setup.clients.map(client => <article className="mcp-access__row" key={client.client_id}>
-          <div className="mcp-profile__record-main">
-            <div className="mcp-profile__record-heading"><strong>{client.name}</strong><span className="mcp-management__status">{t(`mcpSetup.${client.status}`)}</span></div>
-            <p>{client.scopes.includes('ledger:propose') ? t('mcpSetup.write') : t('mcpSetup.read')}</p>
-          </div>
-          <div className="mcp-access__actions">
-            <button type="button" className="workspace-button" disabled={busy || credentialVisible} onClick={() => showInformation({ endpoint: setup.endpoint, clientId: client.client_id, callback: client.redirect_uris[0], publicClient: client.auth_method === 'none' })}>{t('mcpSetup.details')}</button>
-            {client.status !== 'revoked' && connection.status === 'active' && <>
-              {oauth && client.auth_method !== 'none' && <button type="button" className="workspace-button" disabled={busy || credentialVisible} onClick={() => setConfirm({ kind: 'rotate', id: client.client_id })}>{t('mcpSetup.rotate')}</button>}
-              <button type="button" className="workspace-button workspace-button--danger" disabled={busy || credentialVisible} onClick={() => setConfirm({ kind: 'revoke', id: client.client_id })}>{t('mcpSetup.revoke')}</button>
-            </>}
-          </div>
-          {confirmation('rotate', client.client_id)}{confirmation('revoke', client.client_id)}
-        </article>)}
-      </section>}
-      {setup.tokens.length > 0 && <section className="mcp-profile__section"><h3>{t('mcpSetup.tokens')}</h3>
-        {setup.tokens.map(item => <article className="mcp-access__row" key={item.id}>
-          <div className="mcp-profile__record-main">
-            <div className="mcp-profile__record-heading"><code>{item.token_prefix}…</code><span className="mcp-management__status">{t(`mcpSetup.${item.status}`)}</span></div>
-            <p>{item.scopes.includes('ledger:propose') ? t('mcpSetup.write') : t('mcpSetup.read')}</p>
-            <small>{t('mcpApproval.expires')}: {new Date(item.expires_at).toLocaleString()}</small>
-          </div>
-          {item.status === 'active' && <div className="mcp-access__actions"><button className="workspace-button workspace-button--danger" type="button" disabled={busy || credentialVisible} onClick={() => setConfirm({ kind: 'token', id: item.id })}>{t('mcpSetup.revoke')}</button></div>}
-          {confirmation('token', item.id)}
-        </article>)}
-      </section>}
-
-        <p className="mcp-profile__footer">{t('mcpProfile.reconfigure')}</p>
-      </div>}
-      {documentationUrl && <a href={documentationUrl} target="_blank" rel="noopener noreferrer">{t('mcpSetup.guide')}</a>}
-    </>}
-  </div>
-  </Dialog>
-  {information && <McpInformationWindow target={information} values={values} pending={informationPending} onDismiss={dismissTarget} />}
+          {documentationUrl && <a className="model-link model-link--quiet" href={documentationUrl} target="_blank" rel="noopener noreferrer">
+            {t('mcpSetup.guide')}<ExternalLink size={15} aria-hidden="true" />
+          </a>}
+        </>}
+      </div>
+    </Dialog>
+    {information && <McpInformationWindow target={information} values={values} identity={identity} pending={informationPending} onDismiss={dismissTarget} />}
   </>
 }

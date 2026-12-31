@@ -1,4 +1,4 @@
-import { ShieldCheck } from 'lucide-react'
+import { Cloud, ShieldCheck } from 'lucide-react'
 import { useState } from 'react'
 import type { LedgerGuide } from '../hooks/useLedgerGuide'
 import { t } from '../i18n'
@@ -9,9 +9,14 @@ export function BuiltinGuideControl({ guide }: { guide: LedgerGuide }) {
   const { data } = guide
   if (!data || data.state === 'unsupported' || !data.model || !data.domain) return null
   return <div className="model-controls">
-    <button className="model-link" type="button" onClick={() => setOpen(true)} aria-haspopup="dialog">
-      <ShieldCheck size={15} aria-hidden="true" />{data.domain} · {t('model.turnScope')}
-    </button>
+    <div className="model-controls__row">
+      <div className="model-picker" title={data.model}>
+        <Cloud size={15} aria-hidden="true" /><span>{data.model}</span>
+      </div>
+      <button className="model-link" type="button" onClick={() => setOpen(true)} aria-haspopup="dialog">
+        <ShieldCheck size={15} aria-hidden="true" /><span>{data.domain} · {t('chat.scope')}</span>
+      </button>
+    </div>
     {open && <Dialog labelledBy="guide-title" onClose={() => setOpen(false)}>
       <h2 id="guide-title">{t('model.turnScope')}</h2>
       <strong>{data.model} · {data.domain}</strong>

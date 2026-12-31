@@ -1,0 +1,14 @@
+# Used only for the short-lived owner command. The running app has no
+# provider key mount, and no secret value is interpolated by Compose.
+services:
+  srv:
+    environment:
+      BEANPILOT_MODEL_PROVIDER: ${BEANPILOT_MODEL_PROVIDER:?Set the provider in the private settings}
+      BEANPILOT_MODEL_ID: ${BEANPILOT_MODEL_ID:?Set the model in the private settings}
+      BEANPILOT_MODEL_SET_DEFAULT: ${BEANPILOT_MODEL_SET_DEFAULT:-0}
+    volumes:
+      - type: bind
+        source: ${BEANPILOT_HOME:?}/provider.key
+        target: /run/provider.key
+        read_only: true
+        bind: {create_host_path: false}

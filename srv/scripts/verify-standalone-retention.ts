@@ -46,7 +46,7 @@ try {
   let outbound = 0;
   globalThis.fetch = async () => {
     outbound++;
-    return Response.json({ status: "ok", binding, preflight: { status: "CLEAN" }, capabilities: ["preflight"] });
+    return Response.json({ status: "ok", binding, preflight: { status: "CLEAN" }, capabilities: ["preflight", "ledger_status"] });
   };
   const credentials = { email: "owner@example.test", password: randomBytes(24).toString("hex") };
   assert((await configureStandaloneOwner("init", credentials)).ok);

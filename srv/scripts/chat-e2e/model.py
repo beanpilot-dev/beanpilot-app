@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from time import sleep, time
@@ -47,12 +48,35 @@ class Model(BaseHTTPRequestHandler):
             }).encode())
             return
         last = body["messages"][-1]
+        tools = {tool["function"]["name"] for tool in body.get("tools", [])}
+        revision = re.search(r"Current ledger head_sha = ([0-9a-f]{40})", body["messages"][0]["content"])
+        head = revision.group(1) if revision else None
         prompt = str(last["content"])
         message = {"role": "assistant", "content": "Ready."}
         reason = "stop"
-        if GUIDE and last["role"] == "user" and GUIDE["cases"][0]["request"] in prompt:
+        if last.get("tool_call_id") == "call_posted":
+            # Only answer from the actual query output, after both publications.
+            if "8 USD" not in prompt:
+                self.send_error(400)
+                return
+            message["content"] = "Published total verified: 8 USD."
+        elif "verified publication" in prompt and "ledger_query" in tools:
+            if sum(m.get("content") == "fixture-import-followup" for m in body["messages"]) != 1:
+                self.send_error(400)
+                return
+            reason = "tool_calls"
+            message = {
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "call_posted", "index": 0, "type": "function",
+                    "function": {
+                        "name": "ledger_query",
+                        "arguments": json.dumps({"bql": "SELECT sum(position) WHERE account = 'Expenses:Demo'"}),
+                    },
+                }],
+            }
+        elif GUIDE and last["role"] == "user" and GUIDE["cases"][0]["request"] in prompt:
             change = GUIDE["core_event"]["change"]
-            tools = {tool["function"]["name"] for tool in body.get("tools", [])}
             if (
                 "prepare_guide_change" not in tools
                 or change["before"] not in json.dumps(body["messages"], ensure_ascii=False)
@@ -68,24 +92,32 @@ class Model(BaseHTTPRequestHandler):
                     "type": "function",
                     "function": {
                         "name": "prepare_guide_change",
-                        "arguments": json.dumps({k: change[k] for k in ("action", "before", "after")}),
+                        "arguments": json.dumps({
+                            "expected_head_sha": head,
+                            **{k: change[k] for k in ("action", "before", "after")},
+                        }),
                     },
                 }],
             }
         elif last["role"] == "user" and prompt.startswith("fixture-import-"):
             label = prompt.split("-")[-1]
-            if label not in ("approve", "discard", "expired", "stale", "invalid"):
+            if label not in ("approve", "discard", "expired", "stale", "invalid", "followup"):
                 self.send_error(400)
                 return
             amount = "-3" if label == "invalid" else "-4"
             args = {
-                "transactions_text": (
+                "expected_head_sha": head,
+                "operations": [{"op": "insert", "directive": (
                     f'2025-02-01 * "Fixture {label}"\n'
                     "  Expenses:Demo  4 USD\n"
                     f"  Assets:Demo  {amount} USD"
-                ),
-                "commit_message": "Approved fixture",
+                )}],
             }
+            if label == "followup":
+                args.update(
+                    after_publication="remaining_work",
+                    assistant_answer="I prepared the entry and will verify the posted total after approval.",
+                )
             reason = "tool_calls"
             message = {
                 "role": "assistant",
@@ -94,7 +126,7 @@ class Model(BaseHTTPRequestHandler):
                     "index": 0,
                     "type": "function",
                     "function": {
-                        "name": "ledger_import_transactions",
+                        "name": "prepare_change_set",
                         "arguments": json.dumps(args),
                     },
                 }],
@@ -108,7 +140,7 @@ class Model(BaseHTTPRequestHandler):
                     "id": "call_heartbeat" if heartbeat else "call_stall",
                     "index": 0,
                     "type": "function",
-                    "function": {"name": "ledger_find_accounts", "arguments": '{"query":"Demo"}'},
+                    "function": {"name": "ledger_accounts", "arguments": '{"query":"Demo"}'},
                 }],
             }
         elif last.get("tool_call_id") == "call_stall":

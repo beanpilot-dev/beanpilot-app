@@ -1,6 +1,6 @@
 /** Real PostgreSQL migrations and application auth, isolated from dev/prod. */
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,12 +20,18 @@ let fixturePool: pg.Pool | undefined;
 let closePool: (() => Promise<void>) | undefined;
 let migrationFolder: string | undefined;
 let step = "create_fixture_database";
+const legacyConversation = (directory: string | null) => createHash("sha256").update(JSON.stringify([
+  directory ? "github:v1" : "github:v2", "legacy-user", "legacy-workspace", "42", "books/main",
+  "账本/file.bean", ...(directory ? [directory + "/main.bean", directory] : []),
+])).digest("hex");
 const legacySnapshots = new Map<string, unknown>();
 try {
   await admin.query(`CREATE DATABASE "${database}"`);
   created = true;
   const target = new URL(adminUrl);
   target.pathname = `/${database}`;
+  // Keep the simulated legacy reader from stalling a regressed migration.
+  target.searchParams.set("options", "-c lock_timeout=3s");
   Object.assign(process.env, {
     DATABASE_URL: target.toString(), BETTER_AUTH_URL: origin, FRONTEND_URL: origin,
     BETTER_AUTH_SECRET: randomBytes(32).toString("hex"), ALLOW_OPEN_REGISTRATION: "true",
@@ -84,15 +90,47 @@ try {
         VALUES ('legacy-member','legacy-workspace','legacy-user','owner');
       INSERT INTO ledger_guide_consents (workspace_id,user_id,binding,model_id,digest)
         VALUES ('legacy-workspace','legacy-user','binding','target','digest');
+      INSERT INTO conversations (id,user_id,workspace_id,name,tag)
+        VALUES ('legacy-chat','legacy-user','legacy-workspace','Old conversation','old');
+      INSERT INTO conversation_messages (id,conversation_id,sequence,role,content,blocks)
+        VALUES ('legacy-message','legacy-chat',1,'user','old-body','[]');
       INSERT INTO guide_publications (id,workspace_id,user_id,binding,base_head_sha,outcome,commit_sha)
         VALUES (gen_random_uuid(),'legacy-workspace','legacy-user','binding','before','succeeded','after')`);
     await assert.rejects(poolModule.verifyDatabaseSchema(), /Latest migration timestamp/);
+    journal.entries = entries.filter((entry: { idx: number }) => entry.idx <= 26);
+    await writeFile(journalPath, JSON.stringify(journal));
+    await migrate(drizzle(fixturePool), { migrationsFolder: migrationFolder });
+    await fixturePool.query(`
+      UPDATE github_repositories SET default_branch='books/main' WHERE id='legacy-repository';
+      UPDATE github_installations SET target_type='User', github_account_id=771 WHERE id='legacy-installation';
+      INSERT INTO github_identities(id,user_id,github_user_id,login) VALUES ('actor','legacy-user',771,'fixture');
+      INSERT INTO workspace_ledger_configs(workspace_id,repository_id,setup_status,validation_status,
+        beancount_entry_path,sidecar_main_path,sidecar_write_dir,validated_head_sha,updated_at)
+      VALUES ('legacy-workspace','legacy-repository','completed','valid','账本/file.bean',
+        'books/inc/main.bean','books/inc',repeat('a',40),'2026-03-01 01:02:03.123456+00');
+      INSERT INTO mcp_connections (id,user_id,workspace_id,repository_id,branch,config_revision,resource)
+        VALUES ('other-branch','legacy-user','legacy-workspace','legacy-repository','audit',
+          '2026-03-01T01:02:03.123Z:'||repeat('a',40),'legacy-other');`);
+    await fixturePool.query(`INSERT INTO conversations (id,user_id,workspace_id,name,hosted_binding_id)
+      VALUES ('matched','legacy-user','legacy-workspace','Fixture',$1),
+        ('different','legacy-user','legacy-workspace','Fixture',$2)`,
+      [legacyConversation("books/inc"), legacyConversation("other")]);
+
+    step = "retire_history";
+    journal.entries = entries.filter((entry: { idx: number }) => entry.idx <= 28);
+    await writeFile(journalPath, JSON.stringify(journal));
+    await migrate(drizzle(fixturePool), { migrationsFolder: migrationFolder });
+    await assert.rejects(poolModule.verifyDatabaseSchema(), /Latest migration timestamp/);
+    await verifyHistoryGuards(fixturePool, migrateDatabase);
   }
   step = "migrate_database";
   await migrateDatabase();
   await poolModule.verifyDatabaseSchema();
   const migrationCount = (await fixturePool.query("SELECT COUNT(*)::int AS count FROM drizzle.__drizzle_migrations")).rows[0].count;
   assert.equal(migrationCount, entries.length);
+  assert.equal((await fixturePool.query("SELECT to_regclass('public.history') AS legacy")).rows[0].legacy, null);
+  // A previous manual retirement must also be safe when this migration runs.
+  await fixturePool.query(await readFile("drizzle/0029_retire_history.sql", "utf8"));
   assert.equal((await fixturePool.query("SELECT to_regclass('public.ledger_guide_consents') AS grants")).rows[0].grants, null);
   const receipts = await fixturePool.query("SELECT outcome,commit_sha FROM guide_publications");
   assert.deepEqual(receipts.rows, scenario === "upgrade" ? [{ outcome: "succeeded", commit_sha: "after" }] : []);
@@ -103,9 +141,30 @@ try {
   await migrateDatabase();
   assert.equal((await fixturePool.query("SELECT COUNT(*)::int AS count FROM drizzle.__drizzle_migrations")).rows[0].count, migrationCount);
   if (scenario === "upgrade") {
+    assert.deepEqual((await fixturePool.query(`SELECT id FROM conversation_messages
+      WHERE conversation_id='matched' ORDER BY sequence`)).rows.map(row => row.id),
+      ["trigger", "final", "receipt", "later-trigger", "later-final"]);
+    assert.equal((await fixturePool.query("SELECT FROM agent_runs WHERE conversation_id='matched'")).rowCount, 2);
     assert.equal((await fixturePool.query(
       "SELECT storage_kind FROM workspaces WHERE id='legacy-workspace'",
     )).rows[0].storage_kind, "github");
+    assert.deepEqual((await fixturePool.query(`
+      SELECT c.hosted_binding_id,c.tag,m.content FROM conversations c
+      JOIN conversation_messages m ON m.conversation_id=c.id WHERE c.id='legacy-chat'`)).rows,
+      [{ hosted_binding_id: null, tag: "old", content: "old-body" }]);
+    const preserved = await fixturePool.query(`
+      SELECT c.id,c.hosted_binding_id FROM conversations c WHERE c.id IN ('matched','different') ORDER BY c.id`);
+    assert.deepEqual(preserved.rows, [
+      { id: "different", hosted_binding_id: legacyConversation("other") },
+      { id: "matched", hosted_binding_id: legacyConversation(null) },
+    ]);
+    const access = await fixturePool.query(`
+      SELECT w.management_enabled,i.authorized_github_user_id,c.branch,c.status,l.read_revision=c.config_revision AS preserved
+      FROM workspaces w JOIN github_installations i ON i.workspace_id=w.id
+      JOIN workspace_ledger_configs l ON l.workspace_id=w.id JOIN mcp_connections c ON c.workspace_id=w.id
+      WHERE c.id='other-branch'`);
+    assert.deepEqual(access.rows, [{ management_enabled: false, authorized_github_user_id: "771",
+      branch: "audit", status: "active", preserved: true }]);
     const legacyBinding = await fixturePool.query(`
       SELECT c.repository_id,c.standalone_source_id,c.branch,c.config_revision,c.status,t.scopes,t.revoked_at
       FROM mcp_connections c JOIN mcp_developer_tokens t ON t.connection_id=c.id
@@ -267,5 +326,42 @@ try {
   } finally {
     await admin.end();
     if (migrationFolder) await rm(migrationFolder, { recursive: true, force: true });
+  }
+}
+
+// Only the disposable upgrade database can exercise a DROP in the public schema.
+async function verifyHistoryGuards(pool: pg.Pool, migrateDatabase: () => Promise<void>) {
+  await pool.query(`
+    INSERT INTO conversation_messages (id,conversation_id,sequence,role,content) VALUES
+      ('trigger','matched',1,'user','first'), ('final','matched',2,'assistant','reply'),
+      ('receipt','matched',3,'system','approved'),
+      ('later-trigger','matched',4,'user','later'), ('later-final','matched',5,'assistant','new reply');
+    INSERT INTO agent_runs (id,conversation_id,triggering_message_id,final_assistant_message_id,status,client_request_id)
+      VALUES ('original-run','matched','trigger','final','succeeded','original'),
+             ('newer-run','matched','later-trigger','later-final','succeeded','newer');
+    INSERT INTO history (conversation_id,messages_json,last_client_request_id)
+      VALUES ('matched','[{"role":"user","content":"first"},{"role":"assistant","content":"unmatched"}]','original');
+  `);
+  const blocked = async (code: string) => {
+    await assert.rejects(migrateDatabase(), (error: unknown) =>
+      error instanceof Error && (error.cause as { code?: string })?.code === code);
+    assert.equal((await pool.query("SELECT FROM history")).rowCount, 1);
+    assert.equal((await pool.query("SELECT FROM drizzle.__drizzle_migrations")).rowCount, 29);
+  };
+  await blocked("P0001");
+  await pool.query(`UPDATE history SET messages_json = jsonb_set(
+    jsonb_set(messages_json, '{1,content}', '"reply"'), '{1,unknown}', 'true')`);
+  await blocked("P0001");
+  await pool.query(`UPDATE history SET messages_json = messages_json #- '{1,unknown}';
+    CREATE VIEW legacy_consumer AS SELECT conversation_id FROM history`);
+  await blocked("2BP01");
+  await pool.query("DROP VIEW legacy_consumer");
+  const reader = await pool.connect();
+  try {
+    await reader.query("BEGIN; SELECT FROM history");
+    await blocked("55P03");
+  } finally {
+    await reader.query("ROLLBACK");
+    reader.release();
   }
 }

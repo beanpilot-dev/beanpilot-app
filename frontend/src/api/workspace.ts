@@ -21,7 +21,7 @@ export async function recheckGitHubStatus(csrfToken: string): Promise<WorkspaceG
   return parseJsonResponse<WorkspaceGitHubStatus>(res)
 }
 
-export async function resetGitHubIntegration(csrfToken: string): Promise<void> {
+export async function resetGitHubIntegration(csrfToken: string, accessId: string): Promise<void> {
   const res = await apiFetch(`${BASE}/github/reset`, {
     method: 'POST',
     credentials: 'include',
@@ -30,13 +30,13 @@ export async function resetGitHubIntegration(csrfToken: string): Promise<void> {
       'X-CSRF-Token': csrfToken,
       Origin: window.location.origin,
     },
-    body: JSON.stringify({}),
+    body: JSON.stringify({ access_id: accessId }),
   })
   await parseJsonResponse<{ reset: boolean }>(res)
 }
 
-export async function getWorkspaceActivity(): Promise<WorkspaceActivityEvent[]> {
-  const res = await apiFetch(`${BASE}/workspace/activity?limit=20`, { credentials: 'include' })
+export async function getWorkspaceActivity(signal?: AbortSignal): Promise<WorkspaceActivityEvent[]> {
+  const res = await apiFetch(`${BASE}/workspace/activity?limit=20`, { credentials: 'include', signal })
   const data = await parseJsonResponse<{ events: WorkspaceActivityEvent[] }>(res)
   return data.events
 }

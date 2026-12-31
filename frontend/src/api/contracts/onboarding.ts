@@ -32,9 +32,12 @@ export interface SetupAttempt {
 }
 
 export interface OnboardingStatus {
+  access_id: string
   workspace: WorkspaceGitHubStatus['workspace']
-  repository?: WorkspaceGitHubStatus['repository']
-  ledger_config: LedgerConfig
+  csrf_token: string
+  reserved_repository?: { full_name: string } | null
+  repository?: { full_name: string; branch: string; contents: 'read' | 'write'; user_permission: 'read' | 'write' | null } | null
+  ledger_config: LedgerConfig | null
   setup_attempt: SetupAttempt | null
   welcome_conversation?: WelcomeConversation | null
 }
@@ -59,6 +62,8 @@ export interface SidecarStatus {
 }
 
 export interface OnboardingDiscoveryResult {
+  ready?: boolean
+  validation_status?: string
   status: 'ok' | 'error' | string
   discovery_status:
     | 'clean_repo'
@@ -82,8 +87,12 @@ export interface OnboardingDiscoveryResult {
 }
 
 export interface OnboardingPreviewResult {
+  repository: string
+  preview_id: string
+  branch: string
+  initial_files: Record<string, string>
   status: 'preview' | 'error' | string
-  operation?: 'initialize_ledger' | 'install_sidecar'
+  operation?: 'initialize_ledger'
   head_sha?: string | null
   entry_path?: string | null
   sidecar_main_path?: string | null
@@ -100,7 +109,7 @@ export interface OnboardingPreviewResult {
 
 export interface OnboardingConfirmResult {
   status: 'success' | 'stale' | 'validation_failed' | 'dependency_unavailable' | 'error' | string
-  operation?: 'initialize_ledger' | 'install_sidecar'
+  operation?: 'initialize_ledger'
   head_sha?: string | null
   expected_head_sha?: string | null
   entry_path?: string | null

@@ -1,626 +1,252 @@
-import {
-  HelpCircle,
-  Loader2,
-} from 'lucide-react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { ArrowRight, ArrowUpRight, Cable, Eye, Github, Loader2 } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
 import { cancelOnboardingSetup, confirmEntryFile, confirmOnboardingSetup, discoverWorkspaceRepository, getOnboardingStatus, previewOnboardingSetup } from '../api/onboarding'
-import { getGitHubStatus, startGitHubConnect } from '../api/workspace'
-import type { GitHubIntegrationStatus } from '../api/contracts/workspace'
-import type { OnboardingConfirmResult, OnboardingDiscoveryResult, OnboardingPreviewResult, OnboardingStatus, SetupAttempt } from '../api/contracts/onboarding'
+import { startGitHubConnect } from '../api/workspace'
+import { ledgerError } from '../api/ledger-access'
+import type { OnboardingDiscoveryResult, OnboardingPreviewResult, OnboardingStatus } from '../api/contracts/onboarding'
 import { ApiResponseError } from '../api/http'
-import {
-  ActivityPanel,
-  currentStep,
-  githubOnboardingFailureText,
-  Notice,
-  Stepper,
-  useCallbackNotice,
-} from './onboarding/SetupPrimitives'
-import { DialogKind, SetupDialogs } from './onboarding/SetupDialogs'
-import { ManualEntryScreen, MultipleCandidatesScreen, OneCandidateScreen } from './onboarding/EntryFileScreens'
-import { LedgerCheckFailedScreen, LedgerCheckPassedScreen, RunningLedgerCheckScreen } from './onboarding/LedgerCheckScreens'
-import { SidecarMissingScreen, SidecarPreviewScreen, SidecarReadyScreen } from './onboarding/SidecarScreens'
-import {
-  CancelledSetupScreen,
-  CleanRepositoryScreen,
-  ConnectRepositoryScreen,
-  ConnectionPendingScreen,
-  InitializePreviewScreen,
-  MultipleRepositoryRecoveryScreen,
-  RepositoryChangedScreen,
-  RepositoryUnavailableScreen,
-  ScanningRepositoryScreen,
-  SetupFailedScreen,
-  WelcomeSetupScreen,
-  WorkspaceReadyScreen,
-} from './onboarding/SetupScreens'
+import { ActivityPanel, FileOption, githubOnboardingFailureText, Notice, Stepper, useCallbackNotice } from './onboarding/SetupPrimitives'
+import { CleanRepositoryScreen, InitializePreviewScreen, MultipleRepositoryRecoveryScreen, RepositoryLine } from './onboarding/SetupScreens'
+import { LedgerCheck, LedgerIdentity } from './LedgerSummary'
 import { t } from '../i18n'
-import { getLandingUrl, useAppOrigins } from '../lib/host'
-import { Brand } from './Brand'
+import { SetupShell } from './SetupShell'
+import { GitHubDisconnect } from './GitHubDisconnect'
 
 interface Props {
-  onReady: (conversationId?: string | null) => void
+  onReady: (destination: '/' | '/mcp') => void
   onSignOut: () => void
+  canConnect: boolean
 }
 
-type LedgerCheckState = 'idle' | 'running' | 'passed' | 'failed'
-const DEFAULT_LEDGER_TITLE = 'Personal Ledger'
-const DEFAULT_OPERATING_CURRENCY = 'USD'
-const CALLBACK_QUERY_PARAMS = [
-  'onboarding_status',
-  'onboarding_reason',
-  'github_status',
-  'github_reason',
-  'request_id',
-]
+type Ready = { entry: string; head: string; balance: boolean; initialized: boolean }
+const initialTitle = 'Personal Ledger'
 
-export function Onboarding({ onReady, onSignOut }: Props) {
-  const origins = useAppOrigins()
-  const guide = getLandingUrl(window.location.origin, '/guide', origins)
-  const [callbackParams] = useState(() => new URLSearchParams(window.location.search))
-  const [gitStatus, setGitStatus] = useState<GitHubIntegrationStatus | null>(null)
-  const [gitStatusReason, setGitStatusReason] = useState<string | null>(null)
-  const [setupStatus, setSetupStatus] = useState<OnboardingStatus | null>(null)
-  const [discovery, setDiscovery] = useState<OnboardingDiscoveryResult | null>(null)
-  const [preview, setPreview] = useState<OnboardingPreviewResult | null>(null)
-  const [confirmResult, setConfirmResult] = useState<OnboardingConfirmResult | null>(null)
-  const [selectedEntryPath, setSelectedEntryPath] = useState('')
-  const [manualEntryPath, setManualEntryPath] = useState('')
-  const [ledgerTitle, setLedgerTitle] = useState(DEFAULT_LEDGER_TITLE)
-  const [operatingCurrency, setOperatingCurrency] = useState(defaultOperatingCurrency)
-  const [entryConfirmed, setEntryConfirmed] = useState(false)
-  const [showWelcome, setShowWelcome] = useState(true)
-  const [lastEntryDiscoveryStatus, setLastEntryDiscoveryStatus] = useState<string | null>(null)
-  const [detailsOpen, setDetailsOpen] = useState(false)
-  const [ledgerCheckState, setLedgerCheckState] = useState<LedgerCheckState>('idle')
-  const [ledgerCheckAcknowledged, setLedgerCheckAcknowledged] = useState(false)
-  const [showSidecarReady, setShowSidecarReady] = useState(false)
-  const [cancelled, setCancelled] = useState(false)
-  const [dialog, setDialog] = useState<DialogKind>(null)
-  const [loading, setLoading] = useState(true)
-  const [busy, setBusy] = useState<string | null>(null)
-  const [message, setMessage] = useState<string | null>(null)
-
-  const load = useCallback(async () => {
-    setLoading(true)
-    setMessage(null)
-    setCancelled(false)
-    try {
-      const github = await getGitHubStatus()
-      setGitStatus(github.workspace.integration_status)
-      setGitStatusReason(github.workspace.integration_status_reason)
-      if (github.workspace.integration_status !== 'not_connected') {
-        setShowWelcome(false)
-      }
-      if (github.workspace.integration_status === 'ready') {
-        setSetupStatus(null)
-        return
-      }
-      if (github.workspace.integration_status === 'setting_up') {
-        const status = await getOnboardingStatus()
-        setSetupStatus(status)
-        hydrateFromAttempt(status.setup_attempt)
-      }
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : t('error.setupUnavailable'))
-    } finally {
-      setLoading(false)
-    }
-  }, [])
+export function Onboarding({ onReady, onSignOut, canConnect }: Props) {
+  const [callbackParams, setCallbackParams] = useState(() => new URLSearchParams(window.location.search))
+  const callback = useCallbackNotice(callbackParams)
+  const [status, setStatus] = useState<OnboardingStatus>()
+  const [discovery, setDiscovery] = useState<OnboardingDiscoveryResult>()
+  const [preview, setPreview] = useState<OnboardingPreviewResult>()
+  const [ready, setReady] = useState<Ready>()
+  const [entry, setEntry] = useState('')
+  const [manual, setManual] = useState(false)
+  const [ledgerTitle, setTitle] = useState(initialTitle)
+  const titleTarget = useRef<string>()
+  const [busy, setBusy] = useState('load')
+  const [message, setMessage] = useState('')
+  const [reload, setReload] = useState(0)
+  const submitting = useRef(false)
+  const panel = useRef<HTMLElement>(null)
+  const repo = status?.repository
+  const reservedName = status?.reserved_repository?.full_name ?? repo?.full_name
+  const settingUp = status?.workspace.integration_status === 'setting_up'
+  const csrf = status?.csrf_token ?? ''
+  const accessId = status?.access_id ?? ''
+  const candidates = (discovery?.candidates ?? []).filter(item =>
+    item.validation?.status === 'valid' || item.validation?.status === 'balance_errors')
+  const available = discovery?.discovery_status === 'one_candidate' ? candidates.filter(c => c.path === discovery.selected_entry_path) : candidates
 
   useEffect(() => {
-    void load()
-  }, [load])
+    if (busy) return
+    const target = panel.current?.querySelector<HTMLElement>('[role="alert"],h1')
+    if (!target) return
+    target.tabIndex = -1
+    target.focus({ preventScroll: true })
+    target.closest('.setup-shell')?.scrollTo(0, 0)
+  }, [busy, preview, ready])
 
   useEffect(() => {
+    let current = true
     const url = new URL(window.location.href)
-    let changed = false
-    for (const param of CALLBACK_QUERY_PARAMS) {
-      if (url.searchParams.has(param)) {
-        url.searchParams.delete(param)
-        changed = true
-      }
+    for (const key of ['onboarding_status', 'onboarding_reason', 'github_status', 'github_reason', 'request_id']) {
+      url.searchParams.delete(key)
     }
-    if (changed) {
-      window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`)
-    }
-  }, [])
-
-  const activeStep = currentStep(gitStatus, discovery, preview, confirmResult, setupStatus?.setup_attempt)
-  const candidates = discovery?.candidates ?? []
-  const selectedCandidate = candidates.find((candidate) => candidate.path === selectedEntryPath) ?? candidates[0]
-  const sidecar = discovery?.sidecar ?? null
-  const expectedHead = preview?.head_sha ?? discovery?.head_sha ?? setupStatus?.setup_attempt?.expected_head_sha ?? null
-  const workspaceReady = gitStatus === 'ready' || confirmResult?.status === 'success'
-  const repositoryName = setupStatus?.repository?.full_name ?? t('setup.connectedRepositoryFallback')
-  const callbackNotice = useCallbackNotice(callbackParams)
-  const callbackReason = useMemo(() => {
-    return callbackParams.get('onboarding_reason') ?? callbackParams.get('github_reason')
-  }, [callbackParams])
-  const multipleRepositoryRecovery = callbackReason === 'select_exactly_one_repository' || gitStatusReason === 'select_exactly_one_repository'
-
-  useEffect(() => {
-    if (!loading && gitStatus === 'setting_up' && !discovery && !preview && !busy && !multipleRepositoryRecovery) {
-      void scanRepository()
-    }
-  }, [busy, discovery, gitStatus, loading, multipleRepositoryRecovery, preview])
-
-  async function scanRepository() {
-    setBusy('scan')
-    setMessage(null)
-    setConfirmResult(null)
-    setPreview(null)
-    setEntryConfirmed(false)
-    setGitStatusReason(null)
-    setLedgerCheckState('idle')
-    setLedgerCheckAcknowledged(false)
-    setShowSidecarReady(false)
-    setCancelled(false)
-    try {
-      const result = await discoverWorkspaceRepository()
+    window.history.replaceState(window.history.state, '', url.pathname + url.search + url.hash)
+    setBusy('load')
+    setStatus(undefined)
+    setPreview(undefined)
+    setDiscovery(undefined)
+    void getOnboardingStatus().then(async next => {
+      if (!current) return
+      const target = JSON.stringify([next.workspace.id, next.repository?.full_name, next.repository?.branch])
+      if (target !== titleTarget.current) setTitle(initialTitle)
+      titleTarget.current = target
+      setStatus(next)
+      if (next.workspace.integration_status === 'ready') return onReady('/')
+      if (next.workspace.integration_status !== 'setting_up') return
+      setBusy('scan')
+      const result = await discoverWorkspaceRepository(next.csrf_token, next.access_id)
+      if (!current) return
       setDiscovery(result)
-      hydrateFromDiscovery(result)
-      await refreshSetupStatus()
+      const selected = result.selected_entry_path ?? ''
+      setEntry(selected)
+      setManual(result.discovery_status === 'no_candidate')
+      if (result.status !== 'ok') setMessage(t('access.unavailable'))
+    }).catch(error => { if (current) setMessage(ledgerError(error)) })
+      .finally(() => { if (current) setBusy('') })
+    return () => { current = false }
+  }, [reload])
+
+  async function perform(name: string, operation: () => Promise<void>) {
+    if (submitting.current) return
+    submitting.current = true
+    setBusy(name)
+    setMessage('')
+    try {
+      await operation()
     } catch (error) {
-      const data = onboardingErrorData<OnboardingDiscoveryResult>(error)
-      if (data) {
-        setDiscovery(data)
+      if (name === 'confirm') {
+        // Claiming a preview consumes its access ID even if Git rejects the
+        // write. Reload the binding before offering any further operation.
+        setStatus(undefined)
+        setPreview(undefined)
+        setReload(value => value + 1)
       }
-      setMessage(error instanceof Error ? error.message : t('error.rescanFailed'))
+      setMessage(name === 'connect' ? gitHubConnectErrorMessage(error) : ledgerError(error, name === 'confirm'))
     } finally {
-      setBusy(null)
+      submitting.current = false
+      setBusy('')
     }
   }
 
-  async function refreshSetupStatus() {
-    try {
-      const status = await getOnboardingStatus()
-      setSetupStatus(status)
-      if (status.workspace.integration_status === 'ready') {
-        setGitStatus('ready')
-      }
-    } catch {
-      // The GitHub status endpoint remains the source for non-setup states.
-    }
-  }
-
-  async function submitEntry(path: string) {
-    if (!path.trim()) return
-    setBusy('entry')
-    setMessage(null)
-    setConfirmResult(null)
-    setLedgerCheckState('running')
-    setLedgerCheckAcknowledged(false)
-    setShowSidecarReady(false)
-    try {
-      const result = await confirmEntryFile(path.trim(), expectedHead)
-      setDiscovery(result)
-      hydrateFromDiscovery(result)
-      setEntryConfirmed(true)
-      setLedgerCheckState('passed')
-      await refreshSetupStatus()
-      if (result.sidecar?.status === 'configured') {
-        setShowSidecarReady(true)
-      }
-    } catch (error) {
-      const data = onboardingErrorData<OnboardingDiscoveryResult>(error)
-      if (data) {
-        setDiscovery(data)
-        hydrateFromDiscovery(data)
-      } else {
-        setDiscovery((previous) => previous ? { ...previous, discovery_status: 'invalid_request' } : previous)
-      }
-      setLedgerCheckState('failed')
-      setMessage(error instanceof Error ? error.message : t('error.entryCheckFailed'))
-    } finally {
-      setBusy(null)
-    }
-  }
-
-  async function requestPreview(operation: 'initialize_ledger' | 'install_sidecar') {
-    setBusy(operation)
-    setMessage(null)
-    try {
-      const result = await previewOnboardingSetup({
-        operation,
-        entry_path: operation === 'install_sidecar' ? (selectedEntryPath || discovery?.selected_entry_path || null) : null,
-        sidecar_main_path: sidecar?.sidecar_main_path ?? setupStatus?.setup_attempt?.sidecar_main_path ?? null,
-        sidecar_write_dir: sidecar?.sidecar_write_dir ?? setupStatus?.setup_attempt?.sidecar_write_dir ?? null,
-        ledger_title: operation === 'initialize_ledger' ? normalizeLedgerTitle(ledgerTitle) : null,
-        operating_currency: operation === 'initialize_ledger' ? normalizeOperatingCurrency(operatingCurrency) : null,
-        expected_head_sha: expectedHead,
-      })
-      setPreview(result)
-      await refreshSetupStatus()
-    } catch (error) {
-      const data = onboardingErrorData<OnboardingPreviewResult>(error)
-      if (data) {
-        setPreview(data)
-      }
-      setMessage(error instanceof Error ? error.message : t('error.previewUnavailable'))
-    } finally {
-      setBusy(null)
-    }
-  }
-
-  async function confirmSetup(operation: 'initialize_ledger' | 'install_sidecar') {
-    setBusy(`confirm-${operation}`)
-    setMessage(null)
-    try {
-      const result = await confirmOnboardingSetup({
-        operation,
-        entry_path: preview?.entry_path ?? (selectedEntryPath || null),
-        sidecar_main_path: preview?.sidecar_main_path ?? sidecar?.sidecar_main_path ?? null,
-        sidecar_write_dir: preview?.sidecar_write_dir ?? sidecar?.sidecar_write_dir ?? null,
-        ledger_title: operation === 'initialize_ledger' ? normalizeLedgerTitle(preview?.ledger_title ?? ledgerTitle) : null,
-        operating_currency: operation === 'initialize_ledger' ? normalizeOperatingCurrency(preview?.operating_currency ?? operatingCurrency) : null,
-        expected_head_sha: preview?.head_sha ?? expectedHead,
-      })
-      setConfirmResult(result)
-      setLedgerCheckState(result.status === 'validation_failed' ? 'failed' : ledgerCheckState)
-      setDialog(null)
-      await refreshSetupStatus()
-      if (result.status === 'success') {
-        setGitStatus('ready')
-      }
-      if (result.status === 'stale') {
-        setMessage(t('setup.repositoryChanged'))
-      }
-    } catch (error) {
-      const data = onboardingErrorData<OnboardingConfirmResult>(error)
-      if (data) {
-        setConfirmResult(data)
-      }
-      setMessage(error instanceof Error ? error.message : t('error.setupCouldNotContinue'))
-    } finally {
-      setBusy(null)
-    }
-  }
-
-  async function cancelSetup() {
-    setBusy('cancel')
-    setMessage(null)
-    try {
-      await cancelOnboardingSetup()
-      setDialog(null)
-      setDiscovery(null)
-      setPreview(null)
-      setConfirmResult(null)
-      setCancelled(true)
-      setGitStatus('failed')
-      setGitStatusReason('user_cancelled')
-      setMessage(t('setup.cancelled'))
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : t('setup.cancelFailed'))
-    } finally {
-      setBusy(null)
-    }
-  }
-
-  async function chooseAnotherRepository() {
-    setBusy('choose-repository')
-    setMessage(null)
-    try {
-      if (gitStatus === 'setting_up') {
-        await cancelOnboardingSetup()
-      }
-      await startGitHubConnect()
-    } catch (error) {
-      setMessage(gitHubConnectErrorMessage(error))
-      setBusy(null)
-    }
-  }
-
-  async function beginGitHubConnect(mode: "install" | "reconnect" = "install") {
-    setBusy('connect-github')
-    setMessage(null)
-    try {
-      await startGitHubConnect(mode)
-    } catch (error) {
-      setMessage(gitHubConnectErrorMessage(error))
-      setBusy(null)
-    } finally {
-      // Successful starts navigate away before this component can render again.
-    }
-  }
-
-  function openChat() {
-    onReady(
-      setupStatus?.welcome_conversation?.id
-      ?? confirmResult?.welcome_conversation?.id
-      ?? discovery?.welcome_conversation?.id
-      ?? null,
-    )
-  }
-
-  function enterManualEntry() {
-    setLastEntryDiscoveryStatus(discovery?.discovery_status ?? null)
-    setDiscovery((previous) => previous ? { ...previous, discovery_status: 'no_candidate' } : previous)
-  }
-
-  function backToEntryFile() {
-    setPreview(null)
-    setLedgerCheckState('idle')
-    setLedgerCheckAcknowledged(false)
-    setShowSidecarReady(false)
-    setEntryConfirmed(false)
-    if (discovery?.candidates && discovery.candidates.length > 1) {
-      setDiscovery({ ...discovery, discovery_status: 'multiple_candidates' })
-    } else if (discovery?.candidates && discovery.candidates.length === 1) {
-      setDiscovery({ ...discovery, discovery_status: 'one_candidate' })
-    }
-  }
-
-  function backFromManualEntry() {
-    if (lastEntryDiscoveryStatus === 'multiple_candidates' || lastEntryDiscoveryStatus === 'one_candidate') {
-      setDiscovery((previous) => previous ? { ...previous, discovery_status: lastEntryDiscoveryStatus } : previous)
-      setLastEntryDiscoveryStatus(null)
-      return
-    }
-    void scanRepository()
-  }
-
-  function backToLedgerCheckPassed() {
-    setPreview(null)
-    setLedgerCheckState('passed')
-    setLedgerCheckAcknowledged(false)
-    setShowSidecarReady(false)
-  }
-
-  function backToSidecarExplanation() {
-    setPreview(null)
-    setLedgerCheckState('passed')
-    setLedgerCheckAcknowledged(true)
-    setShowSidecarReady(false)
-  }
-
-  function chooseAnotherEntryFileAfterFailure() {
-    setLedgerCheckState('idle')
-    setDiscovery((previous) => previous ? { ...previous, discovery_status: previous.candidates && previous.candidates.length > 1 ? 'multiple_candidates' : 'no_candidate' } : previous)
-  }
-
-  function hydrateFromAttempt(attempt: SetupAttempt | null) {
-    if (!attempt) return
-    if (attempt.discovery_result) {
-      setDiscovery(attempt.discovery_result)
-      hydrateFromDiscovery(attempt.discovery_result)
-    }
-    if (attempt.preview_result) {
-      setPreview(attempt.preview_result)
-      if (attempt.preview_result.operation === 'initialize_ledger') {
-        setLedgerTitle(normalizeLedgerTitle(attempt.preview_result.ledger_title))
-        setOperatingCurrency(normalizeOperatingCurrency(attempt.preview_result.operating_currency))
+  const connect = (mode: 'install' | 'reconnect') => void perform('connect', async () => {
+    if (settingUp) {
+      try {
+        await cancelOnboardingSetup(csrf, accessId)
+      } catch (error) {
+        // The live check can already have retired this setup. Never cancel a
+        // replacement selection or start a new flow over a completed ledger.
+        if (!(error instanceof ApiResponseError) || error.status !== 409) throw error
+        const current = await getOnboardingStatus()
+        if (current.workspace.id !== status?.workspace.id ||
+          !['revoked', 'suspended', 'failed', 'not_connected'].includes(current.workspace.integration_status)) throw error
       }
     }
-  }
-
-  function hydrateFromDiscovery(result: OnboardingDiscoveryResult) {
-    const firstPath = result.selected_entry_path ?? result.candidates?.[0]?.path ?? ''
-    setSelectedEntryPath(firstPath)
-    if (result.discovery_status === 'no_candidate' || result.discovery_status === 'invalid_request') {
-      setManualEntryPath(result.selected_entry_path ?? '')
-    }
-  }
-
-  return (
-    <div className="setup-shell">
-      <header className="setup-topbar">
-        <Brand />
-        <div className="setup-topbar__actions">
-          {guide && <a
-            className="setup-icon-btn"
-            href={guide}
-            target="_blank"
-            rel="noopener noreferrer"
-            title={t('setup.help')}
-            aria-label={t('setup.help')}
-          >
-            <HelpCircle size={18} />
-          </a>}
-          <button className="setup-text-btn" type="button" onClick={onSignOut}>{t('auth.signOut')}</button>
-        </div>
-      </header>
-
-      <main className="setup-main">
-        <Stepper active={activeStep} />
-
-        {loading ? (
-          <section className="setup-panel setup-panel--compact">
-            <Loader2 className="spin" size={22} />
-            <h1>{t('setup.loadingTitle')}</h1>
-            <p>{t('setup.loadingBody')}</p>
-          </section>
-        ) : (
-          <section className="setup-panel">
-            {callbackNotice && <Notice tone={callbackNotice.tone}>{callbackNotice.text}</Notice>}
-            {message && <Notice tone={message.includes('cancelled') ? 'neutral' : 'warn'}>{message}</Notice>}
-            {renderScreen()}
-            {!(showWelcome && (!gitStatus || gitStatus === 'not_connected')) && gitStatus !== 'setting_up' && gitStatus !== 'ready' && (
-              <button className="setup-text-btn" type="button" disabled={Boolean(busy)} onClick={() => void beginGitHubConnect('reconnect')}>
-                {t('setup.connectExistingInstallation')}
-              </button>
-            )}
-            <ActivityPanel events={[...(discovery?.events ?? []), ...(preview?.events ?? []), ...(confirmResult?.status ? [{ code: confirmResult.status, severity: confirmResult.status === 'success' ? 'info' : 'warn' }] : [])]} />
-          </section>
-        )}
-
-        {guide && <footer className="setup-footer">
-          <a href={getLandingUrl(window.location.origin, '/privacy', origins)} target="_blank" rel="noopener noreferrer">{t('setup.privacy')}</a>
-          <a href={getLandingUrl(window.location.origin, '/security', origins)} target="_blank" rel="noopener noreferrer">{t('setup.security')}</a>
-          <a href={guide} target="_blank" rel="noopener noreferrer">{t('setup.documentation')}</a>
-        </footer>}
-      </main>
-
-      <SetupDialogs
-        dialog={dialog}
-        busy={busy}
-        includeLine={preview?.include_line ?? sidecar?.include_line ?? 'include "agent_inc/main.beancount"'}
-        onClose={() => setDialog(null)}
-        onCancelSetup={() => void cancelSetup()}
-        onConfirmInitialize={() => void confirmSetup('initialize_ledger')}
-        onConfirmInstallSidecar={() => void confirmSetup('install_sidecar')}
-      />
-    </div>
-  )
+    await startGitHubConnect(mode)
+  })
 
   function renderScreen() {
-    if (showWelcome && (!gitStatus || gitStatus === 'not_connected')) return <WelcomeSetupScreen onStart={() => setShowWelcome(false)} onSignOut={onSignOut} />
-    if (multipleRepositoryRecovery) return <MultipleRepositoryRecoveryScreen onReconnect={() => void beginGitHubConnect()} onSignOut={onSignOut} />
-    if (cancelled || gitStatusReason === 'user_cancelled') return <CancelledSetupScreen onConnect={() => void beginGitHubConnect()} onSignOut={onSignOut} />
-    if (!gitStatus || gitStatus === 'not_connected') return <ConnectRepositoryScreen onConnect={() => void beginGitHubConnect()} onCancel={() => setDialog('cancel')} />
-    if (gitStatus === 'failed' || gitStatus === 'revoked' || gitStatus === 'suspended') return <ConnectionPendingScreen status={gitStatus} onConnect={() => void beginGitHubConnect()} onCancel={() => setDialog('cancel')} />
-    if (gitStatus !== 'setting_up' && gitStatus !== 'ready') return <ConnectionPendingScreen status={gitStatus} onConnect={() => void beginGitHubConnect()} onCancel={() => setDialog('cancel')} />
-    if (discovery?.discovery_status === 'repo_unreachable') return <RepositoryUnavailableScreen kind="unreachable" onPrimary={() => void scanRepository()} onSecondary={() => void chooseAnotherRepository()} />
-    if (discovery?.discovery_status === 'repo_auth_failed') return <RepositoryUnavailableScreen kind="auth" onPrimary={() => void beginGitHubConnect()} onSecondary={() => setDialog('cancel')} />
-    if (confirmResult?.status === 'validation_failed' || ledgerCheckState === 'failed') {
-      return (
-        <LedgerCheckFailedScreen
-          detailsOpen={detailsOpen}
-          errorCode={discovery?.error?.code ?? confirmResult?.code ?? 'INVALID_ENTRY_PATH'}
-          requestId={discovery?.request_id ?? confirmResult?.request_id ?? 'Unknown'}
-          onChooseAnotherEntryFile={chooseAnotherEntryFileAfterFailure}
-          onToggleDetails={() => setDetailsOpen((value) => !value)}
-        />
-      )
-    }
-    if (confirmResult?.status === 'stale' || discovery?.stale) {
-      return (
-        <RepositoryChangedScreen
-          detailsOpen={detailsOpen}
-          expectedHead={confirmResult?.expected_head_sha ?? expectedHead ?? 'Unknown'}
-          currentHead={confirmResult?.head_sha ?? discovery?.head_sha ?? 'Unknown'}
-          onRescan={() => void scanRepository()}
-          onCancel={() => setDialog('cancel')}
-          onToggleDetails={() => setDetailsOpen((value) => !value)}
-        />
-      )
-    }
-    if (busy === 'scan' || (!discovery && !preview)) return <ScanningRepositoryScreen repositoryName={repositoryName} scanningCandidates={busy === 'scan'} />
-    if (ledgerCheckState === 'running') return <RunningLedgerCheckScreen />
-    if (ledgerCheckState === 'passed' && !ledgerCheckAcknowledged) {
-      return (
-        <LedgerCheckPassedScreen
-          onNext={() => {
-            setLedgerCheckAcknowledged(true)
-            if (discovery?.sidecar?.status === 'configured') setShowSidecarReady(true)
-          }}
-          onBack={backToEntryFile}
-        />
-      )
-    }
-    if (showSidecarReady) return <SidecarReadyScreen discovery={discovery} setupStatus={setupStatus} selectedEntryPath={selectedEntryPath} onFinish={() => setShowSidecarReady(false)} onBack={backToEntryFile} />
-    if (workspaceReady) {
-      return (
-        <WorkspaceReadyScreen
-          repositoryName={repositoryName}
-          setupStatus={setupStatus}
-          confirmResult={confirmResult}
-          preview={preview}
-          selectedEntryPath={selectedEntryPath}
-          sidecar={sidecar}
-          onOpenChat={openChat}
-        />
-      )
-    }
-    if (preview?.operation === 'initialize_ledger') return <InitializePreviewScreen preview={preview} onConfirm={() => setDialog('initialize_ledger')} onBack={() => setPreview(null)} />
-    if (preview?.operation === 'install_sidecar') return <SidecarPreviewScreen preview={preview} sidecar={sidecar} selectedEntryPath={selectedEntryPath} onInstall={() => setDialog('install_sidecar')} onBack={backToSidecarExplanation} />
-    if (discovery?.discovery_status === 'clean_repo') {
-      return (
-        <CleanRepositoryScreen
-          ledgerTitle={ledgerTitle}
-          operatingCurrency={operatingCurrency}
-          onLedgerTitleChange={setLedgerTitle}
-          onOperatingCurrencyChange={setOperatingCurrency}
-          onPreviewInitialize={() => void requestPreview('initialize_ledger')}
-          onChooseAnotherRepository={() => void chooseAnotherRepository()}
-          busy={busy}
-        />
-      )
-    }
-    if (discovery?.discovery_status === 'one_candidate') {
-      if (entryConfirmed && discovery.sidecar?.status === 'missing' && setupStatus?.setup_attempt?.stage === 'sidecar_required') {
-        return <SidecarMissingScreen entryPath={selectedEntryPath || discovery?.selected_entry_path || 'data/main.beancount'} sidecar={sidecar} busy={busy} onPreview={() => void requestPreview('install_sidecar')} onBack={backToLedgerCheckPassed} />
+    if (busy === 'load' || busy === 'scan') return <div className="setup-content" role="status">
+      <h1><Loader2 className="spin" size={22} aria-hidden="true"/>
+        {busy === 'scan' ? t('setup.checkingCandidates') : t('setup.loadingTitle')}</h1>
+      {repo && <p>{repo.full_name}</p>}
+    </div>
+    if (!status) return null
+    if (settingUp && !discovery) return <div className="setup-actions">
+      <button className="link" type="button" onClick={() => connect('reconnect')}>{t('access.selectOther')}</button>
+    </div>
+    if (!settingUp) {
+      if (status.workspace.integration_status_reason === 'select_exactly_one_repository') {
+        return <MultipleRepositoryRecoveryScreen onReconnect={() => connect('reconnect')}
+          onInstall={() => connect('install')} />
       }
-      const path = discovery?.selected_entry_path ?? selectedCandidate?.path ?? ''
-      return <OneCandidateScreen candidate={selectedCandidate} path={path} busy={busy} onUse={() => void submitEntry(path)} onChooseAnotherPath={enterManualEntry} />
+      return <div className="setup-content">
+        <h1>{t('access.connect')}</h1>
+        <div className="access-list">
+          <div className="ledger-row"><Github size={19} aria-hidden="true"/><div>
+            <b>{t('access.githubScope')}</b><small>{t('access.githubScopeHint')}</small></div></div>
+          <div className="ledger-row"><Eye size={19} aria-hidden="true"/><div>
+            <b>{t('access.default')}</b><small>{t('access.defaultHint')}</small></div></div>
+        </div>
+        <div className="setup-actions">
+          <button className="link" onClick={() => connect('reconnect')}>{t('access.reconnect')}</button>
+          <button className="workspace-button workspace-button--primary" onClick={() => connect('install')}>
+            <ArrowUpRight size={16} aria-hidden="true"/>{t('setup.installGithubApp')}</button>
+        </div>
+      </div>
     }
-    if (discovery?.discovery_status === 'multiple_candidates') {
-      return (
-        <MultipleCandidatesScreen
-          repositoryName={repositoryName}
-          candidates={candidates}
-          selectedEntryPath={selectedEntryPath}
-          busy={busy}
-          onSelect={setSelectedEntryPath}
-          onManualEntry={enterManualEntry}
-          onConfirm={() => void submitEntry(selectedEntryPath)}
-        />
-      )
-    }
-    if (discovery?.discovery_status === 'no_candidate' || discovery?.discovery_status === 'invalid_request') {
-      return (
-        <ManualEntryScreen
-          manualEntryPath={manualEntryPath}
-          backLabel={lastEntryDiscoveryStatus ? t('setup.back') : t('setup.rescanRepository')}
-          busy={busy}
-          onChange={setManualEntryPath}
-          onCheck={() => void submitEntry(manualEntryPath)}
-          onBack={backFromManualEntry}
-          onChooseAnotherRepository={() => void chooseAnotherRepository()}
-        />
-      )
-    }
-    return (
-      <SetupFailedScreen
-        detailsOpen={detailsOpen}
-        errorCode={discovery?.error?.code ?? preview?.code ?? confirmResult?.code ?? 'Unknown'}
-        requestId={discovery?.request_id ?? preview?.request_id ?? confirmResult?.request_id ?? 'Unknown'}
-        onRetry={() => void scanRepository()}
-        onToggleDetails={() => setDetailsOpen((value) => !value)}
-      />
-    )
+    if (ready) return <div className="setup-content">
+      <h1>{t('access.ready')}</h1>
+      <LedgerIdentity hosted name={repo?.full_name ?? t('access.repository')} branch={repo?.branch} entry={ready.entry} revision={ready.head}>
+        <LedgerCheck passed={!ready.balance} balance={ready.balance}/>
+      </LedgerIdentity>
+      {ready.balance && <p className="access-error" role="alert">{t('access.balanceHint')}</p>}
+      <div className="ledger-row">
+        <Eye size={19} aria-hidden="true"/>
+        <div><b>{t('access.write')}</b><small>{ready.initialized ? t('access.initialized') : t('access.readonlyHint')}</small></div>
+      </div>
+      <div className="setup-actions">
+        {canConnect && <button className="link" onClick={() => onReady('/mcp')}><Cable size={17} aria-hidden="true"/>{t('access.mcp')}</button>}
+        <button className="workspace-button workspace-button--primary" onClick={() => onReady('/')}>
+          <ArrowRight size={16} aria-hidden="true"/>{t('access.go')}</button>
+      </div>
+    </div>
+    const canInitialize = repo?.contents === 'write' && repo.user_permission === 'write'
+    if (preview) return <InitializePreviewScreen canInitialize={canInitialize} preview={preview} repository={repo} onBack={() => setPreview(undefined)}
+      onConfirm={() => void perform('confirm', async () => {
+        const result = await confirmOnboardingSetup(csrf, preview.preview_id)
+        if (result.status !== 'success' || !result.head_sha || !result.entry_path || result.entry_path !== preview.entry_path
+          || result.sidecar_main_path || result.sidecar_write_dir) throw new Error()
+        setReady({ entry: result.entry_path, head: result.head_sha, balance: false, initialized: true })
+      })} />
+    if (discovery?.discovery_status === 'clean_repo') return <>
+      {!canInitialize && <Notice tone="warn">{t('access.denied')}</Notice>}
+      <CleanRepositoryScreen ledgerTitle={ledgerTitle} repository={repo} busy={busy || null}
+        onLedgerTitleChange={setTitle} onChooseAnotherRepository={() => connect('reconnect')}
+        onPreviewInitialize={() => void perform('initialize_ledger', async () =>
+          setPreview(await previewOnboardingSetup(csrf, accessId, ledgerTitle.trim())))} />
+    </>
+    return <form className="setup-content" onSubmit={event => {
+      event.preventDefault()
+      if (!entry.trim()) return
+      void perform('check', async () => {
+        const result = await confirmEntryFile(csrf, accessId, entry.trim(), discovery?.head_sha)
+        if (!result.ready || !result.head_sha || !result.selected_entry_path) throw new Error()
+        setReady({ entry: result.selected_entry_path, head: result.head_sha,
+          balance: result.validation_status === 'balance_errors', initialized: false })
+      })
+    }}>
+      <h1>{t('access.entry')}</h1>
+      {repo && <RepositoryLine repository={repo.full_name} branch={repo.branch}/>}
+      {!available.length && <p>{t('access.noMatch')}</p>}
+      <div className="file-box">
+        {available.map(candidate => <FileOption key={candidate.path} candidate={candidate}
+          selected={!manual && entry === candidate.path} recommended={candidate.path === discovery?.selected_entry_path}
+          onSelect={() => { setManual(false); setEntry(candidate.path) }} />)}
+        {manual || !available.length ? <label className="setup-field"><span>{t('access.entryPath')}</span>
+          <input required autoFocus={manual} value={entry} onChange={event => setEntry(event.target.value)} placeholder="data/main.beancount" maxLength={300} />
+        </label> : null}
+      </div>
+      <div className="setup-actions">
+        {!manual && !!available.length && <button type="button" className="link setup-manual-entry"
+          onClick={() => { setManual(true); setEntry('') }}>{t('access.manualEntry')}</button>}
+        <button className="link quiet" type="button" onClick={() => connect('reconnect')}>{t('access.selectOther')}</button>
+        <button className="workspace-button workspace-button--primary" disabled={!entry.trim()}>
+          {busy === 'check' ? <Loader2 className="spin" size={16} aria-hidden="true"/> : <ArrowRight size={16} aria-hidden="true"/>}
+          {t('access.confirmEntry')}</button>
+      </div>
+    </form>
   }
 
-}
+  const release = !busy && !ready && reservedName && <GitHubDisconnect accessId={accessId}
+    csrfToken={csrf} repository={reservedName} onRefresh={() => {
+      setBusy('load')
+      setCallbackParams(new URLSearchParams())
+      setMessage('')
+      setStatus(undefined)
+      setReload(value => value + 1)
+    }} />
+  const releaseInFooter = settingUp && discovery && release
 
-function defaultOperatingCurrency(): string {
-  const locale = navigator.languages?.[0] ?? navigator.language
-  if (!locale) return DEFAULT_OPERATING_CURRENCY
-  const localeParts = locale.split('-')
-  const region = localeParts[localeParts.length - 1]?.toUpperCase()
-  const currencyByRegion: Record<string, string> = {
-    AU: 'AUD',
-    CA: 'CAD',
-    CH: 'CHF',
-    CN: 'CNY',
-    DE: 'EUR',
-    ES: 'EUR',
-    FR: 'EUR',
-    GB: 'GBP',
-    HK: 'HKD',
-    IT: 'EUR',
-    JP: 'JPY',
-    KR: 'KRW',
-    SG: 'SGD',
-    TW: 'TWD',
-    US: 'USD',
-  }
-  return region ? currencyByRegion[region] ?? DEFAULT_OPERATING_CURRENCY : DEFAULT_OPERATING_CURRENCY
-}
-
-function normalizeLedgerTitle(value: string | null | undefined): string {
-  const title = (value ?? '').trim()
-  return title ? title.slice(0, 80) : DEFAULT_LEDGER_TITLE
-}
-
-function normalizeOperatingCurrency(value: string | null | undefined): string {
-  const currency = (value ?? '').trim().toUpperCase()
-  if (!currency) return DEFAULT_OPERATING_CURRENCY
-  return currency
-}
-
-function onboardingErrorData<T>(error: unknown): T | null {
-  return error instanceof ApiResponseError ? error.data as T | null : null
+  return <SetupShell onSignOut={onSignOut} footer={releaseInFooter}>
+    <main className="setup-main">
+      <Stepper active={ready ? 'check' : settingUp ? 'entry' : 'connect'} />
+      <section className="setup-panel" aria-busy={!!busy} ref={panel}>
+        {callback && !settingUp && <Notice tone={callback.tone}>{callback.text}</Notice>}
+        {message && <div role="alert"><Notice tone="warn">{message}</Notice>
+          <button className="link" disabled={!!busy} onClick={() => {
+            setMessage('')
+            setReload(value => value + 1)
+          }}>{t('access.retry')}</button>
+          <ActivityPanel events={discovery?.events ?? []} /></div>}
+        <fieldset className="setup-body" disabled={!!busy}>{renderScreen()}</fieldset>
+        {busy && !['load', 'scan'].includes(busy) && <p role="status" className="ledger-note">{t('access.working')}</p>}
+        {release && !releaseInFooter && <div className="setup-retained-connection">
+          <span>{reservedName}</span>{release}
+        </div>}
+      </section>
+    </main>
+  </SetupShell>
 }
 
 function gitHubConnectErrorMessage(error: unknown): string {
@@ -630,5 +256,5 @@ function gitHubConnectErrorMessage(error: unknown): string {
     const requestId = typeof record.request_id === 'string' ? record.request_id : null
     if (code) return githubOnboardingFailureText(code, requestId)
   }
-  return error instanceof Error ? error.message : t('setup.restartRepositoryFailed')
+  return t('setup.restartRepositoryFailed')
 }

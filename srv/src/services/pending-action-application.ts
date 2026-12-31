@@ -1,14 +1,15 @@
 import { beginChatPublication } from "../db/standalone.js";
-import { publishSealedAction, chatPreview, standaloneFailure } from "./standalone-publication.js";
+import { chatPreview } from "./standalone-publication.js";
+import { publishSealedAction, publicationFailure, publicationResult } from "./ledger-publication.js";
 import { dropReview } from "../lib/standalone-chat-reviews.js";
 import type { ApplyPendingActionResponse } from "./agent.js";
 import type { FastifyBaseLogger } from "fastify";
 import {
   markClaimReconciliationRequired,
+  markHostedDispatch,
   failClaimedPendingAction,
   releaseClaimBeforePublish,
   resolvePendingActionApplied,
-  pendingActionMetadata,
   type PendingActionRecord,
 } from "../db/workflows.js";
 import { recordWorkspaceActivity } from "../db/workspace-activity.js";
@@ -18,6 +19,7 @@ import type { WorkspaceStorage } from "./workspace-storage.js";
 import { appendPendingActionResolutionMessage, terminalReceiptText } from "./pending-action-history.js";
 
 export interface PendingActionApplicationDependencies {
+  markHostedDispatch: typeof markHostedDispatch;
   dispatchApplyPendingAction: typeof dispatchApplyPendingAction;
   releaseClaimBeforePublish: typeof releaseClaimBeforePublish;
   markClaimReconciliationRequired: typeof markClaimReconciliationRequired;
@@ -28,6 +30,7 @@ export interface PendingActionApplicationDependencies {
 }
 
 export const defaultPendingActionApplicationDependencies: PendingActionApplicationDependencies = {
+  markHostedDispatch,
   dispatchApplyPendingAction,
   releaseClaimBeforePublish,
   markClaimReconciliationRequired,
@@ -85,7 +88,7 @@ export class PendingActionApplicationService {
 
     // Each claim is a separate publish. A previous item may have taken long
     // enough for the visitor to sign out or the owner to disconnect GitHub.
-    const repo = await input.storage.acquireRepository().catch(() => {
+    const repo = await input.storage.acquireRepository(input.action.opaque_payload).catch(() => {
       logOperationalEvent(input.logger, "warn", "pending_action.repository_unavailable", {
         request_id: input.requestId,
         workspace_id: input.workspaceId,
@@ -111,6 +114,19 @@ export class PendingActionApplicationService {
       };
     }
 
+    if (input.storage.kind === "github") {
+      const claim = {
+        workspaceId: input.workspaceId, actionId: input.action.id, claimId: requireClaimId(input.action),
+      };
+      if (!await deps.markHostedDispatch(claim)) {
+        const released = await deps.releaseClaimBeforePublish({ ...claim, reason: "PREVIEW_REQUIRED" });
+        return released
+          ? { status: "failed", statusCode: 409, code: "PREVIEW_REQUIRED", message: "Refresh this review before proceeding." }
+          : { status: "in_progress", statusCode: 409, code: "PENDING_ACTION_IN_PROGRESS",
+              message: "The decision has changed. Check its current status." };
+      }
+    }
+
     const eventPrefix = input.mode === "single" ? "pending_action.confirm" : "pending_action.confirm_all";
     logOperationalEvent(input.logger, "info", `${eventPrefix}.dispatch_start`, {
       ...input.logContext,
@@ -123,7 +139,7 @@ export class PendingActionApplicationService {
     });
 
     const dispatch = input.storage.kind === "standalone" ? applyBoundReview(input) : deps.dispatchApplyPendingAction({
-      repo: { url: repo.url, token: repo.token },
+      repo,
       user_id: input.userId,
       request_id: input.requestId,
       workflow_id: input.action.workflow_id,
@@ -161,9 +177,12 @@ export class PendingActionApplicationService {
     if (!result) {
       return { status: "in_progress", statusCode: 502, code: "AGENT_APPLY_FAILED", message: "Publication outcome is unconfirmed. Do not submit the same change again." };
     }
-    if (!result.ok || result.data?.status === "error") {
+    const reviewed = input.storage.kind !== "standalone" && input.action.action_type === "change_set";
+    const verified = reviewed ? verifyChatReceipt(input.action, result) : null;
+    if (!result.ok || result.data?.status === "error" || (reviewed && !verified)) {
       const code = safeAgentApplyCode(result.data?.error?.code) ?? "AGENT_APPLY_FAILED";
-      if (result.data?.publication_outcome === "not_published") {
+      if (result.data?.publication_outcome === "not_published"
+        && (!reviewed || (result.status < 500 && !result.data.receipt && !!result.data.error?.code))) {
         const receipt = { status: "not_published", failure_code: code };
         const failed = await deps.failClaimedPendingAction({
           actionId: input.action.id,
@@ -204,7 +223,9 @@ export class PendingActionApplicationService {
       workspaceId: input.workspaceId,
       resolutionIdempotencyKey: input.resolutionIdempotencyKey,
       claimId: requireClaimId(input.action),
-      receipt: buildApplyReceipt(input.action, result.data),
+      receipt: verified ?? buildApplyReceipt(input.action, result.data),
+      ...(input.mode === "single" && input.action.action_type === "change_set"
+        && (verified || input.storage.kind === "standalone") ? { verifiedPublication: true } : {}),
       ...(input.mode === "batch" ? { updateWorkflowStatus: false } : {}),
     });
     if (resolved) {
@@ -251,28 +272,25 @@ export class PendingActionApplicationService {
   }
 }
 
-export interface PendingActionContinuation {
-  continue_after_approval: true;
-  continuation_reason?: string;
-  next_intent_summary: string;
-}
-
-/** Only a newly applied action can request one follow-up turn. */
-export function continuationFromAction(action: PendingActionRecord): PendingActionContinuation | null {
-  const metadata = pendingActionMetadata(action.opaque_payload);
-  if (!metadata.continue_after_approval || !metadata.next_intent_summary) return null;
-  return {
-    continue_after_approval: true,
-    next_intent_summary: metadata.next_intent_summary,
-    ...(metadata.continuation_reason ? { continuation_reason: metadata.continuation_reason } : {}),
-  };
-}
-
 /** A claimed action always carries an opaque CAS token.  Do not allow terminal
  * transitions to degrade into action-id-only updates if persisted data is bad. */
 export function requireClaimId(action: PendingActionRecord): string {
   if (!action.claim_id) throw new Error("Applying pending action is missing its claim token");
   return action.claim_id;
+}
+
+function verifyChatReceipt(action: PendingActionRecord, response: {
+  ok: boolean; status: number; data?: ApplyPendingActionResponse;
+}): Record<string, unknown> | null {
+  const operation = embeddedPendingActionId(action.opaque_payload);
+  const spec = action.opaque_payload.execution_spec;
+  if (!operation || !spec || typeof spec !== "object" || !("runtime_binding" in spec)) return null;
+  const target = spec.runtime_binding;
+  if (!target || typeof target !== "object" || !("branch" in target) || typeof target.branch !== "string"
+    || !("base_head_sha" in target) || typeof target.base_head_sha !== "string"
+    || response.data?.publication_outcome !== undefined) return null;
+  const result = publicationResult(response, response.data, operation, target.branch, target.base_head_sha);
+  return result.outcome === "succeeded" ? result.receipt : null;
 }
 
 function buildApplyReceipt(
@@ -359,7 +377,7 @@ async function applyBoundReview(input: PendingActionApplicationInput): Promise<{
     ok: false, status: 409,
     data: { status: "error", publication_outcome: "not_published" as const, error: { code } },
   });
-  const preview = chatPreview(action.opaque_payload, binding, input.userId);
+  const preview = chatPreview(action.opaque_payload, binding, input.userId, input.storage.ledger.management_id);
   if (action.payload_digest !== preview.digest || action.base_head_sha !== preview.base
     || Date.parse(action.expires_at) <= Date.now()) return rejected("PREVIEW_REQUIRED");
   if (!await beginChatPublication({ workspaceId: input.workspaceId, userId: input.userId,
@@ -370,7 +388,7 @@ async function applyBoundReview(input: PendingActionApplicationInput): Promise<{
   });
   dropReview(action.id);
   if (result.outcome === "unknown") throw new Error("Unconfirmed publication");
-  if (result.outcome === "failed") return rejected(standaloneFailure(result.code) ?? "PREVIEW_REQUIRED");
+  if (result.outcome === "failed") return rejected(publicationFailure(result.code) ?? "PREVIEW_REQUIRED");
   return { ok: true, status: 200, data: { status: "ok", receipt: {
     status: "published", commit_sha: result.receipt.commit_sha, operation_id: action.id,
   } } };

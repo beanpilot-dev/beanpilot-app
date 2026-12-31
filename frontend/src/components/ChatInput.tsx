@@ -1,7 +1,7 @@
-import { Check, Paperclip, Send, X } from 'lucide-react'
-import { KeyboardEvent, useEffect, useRef, useSyncExternalStore } from 'react'
+import { Paperclip, PencilLine, Send, X } from 'lucide-react'
+import { KeyboardEvent, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
 import { uploadFile } from '../api/uploads'
-import type { ChatDrafts } from '../hooks/useChatDrafts'
+import { revisionDraft, type ChatDrafts } from '../hooks/useChatDrafts'
 import { t } from '../i18n'
 
 interface Props {
@@ -10,13 +10,10 @@ interface Props {
   drafts: ChatDrafts
   conversationId: string | null
   mode: 'input' | 'commit'
-  onSend: (text: string, filePaths?: string[]) => void
-  onCommit: () => void
+  onSend: (text: string, filePaths?: string[], revision?: string) => void
   onRequestChanges: (text: string) => void
-  onDiscard: () => void
   onPrepare?: () => void
-  pendingProposalCount?: number
-  pendingProposalActionType?: string | null
+  selectedReview?: { id: string; label: string; locate: () => void }
   enableAttachments?: boolean
   textOnlyAttachments?: boolean
   disabled: boolean
@@ -57,29 +54,60 @@ export function isSupportedAttachmentFile(file: Pick<File, 'name' | 'size'>, tex
   return true
 }
 
-export function ChatInput({ onReady, drafts, conversationId, canSend = true, mode, onSend, onCommit, onRequestChanges, onDiscard, onPrepare, pendingProposalCount = 0, pendingProposalActionType = null, enableAttachments = false, textOnlyAttachments = false, disabled }: Props) {
-  const read = () => drafts.read(conversationId)
-  const { text, uploading, uploadFailed, pendingFiles } = useSyncExternalStore(drafts.subscribe, read, read)
+function fitDraft(textarea: HTMLTextAreaElement) {
+  textarea.style.height = 'auto'
+  const max = Number.parseFloat(window.getComputedStyle(textarea).maxHeight)
+  const content = textarea.scrollHeight
+  const height = Number.isFinite(max) ? Math.min(content, max) : content
+  textarea.style.height = `${height}px`
+  textarea.style.overflowY = content > height ? 'auto' : 'hidden'
+}
+
+export function ChatInput({ onReady, drafts, conversationId, canSend = true, mode, onSend, onRequestChanges, onPrepare, selectedReview, enableAttachments = false, textOnlyAttachments = false, disabled }: Props) {
+  // Keep the normal chat draft and each independent request for changes
+  // separate. Switching A to B must not send instructions intended for A.
+  const [editing, setEditing] = useState<string>()
+  const recover = () => drafts.recover(conversationId)
+  const revisions = useSyncExternalStore(drafts.subscribe, recover, recover)
+  const hasPreviousDraft = useSyncExternalStore(drafts.subscribe, drafts.hasPreviousDraft, drafts.hasPreviousDraft)
+  const restored = mode === 'input' ? revisions.find(item => item.workflow === editing)?.workflow : undefined
+  const workflow = selectedReview?.id ?? restored
+  const draftId = workflow ? revisionDraft(conversationId, workflow) : conversationId
+  const statusId = useId()
+  const reviewDescription = selectedReview ? statusId : undefined
+  const read = () => drafts.read(draftId)
+  const { text, uploading, uploadFailed, pendingFiles, reattach } = useSyncExternalStore(drafts.subscribe, read, read)
   const fileRef = useRef<HTMLInputElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
   useEffect(() => {
+    if (textareaRef.current) fitDraft(textareaRef.current)
+  }, [text, canSend, restored])
+
+  // Pinning the inspector or changing the viewport can rewrap a saved draft.
+  useEffect(() => {
     const textarea = textareaRef.current
-    if (!textarea) return
-    textarea.style.height = 'auto'
-    const maxHeight = Number.parseFloat(window.getComputedStyle(textarea).maxHeight)
-    const boundedHeight = Number.isFinite(maxHeight)
-      ? Math.min(textarea.scrollHeight, maxHeight)
-      : textarea.scrollHeight
-    textarea.style.height = `${boundedHeight}px`
-    textarea.style.overflowY = Number.isFinite(maxHeight) && textarea.scrollHeight > maxHeight ? 'auto' : 'hidden'
-  }, [text, canSend])
+    if (!textarea || typeof ResizeObserver === 'undefined') return
+    let width = textarea.offsetWidth
+    let frame: number
+    const observer = new ResizeObserver(() => {
+      if (width === textarea.offsetWidth) return
+      width = textarea.offsetWidth
+      cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(() => fitDraft(textarea))
+    })
+    observer.observe(textarea)
+    return () => {
+      observer.disconnect()
+      cancelAnimationFrame(frame)
+    }
+  }, [canSend, restored])
 
   useEffect(() => {
     if (mode === 'input' && !disabled && canSend && textareaRef.current) onReady?.(textareaRef.current)
   }, [mode, disabled, canSend, onReady])
 
-  if (!canSend && mode !== 'commit') return null
+  if (!canSend && (mode === 'commit' || !revisions.length)) return null
 
   // Preserve old references across a model switch. Never silently send or
   // drop an image that was selected for a different provider.
@@ -88,13 +116,12 @@ export function ChatInput({ onReady, drafts, conversationId, canSend = true, mod
 
   const submit = () => {
     const trimmed = text.trim()
-    if (!trimmed || disabled || read().uploading || incompatible) return
+    if (!canSend || !trimmed || disabled || read().uploading || incompatible) return
     if (mode === 'commit') {
       onRequestChanges(text)
     } else {
-      onSend(text, enableAttachments ? pendingFiles.map((f) => f.path) : [])
+      onSend(text, enableAttachments ? pendingFiles.map((f) => f.path) : [], restored)
     }
-    drafts.clear(conversationId)
   }
 
   const onKeyDown = (e: KeyboardEvent) => {
@@ -105,33 +132,40 @@ export function ChatInput({ onReady, drafts, conversationId, canSend = true, mod
     const files = Array.from(e.target.files ?? [])
     if (!files.length || disabled || read().uploading) return
     e.target.value = ''
-    await uploadDraftFiles(drafts, conversationId, files, textOnlyAttachments)
+    await uploadDraftFiles(drafts, draftId, files, textOnlyAttachments)
   }
 
   return (
     <div className={`review-composer ${mode === 'commit' ? 'review-composer--commit' : ''}`}>
-      {mode === 'commit' && (
-        <div className="review-composer__status">
-          <span>{t('commit.status')}</span>
-          <div className="review-composer__actions">
-            <button className="review-composer__commit" onClick={onCommit} disabled={disabled}>
-              <Check size={15} />
-              {commitButtonLabel(pendingProposalCount, pendingProposalActionType)}
-            </button>
-            <button className="review-composer__edit" onClick={onDiscard} disabled={disabled} title={t('commit.discard')}>
-              <X size={15} />
-            </button>
-          </div>
+      {!conversationId && canSend && mode === 'input' && !disabled && hasPreviousDraft && (
+        <div className="inline-review">
+          <button type="button" className="link inline-review__select" onClick={() => {
+            drafts.restorePreviousDraft()
+            textareaRef.current?.focus()
+          }}>{t('chat.restorePreviousDraft')}</button>
+          <button type="button" className="link inline-review__select" onClick={drafts.discardPreviousDraft}>
+            {t('approvals.discardDraft')}
+          </button>
         </div>
       )}
+      {mode === 'input' && conversationId && !disabled && revisions.map(item =>
+        <div key={item.workflow} className="inline-review" role="status">
+          <span>{t('approvals.savedRevision')} <code>#{item.workflow.slice(-7)}</code></span>
+          <button type="button" className="link inline-review__select" onClick={() => setEditing(restored === item.workflow ? undefined : item.workflow)}>
+            {t(restored === item.workflow ? 'approvals.keepDraft' : 'approvals.editDraft')}
+          </button>
+          <button type="button" className="link inline-review__select" onClick={() => drafts.discardRevision(conversationId, item.workflow)}>
+            {t('approvals.discardDraft')}
+          </button>
+        </div>)}
       {canSend && pendingFiles.length > 0 && (
         <div className="review-composer__files">
           {pendingFiles.map((f) => (
             <span key={f.path} className="review-composer__file-tag">
               {f.name}
-              <button onClick={() => drafts.update(conversationId, {
+              <button type="button" aria-label={t('chat.removeFile') + ' · ' + f.name} onClick={() => drafts.update(draftId, {
                 pendingFiles: read().pendingFiles.filter((x) => x.path !== f.path),
-              })}>&times;</button>
+              })}><X size={14} aria-hidden="true" /></button>
             </span>
           ))}
         </div>
@@ -139,8 +173,18 @@ export function ChatInput({ onReady, drafts, conversationId, canSend = true, mod
       {canSend && (uploadFailed || incompatible) && <div className="review-composer__error" role="alert">
         {textOnlyAttachments ? t('model.textOnly') : t('chat.uploadFailed')}
       </div>}
-      {canSend && <div className="review-composer__row">
-        {mode === 'input' && enableAttachments && (
+      {canSend && reattach && !uploadFailed && !uploading && !pendingFiles.length &&
+        <div className="review-composer__error" role="status">{t('chat.conflictReattach')}</div>}
+      {(canSend || restored) && <div className="review-composer__row">
+        {selectedReview && <button className="review-composer__locate" type="button"
+          onClick={selectedReview.locate} data-review-target={selectedReview.id}
+          title={t('approvals.locate') + ' ' + selectedReview.label}>
+          <PencilLine size={16} aria-hidden="true" />
+          <span id={statusId} className="visually-hidden">
+            {t('approvals.locate')} {selectedReview.label} · {t('commit.status')}
+          </span>
+        </button>}
+        {mode === 'input' && enableAttachments && !restored && (
           <button
             className="review-composer__attach"
             onClick={() => fileRef.current?.click()}
@@ -148,29 +192,33 @@ export function ChatInput({ onReady, drafts, conversationId, canSend = true, mod
             title={attachHint}
             aria-label={attachHint}
           >
-            <Paperclip size={16} />
+            <Paperclip size={17} aria-hidden="true" />
           </button>
         )}
-        {enableAttachments && <input type="file" accept={textOnlyAttachments ? TEXT_EXTENSIONS.join(',') : ACCEPTED_ATTACHMENT_ACCEPT}
-          ref={fileRef} onChange={onFileChange} className="visually-hidden" multiple />}
+        {enableAttachments && !workflow && <input type="file" accept={textOnlyAttachments ? TEXT_EXTENSIONS.join(',') : ACCEPTED_ATTACHMENT_ACCEPT}
+          ref={fileRef} onChange={onFileChange} hidden multiple />}
         <textarea
           ref={textareaRef}
           className="review-composer__textarea"
           value={text}
-          onChange={(e) => drafts.update(conversationId, { text: e.target.value })}
+          onChange={(e) => drafts.update(draftId, { text: e.target.value })}
           onFocus={onPrepare}
           onKeyDown={onKeyDown}
-          placeholder={mode === 'commit' ? t('chat.requestChange.placeholder') : t('chat.input.placeholder')}
+          aria-describedby={reviewDescription}
+          aria-label={mode === 'commit' || restored ? t('chat.requestChange.placeholder') : t('chat.input.placeholder')}
+          placeholder={mode === 'commit' || restored ? t('chat.requestChange.placeholder') : t('chat.input.placeholder')}
           rows={1}
           disabled={disabled}
         />
         <button
           className="review-composer__send"
           onClick={submit}
-          disabled={!text.trim() || disabled || uploading || incompatible}
+          aria-describedby={reviewDescription}
+          disabled={!canSend || !text.trim() || disabled || uploading || incompatible}
+          aria-label={mode === 'commit' ? t('chat.requestChange.send') : t('chat.send')}
           title={mode === 'commit' ? t('chat.requestChange.send') : t('chat.send')}
         >
-          <Send size={16} />
+          <Send size={17} aria-hidden="true" />
         </button>
       </div>}
     </div>
@@ -187,16 +235,6 @@ export async function uploadDraftFiles(drafts: ChatDrafts, conversationId: strin
     uploading: false,
     uploadFailed: results.failed,
   })
-}
-
-function commitButtonLabel(count: number, actionType: string | null): string {
-  if (count > 1 || actionType === 'change_set') return t('commit.confirmAll')
-  const normalized = (actionType ?? '').toLowerCase()
-  if (normalized.includes('close') && normalized.includes('account')) return t('commit.closeAccount')
-  if (normalized.includes('open') || normalized.includes('account')) return t('commit.openAccount')
-  if (normalized.includes('delete')) return t('commit.deleteTransaction')
-  if (normalized.includes('transaction') || normalized.includes('commit')) return t('commit.commitTransaction')
-  return t('commit.commitChange')
 }
 
 export async function settleAttachmentUploads(files: File[], textOnly = false): Promise<{ files: { name: string; path: string }[]; failed: boolean }> {

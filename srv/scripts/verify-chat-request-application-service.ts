@@ -1,8 +1,12 @@
 import nodeAssert from "node:assert/strict";
+import { verifyToolDetails } from "./verify-tool-details.js";
+import { queryDetail, toolActivity } from "./tool-detail-fixture.js";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { config } from "../src/config.js";
+import { ledgerDay } from "../src/services/ledger-calendar.js";
+import { ModelError } from "../src/services/personal-vault.js";
 import { streamSSE, type AgentChunk } from "../src/services/agent.js";
 import {
   ChatApplicationEvent,
@@ -19,6 +23,7 @@ import { Conversation } from "../src/db/conversations.js";
 import {
   PendingActionRecord,
   PendingActionSummary,
+  summarizePendingAction,
   WorkflowRecord,
 } from "../src/db/workflows.js";
 
@@ -170,6 +175,7 @@ function dependencies(overrides: Partial<ChatRequestApplicationDependencies> = {
     resolveWorkspaceStorage: async () => ({
       kind: "github",
       repositoryId: "fixture-repo",
+      isLedgerCurrent: async () => true,
       ledger: {
         entry_path: "data/main.beancount",
         sidecar_main_path: "data/agent_inc/main.beancount",
@@ -186,6 +192,7 @@ function dependencies(overrides: Partial<ChatRequestApplicationDependencies> = {
     appendFinalAssistantMessage: async () => message("message-assistant", "assistant", "Done"),
     buildRunEvents: async ({ run: terminalRun }) => [{
       type: "run_status",
+      pending_actions: terminalRun.phase === "preview_completed" ? [summarizePendingAction(pendingAction())] : [],
       run: { id: terminalRun.id, status: terminalRun.status, phase: terminalRun.phase },
     }],
     recordChatUsage: async () => undefined,
@@ -207,6 +214,15 @@ const logger = {
   child() { return this; },
   level: "info",
 } as never;
+
+const midnight = new Date("2026-12-31T16:00:00Z");
+nodeAssert.equal(ledgerDay("Asia/Shanghai", midnight), "2027-01-01");
+nodeAssert.equal(ledgerDay(undefined, midnight), "2026-12-31");
+nodeAssert.equal(ledgerDay("America/Los_Angeles", new Date("2026-01-01T07:30:00Z")), "2025-12-31");
+nodeAssert.equal(ledgerDay("America/Los_Angeles", new Date("2026-07-01T07:30:00Z")), "2026-07-01");
+for (const invalid of ["", " ", "bad/zone", "2026-05-01", "x".repeat(256), null, 0, [], {}]) {
+  nodeAssert.equal(ledgerDay(invalid, midnight), null);
+}
 
 const input = {
   userId: "user-1",
@@ -231,37 +247,90 @@ const personal = {
 };
 
 {
-  const { standalone, ledgerRuntimeSecret } = config;
-  const originalFetch = globalThis.fetch;
+  const { ledgerRuntimeSecret } = config;
+  const observed: unknown[] = [];
+  const capture = (event: unknown) => observed.push(event);
+  const sessionLogger = { info: capture, warn: capture, error: capture, debug: capture } as typeof logger;
+  const inspect = async (allowToolDetails: boolean, owner = input.userId, changed = false) => {
+    let active = true;
+    let requested = false;
+    const service = new ChatRequestApplicationService(dependencies({
+      chooseModel: async () => ({ ...personal, userId: owner }),
+      requireOwnerWorkspace: async () => ({ ...workspace, storage_kind: "github" }) as never,
+      resolveWorkspaceStorage: async () => ({
+        kind: "github", repositoryId: "fixture",
+        ledger: { entry_path: "", sidecar_main_path: "", sidecar_write_dir: "" },
+        acquireRepository: async () => ({ url: "", token: "" }),
+        isLedgerCurrent: async () => active,
+      }),
+      recordRunActivity: async activity => { observed.push(activity); },
+      recordChatUsage: async usage => { observed.push(usage); },
+      async *dispatchChat(request) {
+        requested = request.toolDetailVersion === 1;
+        const runId = request.agent_run_id!;
+        yield toolActivity(runId, 1, "started");
+        if (requested) {
+          yield toolActivity("other-run", 2, "completed");
+          yield toolActivity(runId, 1, "failed");
+        }
+        yield toolActivity(runId, 2, "completed");
+        if (changed) active = false;
+        yield { ...queryDetail(runId), content: "private raw chunk", is_task_complete: true };
+        yield queryDetail(runId);
+        yield { ...queryDetail(runId), type: "tool_detail_v2", content: "private raw chunk" };
+        yield { type: "history_snapshot", messages: [
+          { role: "user", content: "hello" }, { role: "assistant", content: "Done" },
+        ] };
+      },
+    }));
+    const events = await collect(await service.handle({ ...input, allowToolDetails, logger: sessionLogger }));
+    nodeAssert.equal(requested, allowToolDetails && owner === input.userId);
+    nodeAssert.deepEqual(events.filter(event => event.type === "activity").map(event => event.state),
+      ["started", "completed"]);
+    const details = events.filter(event => event.type === "tool_detail");
+    nodeAssert.equal(details.length, requested && !changed ? 1 : 0);
+    if (details.length) nodeAssert.deepEqual(details[0], {
+      ...queryDetail("run-1"), content: "", is_task_complete: false, require_user_input: false,
+    });
+    nodeAssert.equal(events.some(event => event.type === "fatal"), changed);
+    nodeAssert.doesNotMatch(JSON.stringify([...observed, ...events.filter(event => event.type !== "tool_detail")]),
+      /FixtureOnly|SELECT account|private raw chunk/);
+  };
+  try {
+    Object.assign(config, { ledgerRuntimeSecret: "fixture" });
+    await inspect(true);
+    await inspect(false);
+    await inspect(true, "different");
+    await inspect(true, input.userId, true);
+  } finally {
+    Object.assign(config, { ledgerRuntimeSecret });
+  }
+}
+
+{
+  const { standalone } = config;
+  const checks: unknown[] = [];
   const binding = { source_id: "sha256:" + "a".repeat(64), branch: "main", config_version: "sha256:" + "b".repeat(64) };
   const dispatched: string[] = [];
   const service = new ChatRequestApplicationService(dependencies({
     chooseModel: async () => ({ ...personal, binding, bindingId: "standalone" }),
+    checkStandaloneWorkspace: async (owner, request, bound) => {
+      checks.push({ owner, request, bound });
+      return "binding_changed";
+    },
     generateTitle: async () => { dispatched.push("title"); return null; },
     dispatchChat: async function* () { dispatched.push("chat"); },
   }));
   try {
     config.standalone = true;
-    config.ledgerRuntimeSecret = "synthetic";
     for (const contextId of [undefined, input.contextId]) {
-      let payload;
-      globalThis.fetch = async (_, options) => {
-        payload = JSON.parse(String(options?.body));
-        return Response.json({
-          status: "ok", binding: { ...binding, source_id: "sha256:" + "c".repeat(64) },
-          preflight: { status: "CLEAN" }, capabilities: ["preflight"],
-        });
-      };
       const events = await collect(await service.handle({ ...input, contextId }));
-      nodeAssert.equal(payload?.operation, "preflight");
-      nodeAssert.deepEqual(payload.binding, binding);
-      nodeAssert.equal(payload.query, undefined);
+      nodeAssert.deepEqual(checks.pop(), { owner: input.userId, request: input.requestId, bound: binding });
       nodeAssert.ok(events.some(event => event.type === "fatal"));
       nodeAssert.deepEqual(dispatched, [], "a changed runtime must receive neither title nor chat");
     }
   } finally {
-    globalThis.fetch = originalFetch;
-    Object.assign(config, { standalone, ledgerRuntimeSecret });
+    config.standalone = standalone;
   }
 }
 
@@ -303,8 +372,17 @@ const personal = {
     await nodeAssert.rejects(stat(csv));
     await writeFile(file, image);
     await writeFile(csv, "synthetic");
+    const conflict = new ChatRequestApplicationService(dependencies({
+      chooseModel: async () => personal,
+      startAgentRunWithMessage: async () => { throw new ModelError("model_conflict"); },
+      dispatchChat: async function* () { throw new Error("Rejected request reached the provider"); },
+    }));
+    await nodeAssert.rejects(conflict.handle({ ...input, modelChoice: "personal", filePaths: [csv] }), /model_conflict/);
+    nodeAssert.equal(await readFile(csv, "utf8"), "synthetic");
     await collect(await service.handle({ ...input, filePaths: [file] }));
     await collect(await service.handle({ ...input, modelChoice: "personal", filePaths: [csv] }));
+    await nodeAssert.rejects(stat(csv));
+    await nodeAssert.rejects(stat(file));
     nodeAssert.deepEqual(dispatched, ["generated.PNG", "generated.csv"]);
   } finally {
     Object.assign(config, { enableChatAttachments: originalAttachments });
@@ -519,8 +597,9 @@ for (const [code, safeMessage] of [
   }));
 
   try {
-    await collect(await service.handle({ ...input, filePaths: [uploadedPath] }));
+    await collect(await service.handle({ ...input, asOf: "2027-01-01", filePaths: [uploadedPath] }));
     nodeAssert.ok(dispatchedRequest, "chat request was dispatched");
+    nodeAssert.equal(dispatchedRequest.as_of, "2027-01-01");
     nodeAssert.equal(dispatchedRequest.query, input.message, "container path is not appended to user text");
     nodeAssert.equal(dispatchedRequest.uploaded_files?.length, 1, "attachment crosses the service boundary");
     nodeAssert.equal(
@@ -693,7 +772,10 @@ for (const scenario of scenarios) {
       return [{
         type: "run_status",
         run: { id: value.run.id, status: value.run.status, phase: value.run.phase },
-        require_user_input: Boolean(counts.get("approval.persist")),
+        pending_actions: value.run.status === "succeeded"
+          ? Array.from({ length: counts.get("approval.persist") ?? 0 }, (_, i) =>
+            summarizePendingAction({ ...pendingAction(), id: `pending-${i + 1}` })) : [],
+        require_user_input: value.run.status === "succeeded" && Boolean(counts.get("approval.persist")),
       }];
     },
   });
@@ -716,16 +798,19 @@ for (const scenario of scenarios) {
   nodeAssert.equal(counts.get("messages.read"), 1, `${scenario.name}: read context once before dispatch`);
   nodeAssert.equal(counts.get("context.assemble"), 1, `${scenario.name}: assemble context even on the first turn`);
   nodeAssert.equal(counts.get("conversation.touch"), 1, `${scenario.name}: touch conversation once`);
-  if (scenario.cancelOn) {
+  if (scenario.cancelOn === "approval_required" || scenario.cancelOn === "waiting_for_review") {
+    nodeAssert.equal(counts.get("approval.persist"), 1);
+    nodeAssert.equal(counts.get("assistant.final"), 1);
+    nodeAssert.equal(counts.get("run.succeeded"), 1);
+    nodeAssert.equal(counts.get("run.failed") ?? 0, 0);
+    nodeAssert.equal(counts.get("usage.persist"), 1);
+    nodeAssert.ok(!JSON.stringify(trace).includes("SRV_STREAM_INTERRUPTED"), "review is already durable on disconnect");
+  } else if (scenario.cancelOn) {
     nodeAssert.equal(counts.get("run.succeeded") ?? 0, 0, `${scenario.name}: cancellation cannot succeed`);
     nodeAssert.equal(counts.get("run.failed") ?? 0, 1, `${scenario.name}: cancellation closes the run`);
     nodeAssert.equal(counts.get("usage.persist"), 1);
     nodeAssert.ok(JSON.stringify(trace).includes("SRV_STREAM_INTERRUPTED"));
     if (scenario.cancelOn === "starting") nodeAssert.equal(counts.get("dispatch") ?? 0, 0);
-    if (scenario.cancelOn === "approval_required") {
-      nodeAssert.equal(counts.get("approval.persist"), 1);
-      nodeAssert.ok(!JSON.stringify(trace).includes('"event":"chat.pending_action.persisted"'), "post-yield approval log does not run after cancellation");
-    }
   } else {
     nodeAssert.equal((counts.get("run.succeeded") ?? 0) + (counts.get("run.failed") ?? 0), 1);
     nodeAssert.equal(counts.get("usage.persist"), 1);
@@ -740,7 +825,8 @@ for (const scenario of scenarios) {
   }
   if (scenario.name === "truncated-approval") {
     nodeAssert.equal(counts.get("approval.persist"), 1);
-    nodeAssert.ok(events.some((event) => event.type === "run_status" && event.require_user_input === true));
+    nodeAssert.ok(events.some((event) => event.type === "run_status" && event.require_user_input === false));
+    nodeAssert.ok(!events.some(event => event.type === "approval_required" || event.state === "waiting_for_review"));
   }
   if (scenario.name === "empty-approval-answer" || scenario.name === "legacy-tool-turn" || scenario.terminalReadFails) {
     nodeAssert.equal(counts.get("run.succeeded"), 1, scenario.name);
@@ -748,14 +834,14 @@ for (const scenario of scenarios) {
     nodeAssert.equal(counts.get("assistant.notice") ?? 0, 0, scenario.name);
   }
   if (scenario.name === "multiple-approvals") {
-    nodeAssert.equal(events.filter((event) => event.type === "approval_required").length, 2);
+    nodeAssert.equal(events.filter((event) => event.type === "approval_required").length, 1);
     nodeAssert.equal(counts.get("approval.persist"), 2);
     const approvals = events.filter((event) => event.type === "approval_required");
-    nodeAssert.deepEqual(approvals.map((event) => (event.pending_actions as unknown[]).length), [1, 2]);
+    nodeAssert.deepEqual(approvals.map((event) => (event.pending_actions as unknown[]).length), [2], "publish the full approval group together");
     nodeAssert.ok(JSON.stringify(trace).includes('"phase":"preview_completed"'));
   }
   if (scenario.name === "existing-review-state") {
-    nodeAssert.equal(events.filter((event) => event.type === "processing_state" && event.state === "waiting_for_review").length, 2, "only original review and terminal review events are emitted");
+    nodeAssert.equal(events.filter((event) => event.type === "processing_state" && event.state === "waiting_for_review").length, 1, "only the terminal review is actionable");
   }
   if (scenario.name === "activity-redaction") {
     nodeAssert.equal(counts.get("activity.persist"), 2);
@@ -803,7 +889,9 @@ for (const scenario of scenarios) {
     } as unknown as PreparedChatRequest;
     for (const chunk of events) {
       const stream = processChatChunk(chunk, prepared, state, {} as ChatStreamDependencies);
-      if (chunk.type === "processing_state") nodeAssert.equal((await stream.next()).done, false);
+      if (chunk.type === "processing_state" && chunk.state !== "waiting_for_review") {
+        nodeAssert.equal((await stream.next()).done, false);
+      }
       const result = await stream.next();
       nodeAssert.deepEqual(result, { value: false, done: true });
     }
@@ -852,6 +940,8 @@ for (const scenario of scenarios) {
     globalThis.fetch = originalFetch;
   }
 }
+
+await verifyToolDetails();
 
 // Optional synthetic traces allow a one-off baseline comparison without storing
 // production payloads or retaining a duplicate implementation in the repository.

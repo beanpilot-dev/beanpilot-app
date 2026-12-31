@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { AgentChunk, ChatRequest } from "./agent.js";
 
 type HistoryRow = { role?: unknown; content?: unknown };
@@ -43,7 +44,10 @@ export function validatedChatHistory(
     !Array.isArray(messages)
     || (snapshot?.run_id != null && snapshot.run_id !== request.agent_run_id)
     || !messages.every((row) => row && typeof row === "object" && !Array.isArray(row))
-    || countTriggers(messages, request.query) <= countTriggers(request.messages, request.query)
+    || (request.resume_after_publication
+      ? request.query !== null || !request.agent_run_id || snapshot?.run_id !== request.agent_run_id
+        || !isDeepStrictEqual(messages.slice(0, -1), request.messages)
+      : request.query === null || countTriggers(messages, request.query) <= countTriggers(request.messages, request.query))
     || (last?.role !== "assistant" && last?.role !== "ai")
     || (typeof last.content !== "string" && !Array.isArray(last.content))
     || (!hasApproval && !lastAssistantContent(messages))

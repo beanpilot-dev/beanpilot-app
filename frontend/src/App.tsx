@@ -1,11 +1,12 @@
-import { isGuest, appPath, currentAppPath } from './runtime'
-import { useEffect, useRef, useState } from 'react'
+import { isGuest, appPath, currentAppPath, currentAppLocation } from './runtime'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Conversation } from './api/contracts/chat'
 import type { AppMode, WorkspaceCapabilities } from './api/contracts/app'
 import { OwnerInitialization } from './components/OwnerSetup'
 import { useWorkspaceCapabilities } from './hooks/useWorkspaceCapabilities'
 import { useMcpLedger } from './hooks/useMcpLedger'
 import { useChatDrafts } from './hooks/useChatDrafts'
+import { GuideCacheProvider } from './hooks/useGuideCache'
 import { getConversation, isPendingConversationTitle } from './api/conversations'
 import { getGitHubStatus } from './api/workspace'
 import type { GitHubIntegrationStatus, WorkspaceGitHubStatus } from './api/contracts/workspace'
@@ -16,11 +17,15 @@ import { Login } from './components/Login'
 import { ActivationPage } from './components/ActivationPage'
 import { ForgotPasswordPage } from './components/ForgotPasswordPage'
 import { ResetPasswordPage } from './components/ResetPasswordPage'
-import { McpApprovalPage } from './components/McpApprovalPage'
+import { ApprovalDetail } from './components/ApprovalDetail'
+import { ApprovalInbox } from './components/ApprovalInbox'
+import { ApprovalActivity, createApprovalActivity } from './hooks/useApprovalActivity'
+import { createApprovalGuard, useApprovalSummary, type AcceptScope } from './hooks/useApprovalSummary'
 import { McpConsentPage } from './components/McpConsentPage'
 import { McpProfilePage } from './components/McpProfilePage'
 import { ModelSettingsPage } from './components/ModelSettingsPage'
 import { McpConnectionsPage } from './components/McpConnectionsPage'
+import { LedgerGuidePage } from './components/LedgerGuidePage'
 import { AdminView } from './views/AdminView'
 import { ChatView } from './views/ChatView'
 import type { GuideChat } from './components/LedgerMemory'
@@ -30,7 +35,7 @@ import { useSession, signOut } from './lib/auth-client'
 import { t } from './i18n'
 import { createTitleRecovery } from './hooks/conversation-titles'
 import { useConversationList } from './hooks/useConversationList'
-import { AppRoute, conversationPath, parseAppRoute, workspaceRouteRedirect } from './app-navigation'
+import { AppRoute, approvalPath, conversationPath, conversationReviewPath, parseAppRoute, workspaceRouteRedirect } from './app-navigation'
 
 function readStoredBoolean(key: string, fallback: boolean): boolean {
   try {
@@ -78,6 +83,9 @@ export default function App({ mode }: { mode: AppMode }) {
 
 function SessionRoutes({ standalone }: { standalone: boolean }) {
   const { data: session, isPending } = useSession()
+  // A direct review link only needs a session and the exact authenticated
+  // read. A later in-app navigation must keep the mounted workspace intact.
+  const [entryPath] = useState(currentAppPath)
   const [leaving, setLeaving] = useState(false)
   const [signOutFailed, setSignOutFailed] = useState(false)
   async function leave() {
@@ -111,10 +119,10 @@ function SessionRoutes({ standalone }: { standalone: boolean }) {
   // open credential dialog, exact review or in-flight status request.
   const path = currentAppPath()
   const userId = session.user.id
-  if (path.startsWith('/approve/')) {
-    const id = path.slice('/approve/'.length)
-    return /^[a-zA-Z0-9_-]+$/.test(id)
-      ? <McpApprovalPage key={userId} proposalId={id} />
+  if (entryPath.startsWith('/approve/') || entryPath.startsWith('/approvals/')) {
+    const direct = parseAppRoute(entryPath.replace(/^\/approve\//, '/approvals/mcp/'))
+    return !isGuest() && direct.kind === 'approval'
+      ? <ApprovalDetail key={userId} source={direct.source} id={direct.id} standalonePage />
       : <div className="app-loading">{t('mcpApproval.loadError')}</div>
   }
   if (/^\/mcp\/connections\/[^/]+$/.test(path)) {
@@ -133,15 +141,34 @@ interface WorkspaceProps {
   onSignOut: () => void
 }
 
+function currentWorkspaceRoute() {
+  return parseAppRoute(currentAppPath(), window.location.hash)
+}
+
 function Workspace({ standalone, sessionUserId, onSignOut }: WorkspaceProps) {
-  const [route, setRoute] = useState<AppRoute>(() => parseAppRoute(currentAppPath()))
+  const [route, setRoute] = useState<AppRoute>(currentWorkspaceRoute)
   const { capabilities, error, retry, refresh } = useWorkspaceCapabilities(sessionUserId, standalone)
   const [workspaceStatus, setWorkspaceStatus] = useState<GitHubIntegrationStatus | null>(null)
   const [githubStatus, setGithubStatus] = useState<WorkspaceGitHubStatus | null>(null)
   const [checkingWorkspace, setCheckingWorkspace] = useState(!standalone)
   const [workspaceCheckFailed, setWorkspaceCheckFailed] = useState(false)
   const [workspaceRefreshKey, setWorkspaceRefreshKey] = useState(0)
+  const lastMismatch = useRef<string>()
+  const resetApprovalScope = useCallback((target: Parameters<AcceptScope>[0]) => {
+    // Drop the previous workspace immediately, even when the branch and
+    // display label are unchanged. A persistent mismatch must fail closed
+    // rather than trigger an endless capabilities/status refresh.
+    const mismatch = JSON.stringify([target?.repository_id, target?.branch, target?.revision])
+    if (lastMismatch.current === mismatch) return
+    lastMismatch.current = mismatch
+    setCheckingWorkspace(!standalone)
+    setGithubStatus(null)
+    setWorkspaceStatus(null)
+    setWorkspaceRefreshKey(value => value + 1)
+    retry()
+  }, [retry, standalone])
   const setupCompleted = githubStatus?.ledger_snapshot?.setup_status === 'completed'
+  const reviewing = route.kind === 'approvals' || route.kind === 'approval'
   const onboardingReturn = ['onboarding_status', 'onboarding_reason', 'github_status', 'github_reason', 'request_id']
     .some((key) => new URLSearchParams(window.location.search).has(key))
 
@@ -149,20 +176,24 @@ function Workspace({ standalone, sessionUserId, onSignOut }: WorkspaceProps) {
     const state = { ...window.history.state }
     delete state.beanpilotDraft
     window.history.replaceState(state, '', appPath(nextPath))
-    setRoute(parseAppRoute(currentAppPath()))
+    setRoute(currentWorkspaceRoute())
   }
 
   const pushRoute = (nextPath: string) => {
     window.history.pushState({}, '', appPath(nextPath))
-    setRoute(parseAppRoute(currentAppPath()))
+    setRoute(currentWorkspaceRoute())
   }
 
   useEffect(() => {
     const handlePopState = () => {
-      setRoute(parseAppRoute(currentAppPath()))
+      setRoute(currentWorkspaceRoute())
     }
     window.addEventListener('popstate', handlePopState)
-    return () => window.removeEventListener('popstate', handlePopState)
+    window.addEventListener('hashchange', handlePopState)
+    return () => {
+      window.removeEventListener('popstate', handlePopState)
+      window.removeEventListener('hashchange', handlePopState)
+    }
   }, [])
 
   useEffect(() => {
@@ -172,7 +203,7 @@ function Workspace({ standalone, sessionUserId, onSignOut }: WorkspaceProps) {
       setCheckingWorkspace(true)
     }
     setWorkspaceCheckFailed(false)
-    getGitHubStatus({ recheck: route.kind !== 'overview' })
+    getGitHubStatus({ recheck: route.kind !== 'overview' && !reviewing })
       .then((result) => {
         if (!cancelled) {
           setGithubStatus(result)
@@ -209,10 +240,18 @@ function Workspace({ standalone, sessionUserId, onSignOut }: WorkspaceProps) {
     }
   }, [checkingWorkspace, route.kind, standalone, workspaceStatus, githubStatus?.ledger_snapshot?.setup_status, onboardingReturn])
 
+  // Replace old bookmarks in place, including after login and browser Back.
+  // Resolve the guide before rendering so the client list is never mounted.
+  useEffect(() => {
+    if (route.kind === 'guide' && currentAppPath() === '/mcp') {
+      window.history.replaceState(window.history.state, '', appPath('/ledger-guide'))
+    }
+  }, [route])
+
   const onConnectionsPage = route.kind === 'mcp'
   // Leaving Overview cancels its local health check. Refresh a stale binding
   // here as well so connection creation can recover without a full reload.
-  const needsHealthCheck = onConnectionsPage && !!githubStatus?.repository
+  const needsHealthCheck = (onConnectionsPage || route.kind === 'guide') && !!githubStatus?.repository
     && githubStatus.github_check?.status !== 'healthy'
   useEffect(() => {
     if (standalone || !needsHealthCheck) return
@@ -230,7 +269,7 @@ function Workspace({ standalone, sessionUserId, onSignOut }: WorkspaceProps) {
     return <div className="app-loading">{t('app.loading')}</div>
   }
 
-  if (!capabilities || (!standalone && !onConnectionsPage && !githubStatus)) {
+  if (!capabilities || (!standalone && !onConnectionsPage && !reviewing && !githubStatus)) {
     const failed = error || workspaceCheckFailed
     return <div className="app-loading" role="status">
       <span>{failed ? t('error.generic') : t('app.loading')}</span>
@@ -242,13 +281,14 @@ function Workspace({ standalone, sessionUserId, onSignOut }: WorkspaceProps) {
     </div>
   }
 
-  if (!standalone && !onConnectionsPage && ((workspaceStatus !== 'ready' && !setupCompleted)
+  if (!standalone && !onConnectionsPage && !reviewing && (workspaceStatus === 'setting_up' || (workspaceStatus !== 'ready' && !setupCompleted)
     || (route.kind === 'onboarding' && onboardingReturn))) {
     return <Onboarding
-      onReady={(conversationId) => {
+      canConnect={capabilities.canManageConnections}
+      onReady={(destination) => {
         setCheckingWorkspace(true)
         setWorkspaceRefreshKey(value => value + 1)
-        replaceRoute(conversationId ? conversationPath(conversationId) : '/playground')
+        replaceRoute(destination)
       }}
       onSignOut={onSignOut}
     />
@@ -257,7 +297,7 @@ function Workspace({ standalone, sessionUserId, onSignOut }: WorkspaceProps) {
   const bindingKey = standalone ? ownerBindingKey() : workspaceBindingKey(githubStatus)
   return <WorkspaceContent key={bindingKey} {...{
     standalone, sessionUserId, onSignOut, route, capabilities, githubStatus, bindingKey, pushRoute, replaceRoute,
-    refreshCapabilities: refresh,
+    refreshCapabilities: refresh, resetApprovalScope,
   }} onStatusChange={result => {
     setGithubStatus(result)
     setWorkspaceStatus(result.workspace.integration_status)
@@ -269,7 +309,7 @@ function Workspace({ standalone, sessionUserId, onSignOut }: WorkspaceProps) {
 function workspaceBindingKey(status: WorkspaceGitHubStatus | null) {
   const ledger = status?.ledger_snapshot
   return JSON.stringify([status?.workspace.id, status?.repository?.id, status?.repository?.default_branch,
-    ledger?.entry_path, ledger?.sidecar_main_path, ledger?.sidecar_write_dir])
+    ledger?.entry_path])
 }
 
 interface ContentProps extends WorkspaceProps {
@@ -280,15 +320,19 @@ interface ContentProps extends WorkspaceProps {
   pushRoute: (path: string) => void
   replaceRoute: (path: string) => void
   refreshCapabilities: () => void
+  resetApprovalScope: (next: Parameters<AcceptScope>[0]) => void
   onStatusChange: (status: WorkspaceGitHubStatus) => void
 }
 
 function WorkspaceContent({
   standalone, sessionUserId, onSignOut, route, capabilities, githubStatus, bindingKey,
-  pushRoute, replaceRoute, refreshCapabilities, onStatusChange,
+  pushRoute, replaceRoute, refreshCapabilities, resetApprovalScope, onStatusChange,
 }: ContentProps) {
   const [sidebarPinned, setSidebarPinned] = useStoredBoolean('beanpilot.sidebarPinned', true)
-  const [infoPanePinned, setInfoPanePinned] = useStoredBoolean('beanpilot.infoPanePinned', true)
+  const [infoPanePinned, setInfoPanePinned] = useStoredBoolean('beanpilot.infoPanePinned', false)
+  const [panelOpen, setPanelOpen] = useState(false)
+  const panelTrigger = useRef<HTMLButtonElement>(null)
+  const contextPanel = useMemo(() => ({ open: panelOpen, setOpen: setPanelOpen, trigger: panelTrigger }), [panelOpen])
   const [conversationRefreshKey, setConversationRefreshKey] = useState(0)
   const [titles] = useState(createTitleRecovery)
   const drafts = useChatDrafts(sessionUserId, bindingKey)
@@ -312,20 +356,39 @@ function WorkspaceContent({
     githubStatus?.ledger_snapshot?.setup_status === 'completed')
   const inPlayground = (route.kind === 'playground' || route.kind === 'conversation')
     && (capabilities.canReadConversations || capabilities.canCreateConversation)
-  const page = inPlayground ? 'playground' : route.kind === 'mcp' ? 'mcp'
+  const reviewing = route.kind === 'approvals' || route.kind === 'approval'
+  const page = inPlayground ? 'playground' : reviewing ? 'approvals' : route.kind === 'mcp' ? 'mcp'
+    : route.kind === 'guide' && !isGuest() ? 'guide'
     : route.kind === 'models' && models ? 'models' : 'overview'
-  const access = useMcpLedger(standalone, !isGuest() && (page === 'mcp' || page === 'overview' || !!capabilities.legacyMcpDetection),
+  const access = useMcpLedger(standalone, !isGuest() && !reviewing && (page === 'mcp' || page === 'overview'
+    || (page === 'guide' && workspaceReady && capabilities.canManageConnections) || !!capabilities.legacyMcpDetection),
     githubStatus?.github_check?.status, capabilities.canManageConnections)
   const connections = capabilities.canManageConnections && (!capabilities.legacyMcpDetection
     || (!access.checking && !access.disabled))
-
-  const { conversations, loading, mergeConversation } = useConversationList(
-    canReadHistory ? sessionUserId : undefined, activeConv?.id ?? null, conversationRefreshKey,
+  const approvalScope = capabilities.canApprove && !isGuest()
+    ? JSON.stringify([bindingKey, workspaceReady, canReadHistory, capabilities.canManageConnections]) : null
+  const repository = githubStatus?.repository
+  const acceptScope = useMemo(() => createApprovalGuard(repository?.id, repository?.default_branch, resetApprovalScope),
+    [approvalScope, repository?.id, repository?.default_branch, resetApprovalScope])
+  const approvals = useApprovalSummary(approvalScope, reviewing, acceptScope)
+  const refreshApprovals = approvals?.refresh
+  const activity = useMemo(() => createApprovalActivity(refreshApprovals), [approvalScope, refreshApprovals])
+  const ledgerName = repository?.full_name
+  const reviewOrigin = useRef<{ id: string; conversation: string }>()
+  const { conversations, loading, mergeConversation, refreshBadges } = useConversationList(
+    canReadHistory ? sessionUserId : undefined, activeConv?.id ?? null, conversationRefreshKey, approvals?.summary,
   )
+  useEffect(() => activity.subscribe(decision => {
+    if (!decision) return
+    activity.refresh?.()
+    // Publishing through either source can invalidate proposals in every
+    // conversation that reviewed the previous ledger version.
+    refreshBadges()
+  }), [activity, refreshBadges])
 
   useEffect(() => {
-    if (workspaceReady && canCreate) triggerCacheWarmup()
-  }, [workspaceReady, canCreate])
+    if (workspaceReady && canCreate && !reviewing) triggerCacheWarmup()
+  }, [workspaceReady, canCreate, reviewing])
 
   // An application page can hide the chat. Only selecting another conversation
   // (or a new draft) takes ownership away from its stream.
@@ -359,7 +422,16 @@ function WorkspaceContent({
   useEffect(() => () => titles.clear(), [titles])
 
   function navigate(path: string) {
-    if (currentAppPath() !== path) pushRoute(path)
+    if (currentAppLocation() !== path) pushRoute(path)
+  }
+
+  function openReview(id: string) {
+    if (!activeConv || !approvals) return
+    // Browser Back and the explicit return link must land on the same
+    // proposal, even when it has just been published or expired.
+    window.history.replaceState(window.history.state, '', appPath(conversationReviewPath(activeConv.id, id)))
+    reviewOrigin.current = { id, conversation: activeConv.id }
+    navigate(approvalPath('chat', id))
   }
 
   function handleSelect(conv: Conversation) {
@@ -368,7 +440,12 @@ function WorkspaceContent({
   }
 
   function handleNewConversation() {
-    openConversation(null)
+    // A first send may still be waiting for its conversation_created event.
+    // Once idle, New must reset the view even if the URL is already /playground.
+    if (activeConv || !composerBusy) {
+      drafts.setAsideRejected()
+      setChat(current => ({ conversation: null, instance: (current?.instance ?? 0) + 1 }))
+    }
     navigate('/playground')
   }
 
@@ -402,22 +479,26 @@ function WorkspaceContent({
       open(id) {
         setFocusTarget(id)
         if (id) navigate(conversationPath(id))
+        else if (chat && !activeConv) navigate('/playground')
         else handleNewConversation()
       },
     } : undefined
   useEffect(() => { if (!inPlayground || focusTarget !== activeId) setFocusTarget(undefined) }, [route])
 
+  useEffect(() => { setPanelOpen(false) }, [page, activeId, capabilities.showContextInspector])
   const requestedChat = !!chat && (activeId ? activeConv?.id === activeId : !activeConv)
   const allowed = workspaceReady && (activeId ? canReadHistory : canCreate)
   const title = activeConv && requestedChat
     ? isPendingConversationTitle(activeConv) ? t('conversation.title.generating') : activeConv.name
     : activeId ? t('app.loading') : t('conversation.start.title')
 
-  return (
+  const workspace = (
     <WorkspaceShell
       page={page}
-      showBetaBadge={!standalone}
+      approvals={approvals}
+      contextPanel={contextPanel}
       connections={connections}
+      guide={workspaceReady && !isGuest()}
       models={models}
       canCreate={canCreate}
       canReadHistory={canReadHistory}
@@ -433,14 +514,16 @@ function WorkspaceContent({
       conversationTag={requestedChat ? activeConv?.tag : null}
       sidebarPinned={sidebarPinned}
       onSidebarPinnedChange={setSidebarPinned}
-      showContextInspector={inPlayground && allowed && capabilities.showContextInspector}
+      showContextInspector={inPlayground && allowed && requestedChat && capabilities.showContextInspector}
       infoPanePinned={infoPanePinned}
       onInfoPanePinnedChange={setInfoPanePinned}
     >
       {page === 'overview' && (standalone
-        ? <WorkspaceOverview guideChat={guideChat} standalone access={access} />
-        : githubStatus && <WorkspaceOverview guideChat={guideChat} status={githubStatus} onStatusChange={onStatusChange} access={access} />)}
-      {page === 'mcp' && <McpConnectionsPage guideChat={guideChat} standalone={standalone} status={githubStatus}
+        ? <WorkspaceOverview onAccessChange={refreshApprovals} canChat={canCreate} canConfigure={models} onNavigate={navigate} standalone access={access} />
+        : githubStatus && <WorkspaceOverview onAccessChange={refreshApprovals} canChat={canCreate} canConfigure={models} onNavigate={navigate} status={githubStatus} onStatusChange={onStatusChange} access={access} />)}
+      {page === 'guide' && <LedgerGuidePage chat={guideChat} standalone={standalone} status={githubStatus}
+        access={access} onBackToOverview={() => navigate('/')} />}
+      {page === 'mcp' && <McpConnectionsPage standalone={standalone} status={githubStatus}
         access={access} onBackToOverview={() => navigate('/')} />}
       {page === 'models' && <ModelSettingsPage
         attachments={capabilities.enableChatAttachments}
@@ -449,6 +532,15 @@ function WorkspaceContent({
         onConnections={connections ? () => navigate('/mcp') : undefined}
         onChat={canCreate ? handleNewConversation : undefined}
       />}
+      {reviewing && (approvals ? <>
+        <ApprovalInbox key={approvalScope} approvals={approvals} ledgerName={approvals.summary && !approvals.refreshing ? ledgerName : undefined}
+          visible={route.kind === 'approvals'}
+          onNavigate={path => { reviewOrigin.current = undefined; navigate(path) }} />
+        {route.kind === 'approval' && <ApprovalDetail key={'detail-' + approvalScope} source={route.source} id={route.id}
+          fromConversation={route.source === 'chat' && reviewOrigin.current?.id === route.id &&
+            activeConv?.id === reviewOrigin.current.conversation ? activeConv.id : undefined}
+          ledgerName={ledgerName} repositoryId={repository?.id} acceptScope={acceptScope} onNavigate={navigate} />}
+      </> : <p className="app-loading" role="status">{t('approvals.noAccess')}</p>)}
       <div className="main-area" hidden={!inPlayground}>
         {inPlayground && !allowed && (
           <section className="workspace-unavailable" aria-labelledby="workspace-unavailable-title">
@@ -460,6 +552,8 @@ function WorkspaceContent({
         {inPlayground && allowed && !requestedChat && <div role="status" className="app-loading">{t('app.loading')}</div>}
         {workspaceReady && chat && (
           <ChatView
+            contextPanel={contextPanel}
+            ledgerName={ledgerName}
             key={chat.instance}
             onComposerBusy={setComposerBusy}
             onComposerReady={focusTarget !== undefined && focusTarget === activeId ? input => {
@@ -469,7 +563,7 @@ function WorkspaceContent({
             visible={inPlayground && allowed && requestedChat}
             canSend={canCreate || Boolean(activeId && capabilities.hasModelSettings && canReadHistory)}
             canApprove={capabilities.canApprove}
-            hasModelSettings={capabilities.hasModelSettings}
+            hasModelSettings={capabilities.hasModelSettings || capabilities.hasBuiltinModel}
             onManageModels={models ? () => navigate('/models') : undefined}
             onModelChanged={refreshCapabilities}
             drafts={drafts}
@@ -477,7 +571,16 @@ function WorkspaceContent({
             onBack={handleNewConversation}
             onConversationCreated={handleConversationCreated}
             onConversationUpdated={handleConversationUpdated}
-            onPendingCountChange={() => setConversationRefreshKey(value => value + 1)}
+            onPendingCountChange={() => {
+              refreshBadges()
+              refreshApprovals?.()
+            }}
+            onOpenReview={approvals ? openReview : undefined}
+            onSelectReview={id => {
+              if (!activeConv) return
+              if (id) navigate(conversationReviewPath(activeConv.id, id))
+              else replaceRoute(conversationPath(activeConv.id))
+            }}
             infoPanePinned={infoPanePinned}
             onInfoPanePinnedChange={setInfoPanePinned}
             showContextInspector={capabilities.showContextInspector}
@@ -487,4 +590,7 @@ function WorkspaceContent({
       </div>
     </WorkspaceShell>
   )
+  return <ApprovalActivity.Provider value={activity}>
+    <GuideCacheProvider enabled={workspaceReady && !isGuest()}>{workspace}</GuideCacheProvider>
+  </ApprovalActivity.Provider>
 }

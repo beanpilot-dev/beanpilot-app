@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { eq } from "drizzle-orm";
 import {
   readPriorMessages,
@@ -205,6 +206,15 @@ function firstString(...values: unknown[]): string | null {
   return null;
 }
 
+// The display text alone can be identical across independent proposals.
+// Match the earlier turn to its decision and receipt without giving the model
+// an actionable ID, a write payload or a second copy of the user's message.
+function reviewReference(id: string | null | undefined): string {
+  if (!id) return "";
+  const label = createHash("sha256").update(id).digest("hex").slice(0, 16);
+  return ` [review ${label}]`;
+}
+
 function projectBlock(block: ConversationBlock): string {
   switch (block.type) {
     case "text":
@@ -214,9 +224,11 @@ function projectBlock(block: ConversationBlock): string {
     case "notice":
       return `Notice (${block.tone}): ${block.text}`;
     case "transaction_preview":
-      return `Display-only historical ledger transaction preview:\n${block.text}`;
-    case "batch_preview":
-      return `Display-only historical batch ledger preview:\n${block.text}`;
+    case "batch_preview": {
+      const kind = block.type === "transaction_preview" ? "ledger transaction" : "batch ledger";
+      const ref = reviewReference(block.pending_action?.id ?? block.pending_action_id);
+      return `Display-only historical ${kind} preview${ref}:\n${block.text}`;
+    }
     case "pending_action_summary": {
       const summary = block.text
         || firstString(
@@ -225,12 +237,14 @@ function projectBlock(block: ConversationBlock): string {
           block.pending_action.display_summary.title,
         )
         || "Pending action summary";
-      return `Pending action summary shown to the user (not executable from chat context):\n${summary}`;
+      const ref = reviewReference(block.pending_action.id);
+      return `Pending action summary shown to the user${ref} (not executable from chat context):\n${summary}`;
     }
-    case "ui_action":
-      return block.text.trim()
-        ? `Display-only UI action record: ${block.action}. User note: ${block.text}`
-        : `Display-only UI action record: ${block.action}.`;
+    case "ui_action": {
+      const ref = reviewReference(block.pending_action_id);
+      const note = block.text.trim() ? ` ${block.text}` : "";
+      return `Display-only UI action record: ${block.action}${ref}.${note}`;
+    }
     default:
       return "";
   }

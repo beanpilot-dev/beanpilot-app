@@ -1,6 +1,8 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { uploadFile } from '../src/api/uploads'
+import { OpenApproval, TimelineEntry } from '../src/components/TimelineEntry'
+import type { Message } from '../src/hooks/chat-state'
 import { createChatDrafts } from '../src/hooks/useChatDrafts'
 import {
   ACCEPTED_ATTACHMENT_ACCEPT,
@@ -18,17 +20,73 @@ const files = [{ name: 'first.txt' }, { name: 'second.txt' }] as File[]
 beforeEach(() => { upload.mockReset() })
 
 describe('workspace composer drafts', () => {
-  it('keeps approval controls and hides model input for read-only history', () => {
-    const render = (mode: 'input' | 'commit') => renderToStaticMarkup(
-      <ChatInput canSend={false} drafts={createChatDrafts()} conversationId="a" mode={mode}
-        disabled={false} enableAttachments onSend={vi.fn()} onCommit={vi.fn()}
-        onRequestChanges={vi.fn()} onDiscard={vi.fn()} />,
+  it('only asks for a fresh attachment when the previous upload has been consumed', () => {
+    const drafts = createChatDrafts()
+    const render = () => renderToStaticMarkup(
+      <ChatInput mode="input" drafts={drafts} conversationId="chat" disabled={false}
+        enableAttachments onSend={vi.fn()} onRequestChanges={vi.fn()} />,
     )
-    expect(render('input')).toBe('')
-    const review = render('commit')
-    expect(review).toContain('review-composer__commit')
-    expect(review).toContain('review-composer__edit')
-    expect(review).not.toMatch(/textarea|review-composer__send|type="file"/)
+    drafts.update('chat', { text: 'message', pendingFiles: [{ name: 'first.txt', path: 'expired' }] })
+    drafts.submit('chat')?.('textOnly')
+    expect(render()).toContain('Attach your files again')
+    expect(render()).not.toContain('first.txt')
+    drafts.update('chat', { pendingFiles: [{ name: 'second.txt', path: 'fresh' }] })
+    expect(render()).not.toContain('Attach your files again')
+    expect(render()).toContain('second.txt')
+  })
+
+  it('keeps only the rejected first draft recoverable in the empty composer', () => {
+    const drafts = createChatDrafts()
+    const pendingFiles = [{ name: 'first.txt', path: '/only/first' }]
+    const render = (conversationId: string | null) => renderToStaticMarkup(
+      <ChatInput mode="input" drafts={drafts} conversationId={conversationId} disabled={false}
+        enableAttachments onSend={vi.fn()} onRequestChanges={vi.fn()} />,
+    )
+    drafts.update(null, { text: 'first', pendingFiles })
+    drafts.setAsideRejected()
+    expect(drafts.read(null).text).toBe('first')
+    drafts.update(null, { rejected: true })
+    drafts.setAsideRejected()
+    expect(render(null)).toContain('Restore last draft')
+    expect(render(null)).not.toMatch(/first|only\/first/)
+    expect(render('other')).not.toContain('Restore last draft')
+    expect(createChatDrafts().hasPreviousDraft()).toBe(false)
+    drafts.update(null, { text: 'newer' })
+    drafts.restorePreviousDraft()
+    expect(drafts.read(null).text).toBe('newer')
+    expect(render(null)).not.toContain('Restore last draft')
+    drafts.clear(null)
+    drafts.restorePreviousDraft()
+    expect(drafts.read(null)).toMatchObject({ text: 'first', pendingFiles })
+    expect(drafts.hasPreviousDraft()).toBe(false)
+    drafts.setAsideRejected()
+    drafts.discardPreviousDraft()
+    drafts.restorePreviousDraft()
+    expect(drafts.read(null)).toMatchObject({ text: '', pendingFiles: [] })
+  })
+
+  it('does not reassign an unsent revision when a different review is selected', () => {
+    const drafts = createChatDrafts()
+    drafts.update('chat', { text: 'Normal draft' })
+    drafts.update(JSON.stringify(['chat', 'first']), { text: 'Revision for the first review' })
+    const render = (id?: string) => renderToStaticMarkup(
+      <ChatInput mode={id ? 'commit' : 'input'} drafts={drafts} conversationId="chat" disabled={false}
+        selectedReview={id ? { id, label: '#' + id, locate: vi.fn() } : undefined}
+        onSend={vi.fn()} onRequestChanges={vi.fn()} />,
+    )
+    expect(render('first')).toContain('Revision for the first review')
+    expect(render('second')).not.toContain('Revision for the first review')
+    expect(render('second')).not.toContain('Normal draft')
+    expect(render()).toContain('Normal draft')
+  })
+
+  it('hides the composer for history-only sessions even while a review is selected', () => {
+    for (const mode of ['input', 'commit'] as const) {
+      expect(renderToStaticMarkup(
+        <ChatInput canSend={false} drafts={createChatDrafts()} conversationId="a" mode={mode}
+          disabled={false} enableAttachments onSend={vi.fn()} onRequestChanges={vi.fn()} />,
+      )).toBe('')
+    }
   })
 
   it('restores text and late upload references only to the requesting conversation', async () => {
@@ -36,7 +94,7 @@ describe('workspace composer drafts', () => {
     const send = vi.fn()
     const render = (conversationId: string | null) => renderToStaticMarkup(
       <ChatInput drafts={drafts} conversationId={conversationId} mode="input" disabled={false}
-        enableAttachments onSend={send} onCommit={vi.fn()} onRequestChanges={vi.fn()} onDiscard={vi.fn()} />,
+        enableAttachments onSend={send} onRequestChanges={vi.fn()} />,
     )
     let finish!: (value: Awaited<ReturnType<typeof uploadFile>>) => void
     upload.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
@@ -85,8 +143,8 @@ describe('attachment upload settlement', () => {
     const drafts = createChatDrafts()
     drafts.update('a', { text: 'fixture', pendingFiles: [{ name: image.name, path: 'opaque' }] })
     const html = renderToStaticMarkup(<ChatInput drafts={drafts} conversationId="a" mode="input"
-      disabled={false} enableAttachments textOnlyAttachments onSend={vi.fn()} onCommit={vi.fn()}
-      onRequestChanges={vi.fn()} onDiscard={vi.fn()} />)
+      disabled={false} enableAttachments textOnlyAttachments onSend={vi.fn()}
+      onRequestChanges={vi.fn()} />)
     expect(html).toContain('accept=".txt,.csv,.md,.json,.xml"')
     expect(html).toContain('Remove images')
     expect(html).toMatch(/class="review-composer__send" disabled/)
@@ -129,9 +187,7 @@ describe('attachment upload settlement', () => {
         disabled={false}
         enableAttachments
         onSend={vi.fn()}
-        onCommit={vi.fn()}
         onRequestChanges={vi.fn()}
-        onDiscard={vi.fn()}
       />,
     )
     expect(output).toContain(`accept="${ACCEPTED_ATTACHMENT_ACCEPT}"`)
@@ -178,12 +234,23 @@ describe('approval action labels', () => {
     ['open_account', 1, 'Open Account'],
     ['delete_transaction', 1, 'Delete Transaction'],
     ['commit_transaction', 1, 'Commit Transaction'],
-    ['close_account', 3, 'Confirm all'],
-    ['change_set', 1, 'Confirm all'],
+    ['close_account', 3, 'Confirm group (3)'],
+    ['change_set', 1, 'Approve and publish'],
   ])('labels %s with %i proposals accurately', (actionType, count, label) => {
-    const output = renderToStaticMarkup(<ChatInput mode="commit" disabled={false} drafts={createChatDrafts()} conversationId="a"
-      pendingProposalActionType={actionType} pendingProposalCount={count}
-      onSend={vi.fn()} onCommit={vi.fn()} onRequestChanges={vi.fn()} onDiscard={vi.fn()} />)
+    const actions = Array.from({ length: Number(count) }, (_, index) => ({
+      id: 'action-' + index, workflow_id: 'workflow', action_type: String(actionType), state: 'active', summary: 'Preview',
+    }))
+    const message: Message = { id: 'review', role: 'agent', content: 'Please review',
+      pendingAction: actions[0], pendingActions: actions, requireUserInput: true }
+    const output = renderToStaticMarkup(
+      <OpenApproval.Provider value={{ ids: ['workflow'], selected: 'workflow', busy: false,
+        decision: { message, disabled: false, commit: vi.fn(), discard: vi.fn() } }}>
+        <TimelineEntry message={message} />
+      </OpenApproval.Provider>,
+    )
     expect(output).toContain(label)
+    expect(output.match(/review-composer__commit/g)).toHaveLength(1)
+    expect(output.match(/inline-review__reject/g)).toHaveLength(1)
+    expect(output).not.toContain('textarea')
   })
 })

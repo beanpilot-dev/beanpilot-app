@@ -9,6 +9,9 @@ if (!["0", "1", undefined].includes(process.env.BEANPILOT_STANDALONE)) {
   throw new Error("BEANPILOT_STANDALONE must be 0 or 1");
 }
 const standalone = process.env.BEANPILOT_STANDALONE === "1";
+if (standalone && !["0", "1", undefined].includes(process.env.BEANPILOT_RETAIN_TOOL_DETAILS)) {
+  throw new Error("BEANPILOT_RETAIN_TOOL_DETAILS must be 0 or 1");
+}
 if (standalone && process.env.BEANPILOT_DEMO === "1") throw new Error("Standalone and guest deployments must be separate");
 // Standalone serves MCP and owner review on its own origin. Keep the same
 // HTTPS requirement as hosted MCP, including the explicit LAN development opt-in.
@@ -66,6 +69,7 @@ function rateLimitPolicy(
 export const config = {
   demo,
   standalone,
+  retainToolDetails: standalone && process.env.BEANPILOT_RETAIN_TOOL_DETAILS !== "0",
   port: parseInt(process.env.PORT || "9000", 10),
   host: process.env.HOST || "0.0.0.0",
 
@@ -80,6 +84,8 @@ export const config = {
     ? process.env.DEMO_MODEL_KEY : process.env.OPENAI_API_KEY)?.trim() || "",
   modelHistory: { present: false } as { present: boolean },
   personalModels: !demo && process.env.BEANPILOT_PERSONAL_MODELS === "1",
+  modelCompatDomains: !demo && process.env.BEANPILOT_PERSONAL_MODELS === "1"
+    ? process.env.BEANPILOT_MODEL_COMPAT_DOMAINS : undefined,
   llmModel: process.env.LLM_MODEL || "deepseek-chat",
 
   uploadDir: "/tmp/uploads",

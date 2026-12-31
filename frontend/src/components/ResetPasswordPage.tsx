@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react'
 import { resetPassword } from '../api/auth'
 import { t } from '../i18n'
-import { AccountLayout } from './AccountLayout'
+import { AccountActionLayout } from './AccountLayout'
 import { AccountPasswordField } from './AccountPasswordField'
 
 export function ResetPasswordPage() {
@@ -43,9 +43,11 @@ export function ResetPasswordPage() {
   }
 
   return (
-    <AccountLayout title={t('resetPassword.title')} description={success ? <span role="status">{t('resetPassword.success')}</span> : t('resetPassword.body')} busy={submitting}>
+    <AccountActionLayout title={t('resetPassword.title')} busy={submitting}
+      description={success && <span role="status">{t('resetPassword.success')}</span>}>
       {!success && <form className="login-page__form" onSubmit={handleSubmit} aria-busy={submitting}>
         <AccountPasswordField id="reset-password" label={t('resetPassword.newPassword')} autoComplete="new-password" value={newPassword}
+          placeholder={t('resetPassword.minimum')}
           onChange={(event) => setNewPassword(event.target.value)} required minLength={8} autoFocus disabled={submitting || !token} />
         <AccountPasswordField id="reset-confirm-password" label={t('resetPassword.confirmPassword')} autoComplete="new-password" value={confirmPassword}
           onChange={(event) => setConfirmPassword(event.target.value)} required minLength={8} disabled={submitting || !token} />
@@ -54,7 +56,6 @@ export function ResetPasswordPage() {
           {submitting ? t('resetPassword.submitting') : t('resetPassword.submit')}
         </button>
       </form>}
-      <div className="login-page__account-link"><a className="login-page__link" href="/">{t('forgotPassword.backToLogin')}</a></div>
-    </AccountLayout>
+    </AccountActionLayout>
   )
 }

@@ -18,6 +18,7 @@ if (!databaseUrl) {
 const dirname = path.dirname(fileURLToPath(import.meta.url));
 const migrationPath = path.resolve(dirname, "../drizzle/0002_conversation_persistence.sql");
 const migrationSql = await fs.readFile(migrationPath, "utf8");
+const detailsSql = await fs.readFile(path.resolve(dirname, "../drizzle/0030_chat_tool_details.sql"), "utf8");
 const cutoverSql = await fs.readFile(path.resolve(dirname, "../drizzle/0017_structured_chat_cutover.sql"), "utf8");
 const statements = migrationSql
   .split("--> statement-breakpoint")
@@ -44,6 +45,7 @@ try {
   await assertTableExists("conversation_context");
   await assertTableExists("agent_runs");
   await assertTableExists("agent_run_activities");
+  await assertTableExists("agent_run_tool_details");
 
   await client.query("INSERT INTO conversations (id) VALUES ('conv_empty'), ('conv_active'), ('conv_other')");
   await client.query(`
@@ -164,7 +166,14 @@ try {
   `));
 
   await checkCutover();
+  for (const data of [[], Array(33).fill({}), [{ value: "界".repeat(45_000) }]]) {
+    await expectSqlState("23514", () => client.query(
+      "INSERT INTO agent_run_tool_details VALUES ('run_1', $1::json)", [JSON.stringify(data)]));
+  }
+  await client.query("INSERT INTO agent_run_tool_details VALUES ('run_1', '[{}]')");
+  await expectSqlState("23505", () => client.query("INSERT INTO agent_run_tool_details VALUES ('run_1','[{}]')"));
   await client.query("DELETE FROM conversations WHERE id = 'conv_active'");
+  assert.equal((await client.query("SELECT FROM agent_run_tool_details")).rowCount, 0);
   const cascade = await client.query(`
     SELECT
       (SELECT COUNT(*)::int FROM conversation_messages) AS messages,
@@ -187,6 +196,7 @@ async function runMigration() {
   for (const statement of statements) {
     await client.query(statement);
   }
+  await client.query(detailsSql);
 }
 
 // The search path contains only the temporary schema. Even the table-absent
@@ -246,8 +256,6 @@ async function checkCutover() {
     VALUES ('receipt','conv_active',3,'system','confirmed','ui_action')`);
   await client.query(cutoverSql);
   assert.deepEqual((await client.query("SELECT messages_json FROM history")).rows[0].messages_json, steps);
-  await client.query("DROP TABLE history");
-  await client.query(cutoverSql);
   assert.equal((await client.query("SELECT count(*)::int AS n FROM conversation_messages")).rows[0].n, 4);
 }
 

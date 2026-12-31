@@ -5,7 +5,7 @@ import Fastify, { type FastifyInstance, type FastifyReply } from "fastify";
 import { z } from "zod";
 import { config } from "../config.js";
 import {
-  invokePersonal, ModelError, modelStatus, personalMetadata, type ModelScope, type PersonalSource,
+  invokePersonal, ModelError, modelStatus, personalMetadata, requireGrantLedger, type ModelScope, type PersonalSource,
 } from "./personal-vault.js";
 
 interface GrantInput extends PersonalSource {
@@ -34,6 +34,7 @@ export async function issueGrant(input: GrantInput) {
     || personal.provider !== input.provider || personal.model !== input.model) {
     throw new ModelError("model_unauthorized");
   }
+  await requireGrantLedger(input);
   if (grants.size >= 4096) throw new ModelError("model_quota");
   const grant = randomBytes(32).toString("base64url");
   const controller = new AbortController();
@@ -49,7 +50,10 @@ export async function issueGrant(input: GrantInput) {
     source: { ...input }, deadline: Date.now() + ttl, remaining: chat ? 24 : 1,
     active: false, signal: controller.signal, release,
   });
-  return { grant, release };
+  // Core configures the wire protocol. Only this process holds the actual
+  // destination, exact model and key, pinned throughout this grant.
+  const profile = input.provider === "openai" || input.provider === "deepseek" ? input.provider : "compatible";
+  return { grant, release, profile };
 }
 
 export function revokeGrants(scope: ModelScope, version: string) {

@@ -11,6 +11,7 @@ export type GitHubIntegrationStatus =
   | 'suspended'
 
 export interface WorkspaceGitHubStatus {
+  access_id?: string | null
   workspace: {
     id: string
     name: string
@@ -20,6 +21,7 @@ export interface WorkspaceGitHubStatus {
   repository?: {
     id: string
     full_name: string
+    reserved?: boolean
     default_branch?: string | null
   } | null
   ledger_snapshot?: {
@@ -42,8 +44,8 @@ export interface WorkspaceGitHubStatus {
 
 export interface WorkspaceActivityEvent {
   id: string
-  type: 'github_check' | 'mcp_connection' | 'publication'
-  outcome: 'healthy' | 'recovered' | 'app_removed' | 'suspended' | 'access_removed' | 'unavailable' | 'connected' | 'revoked' | 'published'
+  type: 'github_check' | 'mcp_connection' | 'publication' | 'ledger_access'
+  outcome: 'healthy' | 'recovered' | 'app_removed' | 'suspended' | 'access_removed' | 'unavailable' | 'connected' | 'revoked' | 'published' | 'read_only' | 'installed' | 'adopted' | 'disabled'
   occurred_at: string
   request_id: string | null
   reference_id: string | null

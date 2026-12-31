@@ -15,11 +15,15 @@ services:
       BEANPILOT_PERSONAL_MODELS: "1"
       BEANPILOT_MODEL_RELAY_HOST: relay
       BEANPILOT_MODEL_KEY_FILE: /run/model.key
+      BEANPILOT_MODEL_COMPAT_DOMAINS: ${BEANPILOT_MODEL_COMPAT_DOMAINS:-}
       NODE_USE_ENV_PROXY: "1"
       HTTPS_PROXY: http://model-egress:8080
       NO_PROXY: agent,control-api,127.0.0.1,localhost
   model-egress:
-    build: ./model-egress
+    image: ${COMPOSE_PROJECT_NAME:?}-model-egress:${CORE_IMAGE_TAG:?}
+    pull_policy: never
+    environment:
+      BEANPILOT_MODEL_COMPAT_DOMAINS: ${BEANPILOT_MODEL_COMPAT_DOMAINS:-}
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]

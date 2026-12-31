@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { getPool } from "./pool.js";
 
-export type WorkspaceActivityType = "github_check" | "mcp_connection" | "publication";
-export type WorkspaceActivityOutcome = "healthy" | "recovered" | "app_removed" | "suspended" | "access_removed" | "unavailable" | "connected" | "revoked" | "published";
+export type WorkspaceActivityType = "github_check" | "mcp_connection" | "publication" | "ledger_access";
+export type WorkspaceActivityOutcome = "healthy" | "recovered" | "app_removed" | "suspended" | "access_removed" | "unavailable" | "connected" | "revoked" | "published" | "read_only" | "installed" | "adopted" | "disabled";
 
 export interface WorkspaceActivityInput {
   eventKey: string;
@@ -25,7 +25,7 @@ export interface WorkspaceActivityRecord {
   revision: string | null;
 }
 
-const eventKeyPattern = /^(?:github\.check|mcp\.connection\.(?:created|revoked)|publication\.(?:chat|mcp)):[A-Za-z0-9_.:-]{8,128}$/;
+const eventKeyPattern = /^(?:ledger\.access|github\.check|mcp\.connection\.(?:created|revoked)|publication\.(?:chat|mcp)):[A-Za-z0-9_.:-]{8,128}$/;
 const requestIdPattern = /^[A-Za-z0-9._:-]{8,128}$/;
 const referenceIdPattern = /^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|mcpp_[a-f0-9]{32})$/i;
 const revisionPattern = /^[a-f0-9]{40}$/i;
@@ -55,11 +55,12 @@ export async function recordWorkspaceActivity(input: WorkspaceActivityInput): Pr
        ON CONFLICT (event_key) DO NOTHING`,
       [randomUUID(), input.eventKey, input.userId, input.workspaceId, input.type, input.outcome, requestId, referenceId, revision],
     );
-    await client.query(`DELETE FROM workspace_activity WHERE ${retentionClause}`);
-    await client.query(`DELETE FROM workspace_activity old USING (
-      SELECT id, ROW_NUMBER() OVER (PARTITION BY workspace_id ORDER BY occurred_at DESC, id DESC) AS rank
-      FROM workspace_activity
-    ) ranked WHERE old.id = ranked.id AND ranked.rank > 100`);
+    await client.query(`DELETE FROM workspace_activity WHERE workspace_id = $1 AND (
+      ${retentionClause} OR id IN (
+        SELECT id FROM workspace_activity WHERE workspace_id = $1
+        ORDER BY occurred_at DESC, id DESC OFFSET 100
+      )
+    )`, [input.workspaceId]);
     await client.query("COMMIT");
   } catch (error) {
     await client.query("ROLLBACK");
@@ -76,8 +77,14 @@ export async function listWorkspaceActivity(userId: string, workspaceId: string,
     request_id: string | null; reference_id: string | null; revision: string | null;
   }>(
     `SELECT id, event_type, outcome, occurred_at, request_id, reference_id, revision
-     FROM workspace_activity WHERE user_id = $1 AND workspace_id = $2
-       AND occurred_at >= NOW() - INTERVAL '90 days'
+     FROM (
+       SELECT id, event_type, outcome, occurred_at, request_id, reference_id, revision,
+         lag(outcome) OVER (PARTITION BY event_type ORDER BY occurred_at, id) AS previous
+       FROM workspace_activity WHERE user_id = $1 AND workspace_id = $2
+         AND occurred_at >= NOW() - INTERVAL '90 days'
+     ) activity
+     WHERE event_type <> 'github_check'
+       OR (outcome <> 'healthy' AND (outcome = 'recovered' OR previous IS DISTINCT FROM outcome))
      ORDER BY occurred_at DESC, id DESC LIMIT $3`,
     [userId, workspaceId, bounded],
   );

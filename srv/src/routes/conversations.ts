@@ -2,20 +2,13 @@ import { config } from "../config.js";
 import { createHash } from "node:crypto";
 import { FastifyInstance } from "fastify";
 import { v4 as uuid } from "uuid";
-import {
-  createConversation,
-  getConversation,
-  listConversations,
-  touchConversation,
-} from "../db/conversations.js";
-import { readConversationTimeline } from "../services/conversation-history.js";
-import {
-  AgentRunActivityRecord,
-  AgentRunRecord,
-  listRecentRuns,
-  listRunActivitiesForRuns,
-} from "../db/agent-runs.js";
-import { listActivePendingActions } from "../db/workflows.js";
+import { createConversation, getConversation } from "../db/conversations.js";
+import { readConversationProgress, readConversationTimeline } from "../services/conversation-history.js";
+import { listRunActivitiesForRuns } from "../db/agent-runs.js";
+import { readToolDetails, storedToolRunsForMessages } from "../db/tool-details.js";
+import { conversationsWithApprovals } from "../services/approval-inbox.js";
+import { summarizeRun } from "../services/run-summary.js";
+import { browserCsrfToken } from "../lib/mcp-browser.js";
 import { recordRequestUsage } from "../db/usage-events.js";
 import { dispatchStats, StatsRequest } from "../services/agent.js";
 import { resolveWorkspaceStorage } from "../services/workspace-storage.js";
@@ -59,25 +52,17 @@ export default async function conversationRoutes(app: FastifyInstance) {
     const conv = await createConversation(
       userId, name, tag ?? null, account_whitelist ?? null,
     );
+    if (!conv) return reply.code(409).send({
+      detail: "Workspace ledger setup is incomplete", request_id: getOrCreateRequestId(request, reply),
+    });
     reply.code(201);
     return conv;
   });
 
   // GET /conversations — list user's conversations
-  app.get("/conversations", async (request) => {
-    const userId = request.user!.id;
-    const conversations = await listConversations(userId);
-    const pendingCounts = await Promise.all(
-      conversations.map(async (conversation) => ({
-        conversationId: conversation.id,
-        count: (await listActivePendingActions(conversation.id)).length,
-      })),
-    );
-    const countByConversationId = new Map(pendingCounts.map((item) => [item.conversationId, item.count]));
-    return conversations.map((conversation) => ({
-      ...conversation,
-      pending_action_count: countByConversationId.get(conversation.id) ?? 0,
-    }));
+  app.get("/conversations", async (request, reply) => {
+    reply.header("Cache-Control", "no-store").header("Vary", "Cookie, Authorization");
+    return conversationsWithApprovals(request.user!.id, request.session);
   });
 
   // GET /conversations/:id — get a single conversation
@@ -100,6 +85,23 @@ export default async function conversationRoutes(app: FastifyInstance) {
     },
   );
 
+  app.get<{ Params: { id: string; runId: string } }>(
+    "/conversations/:id/runs/:runId/tool-details",
+    async (request, reply) => {
+      reply.header("Cache-Control", "no-store").header("Vary", "Cookie, Authorization");
+      const owner = request.standaloneOwner;
+      const { id, runId } = request.params;
+      const notFound = () => reply.code(404).send({ detail: "Not found" });
+      if (!owner || !request.session || request.headers.authorization
+        || !/^[a-zA-Z0-9_-]{1,128}$/.test(id) || !/^[a-zA-Z0-9_-]{1,128}$/.test(runId)) return notFound();
+      const details = await readToolDetails({
+        userId: owner.userId, workspaceId: owner.workspace.id, binding: owner.binding, conversationId: id, runId,
+      }, request.session.id);
+      if (!details) return notFound();
+      return { run_id: runId, tool_details: details };
+    },
+  );
+
   // GET /conversations/:id/history — get persisted messages for rendering
   app.get<{ Params: { id: string }; Querystring: { after?: string; limit?: string } }>(
     "/conversations/:id/history",
@@ -108,8 +110,7 @@ export default async function conversationRoutes(app: FastifyInstance) {
       const userId = request.user!.id;
       const workspace = await requireOwnerWorkspace(userId);
       const conv = await getConversation(request.params.id);
-      const ownsConversation = conv
-        && (conv.workspace_id ? conv.workspace_id === workspace.id : conv.user_id === userId);
+      const ownsConversation = conv && conv.user_id === userId && conv.workspace_id === workspace.id;
       if (!ownsConversation) {
         logOperationalEvent(app.log, "warn", "conversation.history.not_found", {
           ...requestLogContext(request, requestId),
@@ -129,7 +130,7 @@ export default async function conversationRoutes(app: FastifyInstance) {
         return { detail: "Invalid history cursor", request_id: requestId };
       }
       const cursor = after === undefined ? undefined : { after: Number(after), limit: Number(limit) };
-      const agentRuns = await listRecentRuns(conv.id);
+      const { runs: agentRuns, publication_states } = await readConversationProgress(conv.id);
       const [timeline, activities] = await Promise.all([
         readConversationTimeline(conv.id, agentRuns[0], cursor),
         listRunActivitiesForRuns(agentRuns.map((run) => run.id)),
@@ -138,10 +139,29 @@ export default async function conversationRoutes(app: FastifyInstance) {
         run,
         activities.filter((activity) => activity.run_id === run.id),
       ));
-      const response = { conversation: conv, ...timeline, agent_runs };
+      // Decorate this HTTP response only. SSE snapshots, model context and
+      // the shared message store must not acquire persistent run locators.
+      const owner = request.standaloneOwner;
+      const stored = owner && request.session && !request.headers.authorization
+        ? await storedToolRunsForMessages({
+          userId, workspaceId: workspace.id, conversationId: conv.id, binding: owner.binding,
+        }, request.session.id, timeline.structured_messages.filter(row => row.role === "assistant").map(row => row.id))
+        : undefined;
+      const structured_messages = stored?.size ? timeline.structured_messages.map(row => {
+        const run = stored.get(row.id);
+        return run ? { ...row, stored_tool_run: run } : row;
+      }) : timeline.structured_messages;
+      if ((await getConversation(conv.id))?.user_id !== userId) {
+        return reply.code(404).send({ detail: "Conversation not found", request_id: requestId });
+      }
+      if (!config.demo) {
+        browserCsrfToken(request, reply);
+        reply.header("Cache-Control", "no-store").header("Vary", "Cookie, Authorization");
+      }
+      const response = { conversation: conv, ...timeline, structured_messages, agent_runs, publication_states };
       if (!timeline.history_page) return response;
       const revision = createHash("sha256")
-        .update(JSON.stringify([agent_runs, timeline.pending_actions]))
+        .update(JSON.stringify([agent_runs, timeline.pending_actions, publication_states]))
         .digest("base64url");
       return { ...response, history_page: { ...timeline.history_page, revision } };
     },
@@ -155,8 +175,7 @@ export default async function conversationRoutes(app: FastifyInstance) {
       const userId = request.user!.id;
       const workspace = await requireOwnerWorkspace(userId);
       const conv = await getConversation(request.params.id);
-      const ownsConversation = conv
-        && (conv.workspace_id ? conv.workspace_id === workspace.id : conv.user_id === userId);
+      const ownsConversation = conv && conv.user_id === userId && conv.workspace_id === workspace.id;
       if (!ownsConversation) {
         logOperationalEvent(app.log, "warn", "conversation.stats.not_found", {
           ...requestLogContext(request, requestId),
@@ -205,7 +224,6 @@ export default async function conversationRoutes(app: FastifyInstance) {
             message: "Workspace ledger setup is incomplete",
             request_id: requestId,
           },
-          conversation: conv,
           spending: [],
         };
       }
@@ -226,13 +244,12 @@ export default async function conversationRoutes(app: FastifyInstance) {
             message: "Repository authorization failed. Reconnect GitHub or select an available repository.",
             request_id: requestId,
           },
-          conversation: conv,
           spending: [],
         };
       }
 
       const statsReq: StatsRequest = {
-        repo: { url: repo.url, token: repo.token },
+        repo,
         user_id: userId,
         request_id: requestId,
         conversation: { tag: conv.tag },
@@ -267,6 +284,9 @@ export default async function conversationRoutes(app: FastifyInstance) {
           workspace_id: workspace.id,
           conversation_id: conv.id,
         });
+        if (storage.kind === "github" && !await storage.isLedgerCurrent()) {
+          return reply.code(404).send({ detail: "Conversation not found", request_id: requestId });
+        }
         return { ...result.data, conversation: conv };
       }
       logOperationalEvent(app.log, "error", "conversation.stats.dispatch.failed", {
@@ -291,7 +311,6 @@ export default async function conversationRoutes(app: FastifyInstance) {
           message: "Agent-core stats request failed",
           request_id: requestId,
         },
-        conversation: conv,
         spending: [],
       };
     },
@@ -328,50 +347,4 @@ async function recordConversationStatsUsage(app: FastifyInstance, input: {
       ...safeError(error),
     });
   }
-}
-
-function summarizeRun(run: AgentRunRecord, activities: AgentRunActivityRecord[] = []) {
-  return {
-    id: run.id,
-    conversation_id: run.conversation_id,
-    workflow_id: run.workflow_id,
-    triggering_message_id: run.triggering_message_id,
-    triggering_action_id: run.triggering_action_id,
-    final_assistant_message_id: run.final_assistant_message_id,
-    status: run.status,
-    phase: run.phase,
-    client_request_id: run.client_request_id,
-    request_id: run.request_id,
-    context_manifest: run.context_manifest,
-    failure_code: run.failure_code,
-    failure_message: run.failure_message,
-    failure_metadata: run.failure_metadata,
-    started_at: run.started_at,
-    ended_at: run.ended_at,
-    created_at: run.created_at,
-    updated_at: run.updated_at,
-    activities: activities
-      .filter((activity) => activity.visibility === "timeline" || activity.visibility === "details")
-      .map(summarizeActivity),
-  };
-}
-
-function summarizeActivity(activity: AgentRunActivityRecord) {
-  return {
-    id: activity.id,
-    run_id: activity.run_id,
-    event_id: activity.event_id,
-    sequence: activity.sequence,
-    category: activity.category,
-    state: activity.state,
-    phase: activity.phase,
-    actor: activity.actor,
-    task_id: activity.task_identifier,
-    visibility: activity.visibility,
-    display_key: activity.display_key,
-    display_args: activity.display_args,
-    safe_detail_summary: activity.safe_detail_summary,
-    created_at: activity.created_at,
-    updated_at: activity.updated_at,
-  };
 }

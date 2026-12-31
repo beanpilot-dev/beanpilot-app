@@ -24,6 +24,9 @@ afterEach(() => {
 describe('MCP connection management', () => {
   it('uses saved health and completed valid setup while the server checks action authorization', () => {
     expect(isMcpManagementReady(readyStatus)).toBe(true)
+    expect(isMcpManagementReady({ ...readyStatus, ledger_snapshot: {
+      ...readyStatus.ledger_snapshot!, validation_status: 'balance_errors',
+    } })).toBe(true)
     expect(isMcpManagementReady({ ...readyStatus, github_check: { ...readyStatus.github_check!, status: 'unavailable' } })).toBe(false)
     expect(isMcpManagementReady({ ...readyStatus, github_check: { ...readyStatus.github_check!, checked_at: '2020-01-01T00:00:00Z' } })).toBe(true)
     for (const checkStatus of ['unchecked', 'app_removed', 'suspended', 'repository_access_removed'] as const) {
@@ -40,12 +43,13 @@ describe('MCP connection management', () => {
     expect(getConnectionRepositoryName({ ...connection, repository_id: 'repository-1' }, readyStatus)).toBe('owner/ledger')
   })
 
-  it('creates without a branch using the optional label and the CSRF contract', async () => {
+  it('creates with the reviewed binding and CSRF contract', async () => {
     vi.stubGlobal('window', { location: { origin: 'https://beanpilot.test' } })
     const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ connection: {} }), { status: 201 }))
     vi.stubGlobal('fetch', fetchMock)
 
-    await createMcpConnection('csrf-secret', 'Finance client')
+    const binding = { source_id: 'repository-1', branch: 'main', config_version: 'version' }
+    await createMcpConnection('csrf-secret', 'Finance client', binding)
 
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
     expect(url).toBe('/api/mcp/connections')
@@ -53,7 +57,7 @@ describe('MCP connection management', () => {
     expect(init.credentials).toBe('include')
     expect(new Headers(init.headers).get('X-CSRF-Token')).toBe('csrf-secret')
     expect(new Headers(init.headers).get('Origin')).toBe('https://beanpilot.test')
-    expect(JSON.parse(String(init.body))).toEqual({ label: 'Finance client' })
+    expect(JSON.parse(String(init.body))).toEqual({ label: 'Finance client', expected_binding: binding })
   })
 
   it('revokes through the owner-scoped route and encodes the connection id', async () => {

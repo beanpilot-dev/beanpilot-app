@@ -49,7 +49,7 @@ try {
     import("../src/db/drizzle.js"),
   ]);
 
-  type Scenario = "healthy" | "unavailable" | "repository_removed";
+  type Scenario = "healthy" | "unavailable" | "repository_removed" | "new_branch" | "metadata_outage";
   let scenario: Scenario = "healthy";
   let nextInstallationId = 88000;
   const githubCalls: string[] = [];
@@ -68,10 +68,18 @@ try {
         suspended_at: null,
       });
     }
-    if (url.endsWith("/access_tokens")) return jsonResponse(201, { token: "fixture-installation-token", permissions: { contents: "write" } });
+    if (url.endsWith("/access_tokens")) {
+      if (scenario === "metadata_outage") return jsonResponse(503, { message: "Service Unavailable" });
+      assert.deepEqual(JSON.parse(String(init?.body)), { permissions: { metadata: "read" } });
+      return jsonResponse(201, { token: "fixture-installation-token", permissions: { metadata: "read" },
+        expires_at: new Date(Date.now() + 3_600_000).toISOString() });
+    }
+    if (url.endsWith("/collaborators/actor/permission")) return jsonResponse(200, {
+      user: { id: 772 }, permission: "write",
+    });
     if (url.includes("/installation/repositories")) {
       const repositories = scenario === "repository_removed" ? [] : [
-        { id: 99001, full_name: "webhook-fixture-org/ledger", owner: { login: "webhook-fixture-org" }, default_branch: "main", private: true },
+        { id: 99001, full_name: "webhook-fixture-org/ledger", owner: { login: "webhook-fixture-org" }, default_branch: scenario === "new_branch" ? "other" : "main", private: true },
         { id: 99002, full_name: "webhook-fixture-org/extra", owner: { login: "webhook-fixture-org" }, default_branch: "main", private: true },
       ];
       return jsonResponse(200, { repositories });
@@ -93,7 +101,9 @@ try {
     await db.insert(schema.users).values({ id: userId, name: "Webhook Owner", email: `${userId}@example.invalid`, emailVerified: true });
     await db.insert(schema.workspaces).values({ id: workspaceId, name: "Webhook Workspace", integrationStatus: options.workspaceStatus ?? "ready" });
     await db.insert(schema.workspaceMembers).values({ id: randomUUID(), workspaceId, userId, role: "owner" });
+    await db.insert(schema.githubIdentities).values({ id: randomUUID(), userId, githubUserId: 772, login: "actor" });
     await db.insert(schema.githubInstallations).values({
+      authorizedGithubUserId: 772, userPermission: "write",
       id: installationRowId, workspaceId, installationId: githubInstallationId, githubAccountId: 771,
       githubAccountLogin: "webhook-fixture-org", targetType: "Organization", repositorySelection: "selected",
       permissions: { contents: "write" }, status: options.installationStatus ?? "active",
@@ -209,13 +219,27 @@ try {
   await testPool.query("UPDATE github_repositories SET enabled_status = 'removed' WHERE id = $1", [unavailableAdd.repositoryRowId]);
   scenario = "unavailable";
   assert.equal((await deliver("installation_repositories", "added", unavailableAdd.githubInstallationId, { repositories_added: [{ id: 99001 }] })).statusCode, 202);
-  assert.equal((await row<{ enabled_status: string }>("github_repositories", "id", unavailableAdd.repositoryRowId)).enabled_status, "disabled");
+  assert.equal((await row<{ enabled_status: string }>("github_repositories", "id", unavailableAdd.repositoryRowId)).enabled_status, "removed");
   assert.equal((await row<{ integration_status: string }>("workspaces", "id", unavailableAdd.workspaceId)).integration_status, "revoked");
   scenario = "healthy";
   const selectedAdd = await deliver("installation_repositories", "added", added.githubInstallationId, { repositories_added: [{ id: 99001, full_name: "spoofed/ledger", private: true }] });
   assert.equal(selectedAdd.statusCode, 202);
   assert.equal((await row<{ enabled_status: string }>("github_repositories", "id", added.repositoryRowId)).enabled_status, "enabled");
   assert.equal((await row<{ integration_status: string }>("workspaces", "id", added.workspaceId)).integration_status, "ready");
+
+  // A regrant never replaces the branch under a previously checked entry.
+  const changedBranch = await fixture({ workspaceStatus: "revoked" });
+  await testPool.query("UPDATE github_repositories SET enabled_status = 'removed' WHERE id = $1", [changedBranch.repositoryRowId]);
+  scenario = "new_branch";
+  const changed = await deliver("installation_repositories", "added", changedBranch.githubInstallationId, {
+    repositories_added: [{ id: 99001, default_branch: "other" }],
+  });
+  assert.equal(changed.statusCode, 202);
+  const pinned = await row<{ default_branch: string; enabled_status: string }>("github_repositories", "id", changedBranch.repositoryRowId);
+  assert.equal(pinned.default_branch, "main");
+  assert.notEqual(pinned.enabled_status, "enabled");
+  assert.equal((await row<{ integration_status: string }>("workspaces", "id", changedBranch.workspaceId)).integration_status, "revoked");
+  scenario = "healthy";
 
   // A delayed removal is checked against current GitHub state; a confirmed removal revokes the binding.
   const staleRemoval = await fixture();
@@ -227,6 +251,19 @@ try {
   assert.equal(actualRemoval.statusCode, 202);
   assert.equal((await row<{ integration_status: string }>("workspaces", "id", staleRemoval.workspaceId)).integration_status, "revoked");
   assert.equal((await row<{ enabled_status: string }>("github_repositories", "id", staleRemoval.repositoryRowId)).enabled_status, "removed");
+
+  // A metadata outage after a removal must invalidate cached authority.
+  const outage = await fixture({});
+  const { getRepositoryAuthorizationRevision } = await import("../src/db/github.js");
+  const authorization = () => getRepositoryAuthorizationRevision(outage.workspaceId, outage.githubInstallationId, 99001);
+  assert(await authorization());
+  scenario = "metadata_outage";
+  const failedLookup = await deliver("installation_repositories", "removed", outage.githubInstallationId,
+    { repositories_removed: [{ id: 99001 }] });
+  assert.equal(failedLookup.statusCode, 202);
+  assert.equal((await row<{ last_check_status: string }>("github_installations", "id", outage.installationRowId)).last_check_status, "unavailable");
+  assert.equal(await authorization(), null);
+  scenario = "healthy";
 
   // Unexpected workspace lifecycle states remain safe and do not throw.
   const failed = await fixture({ workspaceStatus: "failed" });

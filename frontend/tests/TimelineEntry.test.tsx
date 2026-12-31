@@ -1,11 +1,13 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import type { AgentRunActivity, AgentRunSummary, PendingActionSummary, ProcessingStateName } from '../src/api/contracts/chat'
-import { mapPersistedMessages, mapStructuredMessages } from '../src/hooks/chat-utils'
+import { mapChatSnapshot, mapPersistedMessages, mapStructuredMessages, recoveredActiveProcessingState } from '../src/hooks/chat-utils'
 import { TimelineEntry } from '../src/components/TimelineEntry'
 import { PendingActionArtifact } from '../src/components/timeline/PendingActionRenderer'
-import { activityDetailGroups } from '../src/components/timeline/processing-presentation'
 import { ProcessingTrace } from '../src/components/timeline/ProcessingTrace'
+import { processingTracePresentation } from '../src/components/timeline/processing-presentation'
+import { parseToolDetail } from '../src/api/tool-details'
+import { createToolFeed, withObservedActivities } from '../src/hooks/chat-tool-details'
 import type { Message } from '../src/hooks/chat-state'
 
 function pendingAction(id: string, state: string = 'active'): PendingActionSummary {
@@ -31,21 +33,22 @@ function message(overrides: Partial<Message> = {}): Message {
   }
 }
 
-function activity(eventId: string, sequence: number, summary: string, taskId = 'task_one'): AgentRunActivity {
+function activity(sequence: number, name: string, state: string, overrides: Partial<AgentRunActivity> = {}): AgentRunActivity {
   return {
     run_id: 'run-1',
-    event_id: eventId,
+    event_id: 'event-' + sequence,
     sequence,
     category: 'tool',
-    state: 'completed',
-    phase: 'tool',
+    state,
+    phase: 'execution',
     actor: 'agent',
-    task_id: taskId,
+    task_id: 'tool_' + name,
     visibility: 'details',
-    display_key: 'agent.tool.query.completed',
+    display_key: 'agent.tool.' + name + '.' + state,
     display_args: {},
     fallback_text: null,
-    safe_detail_summary: summary,
+    safe_detail_summary: null,
+    ...overrides,
   }
 }
 
@@ -73,6 +76,21 @@ function trace(activities: AgentRunActivity[]): AgentRunSummary {
 }
 
 describe('pending action rendering', () => {
+  it('only marks the runtime preview as validated when the report covers all operations', () => {
+    const render = (validation: unknown) => renderToStaticMarkup(<PendingActionArtifact action={{
+      id: 'preview', state: 'active', action_type: 'change_set',
+      display_summary: { kind: 'change_set_preview', review: {
+        operations: [{ type: 'insert', kind: 'price', diff: 'price change' }], impact: {}, diff: '+price change', validation,
+      } },
+    }} />)
+    expect(render({ status: 'validated', operation_count: 1 })).toContain('bean-check passed')
+    expect(render({ status: 'validated', operation_count: 2 })).toContain('Validation result unavailable')
+    expect(render(undefined)).not.toContain('bean-check passed')
+    const plain = renderToStaticMarkup(<TimelineEntry message={message({ content: '@@ -1 +1 @@\n+example' })} />)
+    expect(plain).not.toContain('bean-check passed')
+    expect(plain).not.toContain('Confirming will commit')
+  })
+
   it('renders both operations under one sealed composite approval', () => {
     const action: PendingActionSummary = {
       id: 'composite', state: 'active', action_type: 'change_set',
@@ -92,7 +110,7 @@ describe('pending action rendering', () => {
     expect(applied).toContain('Committed to ledger')
     expect(applied).not.toContain('change-set-card__item')
     const historical = renderToStaticMarkup(<PendingActionArtifact action={{ ...action, state: 'applied' }} displayOnly />)
-    expect(historical).toContain('Previous preview')
+    expect(historical).toContain('Reviewed changes')
     expect(historical).toContain('This preview is display-only and can no longer be committed.')
     expect(historical).not.toContain('Confirming will commit and push')
   })
@@ -181,7 +199,11 @@ describe('pending action rendering', () => {
       <PendingActionArtifact action={pendingAction('stale')} displayOnly />,
     )
     expect(output).toContain('previous-preview')
-    expect(output).toContain('Previous preview')
+    expect(output).toContain('Change preview')
+    const superseded = renderToStaticMarkup(
+      <PendingActionArtifact action={pendingAction('old', 'superseded')} displayOnly />,
+    )
+    expect(superseded).toContain('Previous preview')
     expect(output).toContain('This preview is display-only and can no longer be committed.')
   })
 })
@@ -209,11 +231,102 @@ describe('grouped change-set rendering', () => {
     expect(output).toContain('2 proposals ready for review')
     expect(output).toContain('Proposal one')
     expect(output).toContain('Proposal two')
+    expect(output.match(/bean-check passed/g)).toHaveLength(2)
+    expect(output).not.toContain('Validation result unavailable')
     expect(output.indexOf('Review these changes.')).toBeLessThan(output.indexOf('change-set-card'))
+  })
+
+  it('keeps an unavailable validation attached only to the member without a report', () => {
+    const first = pendingAction('checked')
+    const second = { ...pendingAction('unchecked'), display_summary: { summary: 'Preview without a report' } }
+    const output = renderToStaticMarkup(<TimelineEntry message={message({
+      pendingAction: first, pendingActions: [first, second], requireUserInput: true,
+    })} />)
+    expect(output.match(/bean-check passed/g)).toHaveLength(1)
+    expect(output.match(/Validation result unavailable/g)).toHaveLength(1)
+    expect(output.slice(output.lastIndexOf('</details>'))).not.toContain('Validation')
   })
 })
 
 describe('processing trace rendering', () => {
+  it('only carries authorized, completed activity references past the recent run window', () => {
+    const snapshot = { structured_messages: [{
+      conversation_id: 'conversation-1', id: 'message-1', sequence: 1, source: null,
+      role: 'assistant' as const, content: null, blocks: [], created_at: '', updated_at: '',
+    }] }
+    const saved = activity(2, 'ledger_accounts', 'completed', { display_args: { detail_start_sequence: 1 } })
+    const previous = (row: AgentRunActivity) => [message({ trace: trace([row]) })]
+    const archive = (row: AgentRunActivity) => mapChatSnapshot('conversation-1', snapshot, false, previous(row))[0]
+    expect(archive(saved).storedToolRun).toEqual({ id: 'run-1', conversation_id: 'conversation-1', status: 'succeeded', workflow_id: null })
+    expect(archive(saved).trace).toBeUndefined()
+    for (const invalid of [{ run_id: 'other' }, { state: 'started' }, { visibility: 'internal' as const },
+      { display_args: {} }, { display_args: { detail_start_sequence: 2 } }]) {
+      expect(archive({ ...saved, ...invalid }).storedToolRun).toBeUndefined()
+    }
+    const recent = { ...snapshot, agent_runs: [trace([saved])] }
+    expect(mapChatSnapshot('conversation-1', recent, false, previous(saved))[0].storedToolRun).toBeUndefined()
+  })
+
+  it('keeps real streamed pairs in memory after a terminal snapshot without stored activity', () => {
+    const feed = createToolFeed()
+    const name = 'ledger_accounts'
+    const activities = [activity(1, name, 'started'), activity(2, name, 'completed')]
+    feed.record('chat', {
+      type: 'tool_detail', run_id: 'run-1', version: 1, tool_name: name,
+      outcome: 'returned', arguments: {}, result: {}, truncated: false, start_sequence: 1, end_sequence: 2,
+    }, activities)
+    const terminal = { ...trace([]), conversation_id: 'chat' }
+    const render = (conversation: string) => {
+      const live = feed.get(conversation, terminal.id)
+      const row = message({ trace: withObservedActivities(terminal, live) })
+      return processingTracePresentation(row, live)
+    }
+    expect(render('chat')?.steps[0].detail?.tool_name).toBe(name)
+    expect(terminal.activities).toEqual([])
+    expect(render('other')).toBeNull()
+    feed.clear()
+    expect(render('chat')).toBeNull()
+  })
+
+  it('pairs concurrent calls in start order, even when the second call fails first', () => {
+    const name = 'ledger_accounts'
+    const activities = [activity(1, name, 'started'), activity(2, name, 'started'),
+      activity(3, name, 'failed'), activity(4, name, 'completed', { display_args: { detail_start_sequence: 1 } })]
+    const frame = {
+      type: 'tool_detail', run_id: 'run-1', version: 1, tool_name: name,
+      outcome: 'returned', arguments: {}, result: {}, truncated: false, start_sequence: 1, end_sequence: 4,
+    }
+    const first = parseToolDetail(frame)!
+    const second = parseToolDetail({ ...frame, start_sequence: 2, end_sequence: 3, outcome: 'failed' })!
+    const row = message({ trace: trace(activities) })
+    const steps = processingTracePresentation(row, [second, first, first])!.steps
+    expect(steps.map(step => [step.state, step.detail?.start_sequence])).toEqual([['completed', 1], ['failed', 2]])
+    for (const bad of [{ start_sequence: 2 }, { run_id: 'elsewhere' }, { tool_name: 'ledger_status' },
+      { outcome: 'failed' } as const, { end_sequence: 12 }]) {
+      expect(processingTracePresentation(row, [{ ...first, ...bad }])!.steps.some(step => step.detail)).toBe(false)
+    }
+  })
+
+  it('distinguishes a proven approval from an unanswered deferred start and from publishing', () => {
+    const start = activity(1, 'prepare_change_set', 'started')
+    const pending = { id: 'preview', workflow_id: 'flow' }
+    const run = { ...trace([start]), workflow_id: 'flow' }
+    const row = message({ trace: run, pendingAction: pending })
+    const html = renderToStaticMarkup(<ProcessingTrace message={row} />)
+    expect(html).toContain('Review created')
+    expect(html).not.toMatch(/No result|Written to ledger/)
+    const other = message({ trace: run, pendingAction: { ...pending, workflow_id: 'another' } })
+    expect(processingTracePresentation(other)!.steps[0].state).toBe('unreported')
+    const complete = { ...run, activities: [start, activity(2, 'prepare_change_set', 'completed')] }
+    const detail = parseToolDetail({
+      type: 'tool_detail', run_id: 'run-1', version: 1, tool_name: 'prepare_change_set', workflow_id: 'flow',
+      outcome: 'approval_required', arguments: {}, result: {}, truncated: false, start_sequence: 1, end_sequence: 2,
+    })!
+    const withRun = message({ trace: complete })
+    expect(processingTracePresentation(withRun, [detail])!.steps[0].review).toBe('flow')
+    expect(processingTracePresentation(withRun, [{ ...detail, workflow_id: 'wrong' }])!.steps[0].detail).toBeUndefined()
+  })
+
   const states: Array<[ProcessingStateName, string, string]> = [
     ['working', 'processing-trace--active', 'Working on your request'],
     ['waiting_for_review', 'processing-trace--active', 'Preview ready'],
@@ -229,30 +342,88 @@ describe('processing trace rendering', () => {
     expect(output).toContain(label)
   })
 
-  it('groups activity details by task and compacts consecutive repeated labels', () => {
+  it('uses the completed workflow count, merges starts with results and preserves repeated calls in sequence', () => {
     const activities = [
-      activity('event-1', 1, 'Queried ledger'),
-      activity('event-2', 2, 'Queried ledger'),
-      activity('event-3', 3, 'Validated result'),
-      activity('event-4', 4, 'Loaded context', 'task_two'),
+      activity(4, 'ledger_query', 'completed'),
+      activity(1, 'ledger_accounts', 'started'),
+      activity(2, 'ledger_accounts', 'completed'),
+      activity(3, 'ledger_query', 'started'),
+      activity(4, 'ledger_query', 'completed'),
+      activity(5, 'ledger_query', 'completed'),
+      activity(6, 'prepare_change_set', 'started'),
+      activity(7, 'workflow', 'completed', { category: 'workflow', display_key: 'workflow.awaiting_approval',
+        display_args: { tool_count: 7 }, visibility: 'timeline' }),
     ]
-    const groups = activityDetailGroups(activities)
-    expect(groups).toHaveLength(2)
-    expect(groups[0].activities).toEqual([
-      { key: 'event-1', label: 'Queried ledger', count: 2 },
-      { key: 'event-3', label: 'Validated result', count: 1 },
-    ])
+    const html = renderToStaticMarkup(<ProcessingTrace message={message({ trace: trace(activities) })} />)
+    expect(html).toContain('<details><summary>')
+    expect(html).toContain('class="processing-trace__count">7')
+    expect(html.match(/<code>ledger_accounts<\/code>/g)).toHaveLength(1)
+    expect(html.match(/<code>ledger_query<\/code>/g)).toHaveLength(2)
+    expect(html.indexOf('Find accounts')).toBeLessThan(html.indexOf('Query ledger'))
+    expect(html).toContain('No result')
+    expect(html).not.toContain('In progress')
+  })
 
-    const output = renderToStaticMarkup(
-      <ProcessingTrace message={message({ trace: trace(activities) })} />,
-    )
-    expect(output).toContain('Task One')
-    expect(output).toContain('Task Two')
-    expect(output).toContain('Queried ledger x2')
-    expect(output.match(/Queried ledger/g)).toHaveLength(1)
+  it('only exposes public metadata, including failed timeline events and unknown tools', () => {
+    const untrusted = 'private_probe'
+    const activities = [
+      activity(1, untrusted, 'completed', { fallback_text: untrusted, safe_detail_summary: untrusted,
+        display_args: { untrusted, tool_count: 1 }, actor: untrusted, phase: untrusted }),
+      activity(2, 'ledger_query', 'failed', { visibility: 'timeline' }),
+      activity(3, 'ledger_status', 'completed', { visibility: 'internal' }),
+      activity(4, 'run_code', 'completed', { run_id: 'another-run' }),
+      activity(5, 'ledger_accounts', 'completed', { display_key: 'agent.tool.ledger_accounts.started' }),
+    ]
+    const html = renderToStaticMarkup(<ProcessingTrace message={message({
+      trace: { ...trace(activities), status: 'failed', failure_message: untrusted },
+    })} />)
+    expect(html).toContain('Processing failed')
+    expect(html).toContain('Tool call')
+    expect(html).toContain('<code>ledger_query</code>')
+    expect(html).toContain('data-state="failed"')
+    expect(html).not.toContain('processing-trace__count')
+    expect(html).not.toMatch(/private_probe|ledger_status|run_code|ledger_accounts/)
+  })
+
+  it.each([undefined, '2', -2, 1.5, Number.MAX_SAFE_INTEGER + 1])('does not infer totals with an invalid counter (%s)', count => {
+    const activities = [
+      activity(1, 'ledger_status', 'completed'),
+      activity(2, 'workflow', 'completed', { category: 'workflow', display_key: 'workflow.execution.completed',
+        display_args: { tool_count: count } }),
+    ]
+    const html = renderToStaticMarkup(<ProcessingTrace message={message({ trace: trace(activities) })} />)
+    expect(html).not.toContain('processing-trace__count')
+  })
+
+  it('shows live progress once and keeps details when structured output supersedes the live status', () => {
+    const live = { ...trace([activity(1, 'ledger_query', 'started')]), status: 'running' }
+    const processing = { state: 'working' as const }
+    const html = renderToStaticMarkup(<TimelineEntry message={message({ trace: live, processing, isStreaming: true })} />)
+    expect(html.match(/Working on your request/g)).toHaveLength(1)
+    expect(html).not.toContain('typing-dots')
+    expect(html).toContain('In progress')
+    const done = renderToStaticMarkup(<TimelineEntry message={message({
+      processing, trace: { ...live, status: 'succeeded' }, blocks: [{ type: 'text', id: 'answer', text: 'Ready' }],
+    })} />)
+    expect(done).not.toMatch(/Working on your request|In progress/)
+    expect(done).toContain('ledger_query')
+  })
+
+  it('does not keep a working spinner after a plain response or a terminal run failure', () => {
+    const processing = { state: 'working' as const }
+    const plain = renderToStaticMarkup(<TimelineEntry message={message({ processing, content: 'Done', isStreaming: false })} />)
+    expect(plain).not.toContain('Working on your request')
+    const failed = renderToStaticMarkup(<TimelineEntry message={message({
+      processing, trace: { ...trace([]), status: 'failed' }, isStreaming: false,
+    })} />)
+    expect(failed).toContain('Processing failed')
+    expect(failed).not.toContain('Working on your request')
+  })
+
+  it('does not invent a read-only guarantee when reconnecting to a running history row', () => {
+    expect(recoveredActiveProcessingState().ledgerMutationState).toBeUndefined()
   })
 })
-
 
 describe('message text fidelity', () => {
   it('preserves user whitespace and literal markdown even with structured blocks', () => {
@@ -271,6 +442,30 @@ describe('message text fidelity', () => {
     expect(html).toContain('md-table-scroll')
     expect(html).toContain('class="language-text"')
     expect(html).not.toMatch(/<pre[^>]*><pre/)
+    expect(html).not.toContain('node="[object Object]"')
+  })
+
+  it('only adds decorative comparisons to a single-currency expense table, preserving text and precision', () => {
+    const content = '| 分类 | 金额 |\n|---|---:|\n| 地铁 | 100.00 CNY |\n| 公交 | 50.0000 CNY |'
+    const html = renderToStaticMarkup(<TimelineEntry message={message({ content })} />)
+    expect(html).toContain('<table class="category-table">')
+    expect(html).toContain('100.00 CNY')
+    expect(html).toContain('50.0000 CNY')
+    expect(html).toContain('width:50%')
+    expect(html).toContain('scope="row">地铁')
+    expect(html).toContain('scope="col">金额')
+  })
+
+  it.each([
+    ['Category', '7', '14'], ['Count', '7.00 USD', '14.00 USD'],
+    ['Category', '7.00 CNY', '14.00 USD'], ['Category', '-7.00 USD', '14.00 USD'],
+    ['Category', '7.00 PTS', '14.00 PTS'], ['Category', '**7.00 CNY**', '14.00 CNY'],
+    ['Category', '0.00 CNY', '0.00 CNY'],
+  ])('keeps ordinary GFM for ambiguous %s rows with %s and %s', (category, a, b) => {
+    const content = `| ${category} | Amount |\n|---|---:|\n| First | ${a} |\n| Second | ${b} |`
+    const html = renderToStaticMarkup(<TimelineEntry message={message({ content })} />)
+    expect(html).toContain('md-table-scroll')
+    expect(html).not.toContain('category-table')
   })
 })
 

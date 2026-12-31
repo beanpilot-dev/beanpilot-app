@@ -54,8 +54,8 @@ export async function getConversationStats(convId: string): Promise<Conversation
   }
 }
 
-export async function getConversationHistory(convId: string, after?: number): Promise<ConversationHistory> {
+export async function getConversationHistory(convId: string, after?: number, signal?: AbortSignal): Promise<ConversationHistory> {
   const query = after === undefined ? '' : `?after=${after}`
-  const res = await apiFetch(`${BASE}/conversations/${convId}/history${query}`, { credentials: 'include' })
+  const res = await apiFetch(`${BASE}/conversations/${convId}/history${query}`, { credentials: 'include', signal })
   return parseJsonResponse<ConversationHistory>(res)
 }

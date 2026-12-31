@@ -15,10 +15,11 @@ export type GitHubIntegrationStatus = (typeof GITHUB_INTEGRATION_STATUSES)[numbe
 
 const allowedTransitions: Record<GitHubIntegrationStatus, readonly GitHubIntegrationStatus[]> = {
   not_connected: ["installing", "revoked", "suspended"],
-  installing: ["installed_unverified", "failed", "revoked", "suspended", "not_connected"],
-  installed_unverified: ["installed_verified", "failed", "revoked", "suspended", "not_connected"],
-  installed_verified: ["repos_selected", "failed", "revoked", "suspended", "not_connected"],
-  repos_selected: ["setting_up", "failed", "revoked", "suspended", "not_connected"],
+  installing: ["setting_up", "failed", "revoked", "suspended", "not_connected"],
+  // An older server may have stopped between the now-atomic callback steps.
+  installed_unverified: ["installing", "failed", "revoked", "suspended", "not_connected"],
+  installed_verified: ["installing", "failed", "revoked", "suspended", "not_connected"],
+  repos_selected: ["installing", "failed", "revoked", "suspended", "not_connected"],
   setting_up: ["ready", "failed", "revoked", "suspended", "not_connected"],
   ready: ["failed", "revoked", "suspended", "not_connected"],
   failed: ["installing", "revoked", "suspended", "not_connected"],
@@ -44,5 +45,5 @@ export function canTransition(from: GitHubIntegrationStatus, to: GitHubIntegrati
 }
 
 export function canStartOnboarding(status: GitHubIntegrationStatus): boolean {
-  return ["not_connected", "failed", "revoked", "suspended"].includes(status);
+  return canTransition(status, "installing");
 }

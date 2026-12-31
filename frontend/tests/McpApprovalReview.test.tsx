@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
-import { LedgerDiff, OperationReview } from '../src/components/McpApprovalPage'
+import { LedgerDiff, OperationReview } from '../src/components/ApprovalDetail'
 import { proposalCopy, proposalState, reviewOperations, reviewValue } from '../src/components/mcp-approval-review'
 import type { McpProposalReview } from '../src/api/contracts/mcp'
 vi.mock('../src/lib/auth-client', () => ({ useSession: vi.fn() }))

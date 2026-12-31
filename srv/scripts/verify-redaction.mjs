@@ -40,6 +40,15 @@ assert.deepEqual(Object.values(redacted.model_access), Array(4).fill("[REDACTED]
 assert.equal(redacted.account_whitelist, "[REDACTED_FINANCIAL_CONTENT]");
 assert.equal(redacted.amount, "[REDACTED_FINANCIAL_CONTENT]");
 assert.equal(redacted.safe_count, 2);
+const privateCall = { type: "tool_detail", arguments: { bql: "private input" }, result: { label: "private output" } };
+assert.doesNotMatch(JSON.stringify(redactForLog({ event: privateCall, tool_details: [privateCall] })), /private/);
+const tool = normalizeActivityChunk({
+  type: "activity", event_id: "tool_ledger_query_started_4", sequence: 4, category: "tool", state: "started",
+  visibility: "details", display_args: { ...privateCall, extra: "private data", detail_start_sequence: 1 },
+  safe_detail_summary: "private data", fallback_text: "private data",
+}, "run-1");
+assert(tool);
+assert.doesNotMatch(JSON.stringify(tool), /private|argument|result|tool_detail|detail_start_sequence/);
 assert.equal(toReasonCode("GitHub API returned 401!"), "github_api_returned_401");
 assert.equal(toReasonCode("bad token ghs_abcdefghijklmnopqrstuvwxyz123456"), "bad_token_redacted");
 
@@ -57,6 +66,7 @@ const normalizedActivity = normalizeActivityChunk({
   display_args: {
     workflow_id: "wf-123",
     duration_ms: 42,
+    detail_start_sequence: "spoofed",
     account_name: "Expenses:Secret",
     amount: "123.45 USD",
     repo_url: "https://github.com/user/private-ledger.git",

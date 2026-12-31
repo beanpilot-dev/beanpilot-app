@@ -1,11 +1,12 @@
 import { config } from "../config.js";
 import { modelScope } from "../services/model-policy.js";
 import { readBody, retainBody } from "../lib/standalone-chat-memory.js";
-import { desc, eq, and, sql } from "drizzle-orm";
+import { desc, eq, and, isNull, sql } from "drizzle-orm";
 import { v4 as uuid } from "uuid";
 import { getDb } from "./drizzle.js";
-import { conversationMessages, conversations } from "./schema.js";
-import { requireOwnerWorkspace } from "./workspaces.js";
+import { agentRuns, conversations } from "./schema.js";
+import { currentHostedLedger } from "./hosted-ledger.js";
+import { getOwnerWorkspace, requireOwnerWorkspace } from "./workspaces.js";
 
 export interface Conversation {
   id: string;
@@ -16,6 +17,19 @@ export interface Conversation {
   account_whitelist: string[] | null;
   created_at: string;
   updated_at: string;
+}
+
+// The first-generation welcome conversation used the old layout digest
+// in its ID. Reuse an existing server-created run after an identity migration.
+export async function previousWalkthrough(
+  userId: string, workspaceId: string, bindingId: string, requestId: string,
+) {
+  const [row] = await getDb().select({ id: conversations.id, name: conversations.name })
+    .from(conversations).innerJoin(agentRuns, eq(agentRuns.conversationId, conversations.id))
+    .where(and(eq(conversations.userId, userId), eq(conversations.workspaceId, workspaceId),
+      eq(conversations.hostedBindingId, bindingId), eq(agentRuns.clientRequestId, requestId),
+      eq(agentRuns.agentVersion, "srv-onboarding-welcome"))).limit(1);
+  return row;
 }
 
 function rowToConversation(row: typeof conversations.$inferSelect): Conversation {
@@ -36,7 +50,7 @@ export async function createConversation(
   name: string,
   tag?: string | null,
   account_whitelist?: string[] | null,
-): Promise<Conversation> {
+): Promise<Conversation | null> {
   const workspace = await requireOwnerWorkspace(userId);
   return createConversationForWorkspace({
     userId,
@@ -47,84 +61,62 @@ export async function createConversation(
   });
 }
 
-export async function createConversationForWorkspace(input: {
+interface NewConversation {
   userId: string;
   workspaceId: string;
   name: string;
   tag?: string | null;
   accountWhitelist?: string[] | null;
-}): Promise<Conversation> {
+}
+
+export async function createConversationForWorkspace(input: NewConversation): Promise<Conversation | null> {
   const id = uuid().replace(/-/g, "");
-  return insertConversationForWorkspace({
-    ...input,
-    id,
-  });
+  return insertConversationForWorkspace({ ...input, id });
 }
 
-export async function ensureConversationForWorkspace(input: {
+// Only the hosted onboarding walkthrough uses a deterministic ID. A conflict
+// can reuse a row only when both the owner and the original binding match.
+export async function ensureConversationForWorkspace(input: NewConversation & {
   id: string;
-  userId: string;
-  workspaceId: string;
-  name: string;
-  tag?: string | null;
-  accountWhitelist?: string[] | null;
-}): Promise<Conversation> {
-  await getDb()
-    .insert(conversations)
-    .values({
-      id: input.id,
-      userId: input.userId,
-      workspaceId: input.workspaceId,
-      name: input.name,
-      tag: input.tag || null,
-      accountWhitelist: input.accountWhitelist?.length ? input.accountWhitelist : null,
-    })
-    .onConflictDoNothing({ target: conversations.id });
-  const conversation = await getConversation(input.id);
-  if (!conversation) throw new Error("Conversation could not be ensured");
-  return conversation;
+  expectedBindingId: string;
+}): Promise<Conversation | null> {
+  if (config.standalone || config.demo) return null;
+  return insertConversationForWorkspace(input);
 }
 
-async function insertConversationForWorkspace(input: {
-  id: string;
-  userId: string;
-  workspaceId: string;
-  name: string;
-  tag?: string | null;
-  accountWhitelist?: string[] | null;
-}): Promise<Conversation> {
-  const db = getDb();
+async function insertConversationForWorkspace(
+  input: NewConversation & { id: string; expectedBindingId?: string },
+): Promise<Conversation | null> {
   const scope = config.standalone ? await modelScope(input.userId) : undefined;
-  const rows = await db
-    .insert(conversations)
-    .values({
+  if (scope && input.workspaceId !== scope.workspaceId) return null;
+  if (config.demo) {
+    const owner = await getOwnerWorkspace(input.userId);
+    if (owner?.storage_kind !== "ephemeral" || owner.id !== input.workspaceId) return null;
+  }
+  return getDb().transaction(async tx => {
+    const hosted = !scope && !config.demo ? await currentHostedLedger(input, tx) : null;
+    if (!scope && !config.demo && !hosted) return null;
+    if (input.expectedBindingId !== undefined && input.expectedBindingId !== hosted?.bindingId) return null;
+    const [inserted] = await tx.insert(conversations).values({
       id: input.id,
       userId: input.userId,
       workspaceId: input.workspaceId,
       standaloneBindingId: scope?.bindingId,
+      hostedBindingId: hosted?.bindingId,
       name: scope ? "Untitled conversation" : input.name,
       tag: scope ? null : input.tag || null,
       accountWhitelist: !scope && input.accountWhitelist?.length ? input.accountWhitelist : null,
-    })
-    .returning();
-  return rowToConversation(rows[0]);
-}
-
-export async function findConversationByMessageSourceForWorkspace(
-  workspaceId: string,
-  source: string,
-): Promise<Conversation | null> {
-  const rows = await getDb()
-    .select({ conversation: conversations })
-    .from(conversations)
-    .innerJoin(conversationMessages, eq(conversationMessages.conversationId, conversations.id))
-    .where(and(
-      eq(conversations.workspaceId, workspaceId),
-      eq(conversationMessages.source, source),
-    ))
-    .orderBy(desc(conversationMessages.createdAt))
-    .limit(1);
-  return rows[0] ? rowToConversation(rows[0].conversation) : null;
+    }).onConflictDoNothing({ target: conversations.id }).returning();
+    if (inserted) return rowToConversation(inserted);
+    if (!input.expectedBindingId) return null;
+    const [existing] = await tx.select().from(conversations).where(and(
+      eq(conversations.id, input.id),
+      eq(conversations.workspaceId, input.workspaceId),
+      eq(conversations.userId, input.userId),
+      eq(conversations.hostedBindingId, input.expectedBindingId),
+    ));
+    return existing ? rowToConversation(existing) : null;
+  });
 }
 
 export async function updateConversationNameIfCurrent(
@@ -148,27 +140,52 @@ export async function updateConversationNameIfCurrent(
 }
 
 export async function getConversation(id: string): Promise<Conversation | null> {
-  const db = getDb();
-  const row = await db.query.conversations.findFirst({
-    where: eq(conversations.id, id),
-  });
-  if (config.standalone && row) {
-    const scope = await modelScope(row.userId);
-    if (row.workspaceId !== scope.workspaceId || row.standaloneBindingId !== scope.bindingId) return null;
-  }
-  return row ? rowToConversation(row) : null;
+  const row = await getDb().query.conversations.findFirst({ where: eq(conversations.id, id) });
+  if (!row?.workspaceId) return null;
+  const scope = await conversationScope(row.userId);
+  if (!scope || scope.workspaceId !== row.workspaceId || scope.standaloneBindingId !== row.standaloneBindingId
+    || scope.hostedBindingId !== row.hostedBindingId) return null;
+  return rowToConversation(row);
 }
 
-export async function listConversations(userId: string): Promise<Conversation[]> {
-  const db = getDb();
-  const scope = config.standalone ? await modelScope(userId) : undefined;
-  const rows = await db
-    .select()
-    .from(conversations)
-    .where(and(eq(conversations.userId, userId), scope && eq(conversations.workspaceId, scope.workspaceId),
-      scope && eq(conversations.standaloneBindingId, scope.bindingId)))
-    .orderBy(desc(conversations.createdAt));
+async function conversationScope(userId: string) {
+  if (config.standalone) {
+    const scope = await modelScope(userId);
+    return { workspaceId: scope.workspaceId, standaloneBindingId: scope.bindingId, hostedBindingId: null };
+  }
+  if (config.demo) {
+    const owner = await getOwnerWorkspace(userId);
+    return owner?.storage_kind === "ephemeral"
+      ? { workspaceId: owner.id, standaloneBindingId: null, hostedBindingId: null } : null;
+  }
+  const hosted = await currentHostedLedger({ userId });
+  return hosted && { workspaceId: hosted.workspaceId, standaloneBindingId: null, hostedBindingId: hosted.bindingId };
+}
+
+type ConversationBinding = { workspaceId: string; hostedBindingId: string | null; standaloneBindingId: string | null };
+
+async function visibleConversations(userId: string, selected?: ConversationBinding) {
+  const scope = selected ?? await conversationScope(userId);
+  return scope && and(
+    eq(conversations.userId, userId),
+    eq(conversations.workspaceId, scope.workspaceId),
+    scope.standaloneBindingId ? eq(conversations.standaloneBindingId, scope.standaloneBindingId)
+      : isNull(conversations.standaloneBindingId),
+    scope.hostedBindingId ? eq(conversations.hostedBindingId, scope.hostedBindingId)
+      : isNull(conversations.hostedBindingId),
+  );
+}
+
+export async function listConversations(userId: string, selected?: ConversationBinding): Promise<Conversation[]> {
+  const where = await visibleConversations(userId, selected);
+  if (!where) return [];
+  const rows = await getDb().select().from(conversations).where(where).orderBy(desc(conversations.createdAt));
   return rows.map(rowToConversation);
+}
+
+export async function hasVisibleConversation(userId: string): Promise<boolean> {
+  const where = await visibleConversations(userId);
+  return Boolean(where && (await getDb().select({ id: conversations.id }).from(conversations).where(where).limit(1)).length);
 }
 
 export async function touchConversation(id: string): Promise<void> {

@@ -4,7 +4,9 @@ import { browserCsrfToken, browserMutationError } from "../lib/mcp-browser.js";
 import { config } from "../config.js";
 import { requireAuth } from "../middleware/auth.js";
 import { getOrCreateRequestId, logOperationalEvent, requestLogContext } from "../lib/logging.js";
-import { createMcpProposalLifecycleService, McpProposalError, ProposalLifecycleService } from "../services/mcp-proposals.js";
+import {
+  createMcpProposalLifecycleService, McpProposalError, ProposalLifecycleService, receiptReviewRevision,
+} from "../services/mcp-proposals.js";
 
 interface ProposalParams { id: string }
 const approvalBody = z.strictObject({ idempotency_key: z.string().optional() });
@@ -32,12 +34,16 @@ export default async function mcpProposalRoutes(app: FastifyInstance, options: M
     try {
       const proposal = await lifecycle.get(request.user!.id, request.params.id, undefined,
         { requestId, sessionId: request.session!.id });
+      if (proposal.status !== "active") {
+        // A status lookup may have waited for publication or revocation.
+        proposal.review_revision = await receiptReviewRevision(request.user!.id, request.session!.id, proposal.id).catch(() => null);
+      }
       if (!config.standalone && proposal.action_type !== "guide_change" && proposal.status === "active") {
         void lifecycle.warmReview(request.user!.id, request.params.id).catch(() => {
           logOperationalEvent(request.log, "warn", "mcp.proposal.review_preparation.failed", { request_id: requestId, reason: "preparation_unavailable" });
         });
       }
-      return { status: "ok", proposal, csrf_token: csrfToken, request_id: requestId };
+      return { status: "ok", proposal, csrf_token: csrfToken, request_id: requestId, now: new Date().toISOString() };
     } catch (error) {
       return sendProposalError(request, reply, requestId, error);
     }
@@ -68,8 +74,10 @@ export default async function mcpProposalRoutes(app: FastifyInstance, options: M
         operation_id: result.operation.id,
         operation_status: result.operation.status,
       });
+      // A failure to retain the preview must never hide a successful receipt.
+      const review_revision = await receiptReviewRevision(request.user!.id, request.session!.id, request.params.id).catch(() => null);
       reply.code(result.operation.status === "succeeded" ? 200 : 202);
-      return { status: "ok", proposal: result.proposal, operation: result.operation, request_id: requestId };
+      return { status: "ok", proposal: { ...result.proposal, review_revision }, operation: result.operation, request_id: requestId };
     } catch (error) {
       return sendProposalError(request, reply, requestId, error);
     }
@@ -103,7 +111,9 @@ export default async function mcpProposalRoutes(app: FastifyInstance, options: M
         throw new McpProposalError("INVALID_PROPOSAL", "Rejection accepts no arguments", 400);
       }
       const proposal = await lifecycle.reject(request.user!.id, request.params.id);
-      return { status: "ok", proposal, request_id: requestId };
+      // Re-evaluate the same grant as a receipt lookup. Never return the dismissed payload.
+      const review_revision = await receiptReviewRevision(request.user!.id, request.session!.id, proposal.id).catch(() => null);
+      return { status: "ok", proposal: { ...proposal, review_revision }, request_id: requestId };
     } catch (error) {
       return sendProposalError(request, reply, requestId, error);
     }

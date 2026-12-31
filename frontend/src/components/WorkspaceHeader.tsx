@@ -1,11 +1,15 @@
-import { ChevronRight, Menu, PanelRightClose, PanelRightOpen, SquarePen } from 'lucide-react'
+import { ChevronRight, ClipboardCheck, Menu, PanelRightClose, PanelRightOpen } from 'lucide-react'
 import type { Ref } from 'react'
+import type { ContextPanel } from './ContextPanel'
 import { t } from '../i18n'
 import { workspacePages } from './Sidebar'
+import type { ApprovalIndicator } from '../hooks/useApprovalSummary'
+import { ApprovalBadge, approvalLabel } from './ApprovalIndicator'
 
 export interface WorkspaceHeaderProps {
   page: keyof typeof workspacePages | 'playground'
-  showBetaBadge?: boolean
+  contextPanel?: ContextPanel
+  approvals?: ApprovalIndicator
   conversationTitle?: string
   conversationTag?: string | null
   showContextInspector?: boolean
@@ -14,15 +18,15 @@ export interface WorkspaceHeaderProps {
 }
 
 interface Props extends WorkspaceHeaderProps {
-  onNew?: () => void
+  onNavigate?: (path: '/approvals') => void
   onOpenMenu?: () => void
   menuOpen: boolean
   menuRef: Ref<HTMLButtonElement>
 }
 
 export function WorkspaceHeader({
-  page, showBetaBadge, conversationTitle, conversationTag, showContextInspector,
-  infoPanePinned, onInfoPanePinnedChange, onNew, onOpenMenu, menuOpen, menuRef,
+  page, contextPanel, approvals, onNavigate, conversationTitle, conversationTag, showContextInspector,
+  infoPanePinned, onInfoPanePinnedChange, onOpenMenu, menuOpen, menuRef,
 }: Props) {
   const section = page === 'playground' ? t('nav.conversations') : t(workspacePages[page].section)
   const title = page === 'playground' ? conversationTitle || t('nav.newConversation') : t(workspacePages[page].label)
@@ -37,15 +41,21 @@ export function WorkspaceHeader({
       <span className="topbar__section">{section}<ChevronRight size={14} aria-hidden="true" /></span>
       <span className="topbar__title" title={title}>{title}</span>
       {page === 'playground' && conversationTag && <span className="topbar__tag">{conversationTag}</span>}
-      {showBetaBadge && <span className="topbar__beta-badge">{t('app.betaBadge')}</span>}
-      {onOpenMenu && onNew && page === 'playground' && (
-        <button className="icon-btn" type="button" onClick={onNew}
-          title={t('nav.newConversation')} aria-label={t('nav.newConversation')}>
-          <SquarePen size={18} />
-        </button>
-      )}
-      {page === 'playground' && showContextInspector && infoPanePinned !== undefined && onInfoPanePinnedChange && (
+      {onOpenMenu && page === 'playground' && showContextInspector && contextPanel &&
+        <button ref={contextPanel.trigger} className="icon-btn" type="button" onClick={() => contextPanel.setOpen(true)}
+          title={t('conversation.openSummary')} aria-label={t('conversation.openSummary')}
+          aria-haspopup="dialog" aria-expanded={contextPanel.open}>
+          <PanelRightOpen size={18} aria-hidden="true" />
+        </button>}
+      {onOpenMenu && onNavigate && approvals && page !== 'approvals' &&
+        <button className="icon-btn topbar__approvals" type="button" onClick={() => onNavigate('/approvals')}
+          title={approvalLabel(approvals)} aria-label={approvalLabel(approvals)}>
+          <ClipboardCheck size={18} aria-hidden="true" />
+          <ApprovalBadge {...approvals} />
+        </button>}
+      {!onOpenMenu && page === 'playground' && showContextInspector && infoPanePinned !== undefined && onInfoPanePinnedChange && (
         <button
+          ref={contextPanel?.trigger}
           className="icon-btn topbar__panel-pin"
           type="button"
           onClick={() => onInfoPanePinnedChange(!infoPanePinned)}

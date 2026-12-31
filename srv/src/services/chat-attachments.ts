@@ -66,11 +66,12 @@ export async function discardChatAttachments(
   }));
 }
 
-/** Read only generated uploads under uploadDir, then remove the SaaS-side copies. */
+/** Invalid uploads are consumed immediately. Chat can defer removal of valid
+ * uploads until the final selection check has accepted the message. */
 export async function readChatAttachments(
   filePaths: string[],
   uploadDir: string,
-  options: { textOnly?: boolean } = {},
+  options: { textOnly?: boolean; deferConsumption?: boolean } = {},
 ): Promise<AgentUploadedFile[]> {
   if (filePaths.length === 0) return [];
 
@@ -82,6 +83,7 @@ export async function readChatAttachments(
   }
 
   const resolvedPaths: string[] = [];
+  let validated = false;
   try {
     for (const filePath of filePaths) {
       let resolved: string;
@@ -120,16 +122,20 @@ export async function readChatAttachments(
       throw new ChatAttachmentError("FILE_TOO_LARGE");
     }
 
-    return await Promise.all(resolvedPaths.map(async (path) => {
+    const files = await Promise.all(resolvedPaths.map(async (path) => {
       const content = await readFile(path);
       if (content.length > MAX_ATTACHMENT_BYTES) throw new ChatAttachmentError("FILE_TOO_LARGE");
       validateAttachmentContent(path, content);
       return { filename: basename(path), content_base64: content.toString("base64") };
     }));
+    validated = true;
+    return files;
   } catch (error) {
     if (error instanceof ChatAttachmentError) throw error;
     throw new ChatAttachmentError("INVALID_PATH");
   } finally {
-    await Promise.all(resolvedPaths.map((path) => unlink(path).catch(() => undefined)));
+    if (!validated || !options.deferConsumption) {
+      await Promise.all(resolvedPaths.map((path) => unlink(path).catch(() => undefined)));
+    }
   }
 }

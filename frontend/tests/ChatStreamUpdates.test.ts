@@ -27,13 +27,19 @@ describe('streamed timeline updates', () => {
         { id: 'older', state: 'discarded' }, ...actions,
       ],
     })!
-    const result = approval.updateMessages(messages)
+    const staged = approval.updateMessages(messages)
+    expect(staged[1].pendingAction).toBeUndefined()
+    expect(staged[1].requireUserInput).toBe(false)
+    expect(approval.stopStreaming).toBe(false)
+    const result = update({
+      type: 'run_status', run: { id: 'run', status: 'succeeded', client_request_id: 'current' } as AgentRunSummary,
+      pending_actions: actions,
+    })!.updateMessages(staged)
     expect(result[0]).toBe(pending[0])
     expect(result[1]).toMatchObject({
       content: 'Hello world', pendingAction: actions[0], pendingActions: actions,
       requireUserInput: true, isStreaming: false, processing: { state: 'waiting_for_review' },
     })
-    expect(approval.stopStreaming).toBe(true)
     expect(pending[1].content).toBe('')
   })
 
@@ -51,8 +57,25 @@ describe('streamed timeline updates', () => {
     const messages = activity.updateMessages(activity.updateMessages(pending))
     expect(messages[1].trace?.activities).toHaveLength(1)
     const review = update({ type: 'processing_state', processing_state: 'waiting_for_review' })!
-    expect(review.stopStreaming).toBe(true)
-    expect(review.updateMessages(messages)[1]).toMatchObject({ requireUserInput: true, isStreaming: false })
+    expect(review.stopStreaming).toBe(false)
+    expect(review.updateMessages(messages)[1]).toMatchObject({ requireUserInput: false, isStreaming: true })
+  })
+
+  it('requires an exact terminal group and ignores other workflows on the same ledger', () => {
+    const first = { id: 'one', workflow_id: 'a', payload_digest: 'one-v1' }
+    const second = { id: 'two', workflow_id: 'a', payload_digest: 'two-v1' }
+    const unrelated = { id: 'third', workflow_id: 'b' }
+    const run = { id: 'run', workflow_id: 'a', status: 'succeeded', client_request_id: 'current' } as AgentRunSummary
+    const staged = update({ type: 'approval_required', pending_actions: [first, second] })!.updateMessages(pending)
+    for (const pending_actions of [undefined, [], [first], [first, unrelated], [first, second, { ...second, id: 'extra' }],
+      [first, { ...second, payload_digest: 'changed' }]]) {
+      const current = update({ type: 'run_status', run, pending_actions })!.updateMessages(staged)
+      expect(current[1].pendingAction).toBeUndefined()
+      expect(current[1].requireUserInput).toBeFalsy()
+    }
+    const ready = update({ type: 'run_status', run, pending_actions: [unrelated, second, first] })!.updateMessages(staged)
+    expect(ready[1].pendingActions).toEqual([first, second])
+    expect(ready[1].requireUserInput).toBe(true)
   })
 
   it('only stops a multi-run stream when the current run ends or all runs are terminal', () => {

@@ -61,9 +61,9 @@ export function chatStreamUpdate(
     const terminal = isTerminalProcessingState(processing)
     return updateAgent((message) => ({
       ...message,
-      processing,
+      processing: processing.state === 'waiting_for_review' ? { state: 'working' } : processing,
       isStreaming: !terminal,
-      requireUserInput: processing.state === 'waiting_for_review' || message.requireUserInput,
+      requireUserInput: false,
     }), terminal)
   }
 
@@ -76,19 +76,33 @@ export function chatStreamUpdate(
     return {
       updateMessages: (messages) => {
         const traced = attachRunsToMessages(messages, runs)
-        if (!isRunTerminal(currentRun) || !chunk.pending_actions) return traced
-        const live = new Set(findActivePendingActions(chunk.pending_actions).map((action) => action.id))
+        if (!currentRun || !isRunTerminal(currentRun)) return traced
+        const live = findActivePendingActions(chunk.pending_actions, chunk.now)
         return updateChatMessage(traced, agentMessageId, (message) => {
-          const shown = message.pendingActions ?? (message.pendingAction ? [message.pendingAction] : [])
-          if (!shown.length || shown.every((action) => live.has(action.id))) return message
-          // A concurrent resolution invalidates the whole optimistic group.
-          // Only authenticated history may restore a different set of cards.
+          const expected = message.reviewCandidates
+          if (!expected?.length) return message
+          // run_status covers every workflow in the conversation. Only the
+          // complete, authorized group from this successful run can open.
+          const workflow = expected[0].workflow_id
+          const group = live.filter(action => workflow
+            ? action.workflow_id === workflow : expected.some(item => item.id === action.id))
+          const byId = new Map(group.map(action => [action.id, action]))
+          const eligible = currentRun.status === 'succeeded' && group.length === expected.length
+            && (!currentRun.workflow_id || currentRun.workflow_id === workflow)
+            && byId.size === group.length && new Set(expected.map(item => item.id)).size === expected.length
+            && expected.every(item => {
+              const action = byId.get(item.id)
+              return action && item.workflow_id === action.workflow_id && item.payload_digest === action.payload_digest
+            })
+          const actions = eligible ? expected.map(item => byId.get(item.id)!) : []
           return {
             ...message,
-            pendingAction: undefined,
-            pendingActions: undefined,
-            requireUserInput: false,
-            processing: message.processing?.state === 'waiting_for_review' ? undefined : message.processing,
+            reviewCandidates: undefined,
+            pendingAction: actions[0],
+            pendingActions: eligible ? actions : undefined,
+            requireUserInput: eligible,
+            isStreaming: false,
+            processing: eligible ? { state: 'waiting_for_review', ledgerMutationState: 'waiting_for_review' } : undefined,
           }
         })
       },
@@ -101,24 +115,22 @@ export function chatStreamUpdate(
     && (chunk.pending_action || chunk.pending_actions?.length)
   ) {
     const content = pendingActionChunkContent(chunk)
-    const activeActions = findActivePendingActions(chunk.pending_actions ?? (chunk.pending_action ? [chunk.pending_action] : []))
+    const candidates = findActivePendingActions(chunk.pending_actions ?? (chunk.pending_action ? [chunk.pending_action] : []), chunk.now)
     return updateAgent((message) => ({
       ...message,
       content: message.content || content,
-      pendingAction: activeActions[0] ?? chunk.pending_action,
-      pendingActions: activeActions.length > 0 ? activeActions : undefined,
-      requireUserInput: true,
-      processing: { state: 'waiting_for_review', ledgerMutationState: 'waiting_for_review' },
-      isStreaming: false,
-    }), true)
+      reviewCandidates: candidates.map(({ id, workflow_id, payload_digest }) => ({ id, workflow_id, payload_digest })),
+      requireUserInput: false,
+      isStreaming: true,
+    }))
   }
 
-  const terminal = chunk.is_task_complete || chunk.require_user_input
+  const terminal = chunk.is_task_complete && !chunk.require_user_input
   const hasContentDelta = isContentDelta(chunk)
   return updateAgent((message) => ({
     ...message,
     content: hasContentDelta ? message.content + chunk.content : chunk.content || message.content,
-    requireUserInput: chunk.require_user_input,
+    requireUserInput: false,
     isStreaming: message.isStreaming && !terminal,
   }), terminal)
 }

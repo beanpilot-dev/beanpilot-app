@@ -36,12 +36,17 @@ const healthChecks = new Map<string, Promise<GitHubHealthResult>>();
 export async function recheckWorkspaceGitHubHealth(input: {
   workspaceId: string;
   userId: string;
+  expectedSelection?: { installation: string; repository: string | null };
   logContext?: GitHubLogContext;
 }): Promise<GitHubHealthResult> {
   const revision = await getWorkspaceHealthRevision(input.workspaceId);
   if (!revision) return { status: "unavailable", reasonCode: "selected_repository_unavailable" };
   const linked = await getSelectedRepositoryForWorkspace(input.workspaceId);
   if (!linked) return { status: "unavailable", reasonCode: "selected_repository_unavailable" };
+  if (input.expectedSelection && (linked.installation.id !== input.expectedSelection.installation
+    || linked.repository.id !== input.expectedSelection.repository)) {
+    return { status: "unavailable", reasonCode: "github_authorization_changed" };
+  }
   const key = `${input.workspaceId}:${revision}`;
   const existing = healthChecks.get(key);
   if (existing) return existing;
@@ -51,23 +56,31 @@ export async function recheckWorkspaceGitHubHealth(input: {
   const result = await checkInstallationHealth({
     installationId: linked.installation.installation_id,
     repositoryId: linked.repository.repo_id,
+    githubAccountId: linked.installation.github_account_id,
+    githubUserId: linked.installation.authorized_github_user_id,
+    userId: input.userId, fullName: linked.repository.full_name, branch: linked.repository.default_branch,
     logContext: input.logContext,
   });
   const committed = await commitWorkspaceHealth({
     workspaceId: input.workspaceId, revision, status: result.status, reason: result.reasonCode,
+    permissions: result.permissions, userPermission: result.userPermission,
   });
   if (!committed) return { status: "unavailable", reasonCode: "github_authorization_changed" };
-  const recovered = committed.recovered;
-
-  await recordGitHubHealthActivity({
-    result,
-    recovered,
-    userId: input.userId,
-    workspaceId: input.workspaceId,
-    installationRowId: linked.installation.id,
-    requestId: input.logContext?.requestId,
-    logger: input.logContext?.logger,
-  });
+  // The committed revision proves this was the previous observation. A
+  // successful probe updates freshness without displacing real activity.
+  const previous = linked.installation.last_check_status;
+  const recovered = committed.recovered || (result.status === "healthy" && previous === "unavailable");
+  if (recovered || (result.status !== "healthy" && result.status !== previous)) {
+    await recordGitHubHealthActivity({
+      result,
+      recovered,
+      userId: input.userId,
+      workspaceId: input.workspaceId,
+      installationRowId: linked.installation.id,
+      requestId: input.logContext?.requestId,
+      logger: input.logContext?.logger,
+    });
+  }
 
   if (input.logContext?.logger) {
     logOperationalEvent(input.logContext.logger, result.status === "unavailable" ? "warn" : "info", "github.health.rechecked", {

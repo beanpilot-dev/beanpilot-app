@@ -10,7 +10,7 @@ interface Props extends WorkspaceHeaderProps, SidebarProps {
   onSidebarPinnedChange: (pinned: boolean) => void
 }
 
-function useScreen(query: string) {
+export function useScreen(query: string) {
   const [matches, setMatches] = useState(() => typeof window !== 'undefined' && !!window.matchMedia?.(query).matches)
   useEffect(() => {
     const media = window.matchMedia(query)
@@ -54,8 +54,7 @@ export function WorkspaceShell({ children, sidebarPinned, onSidebarPinnedChange,
       ) : sidebar}
       <div className="app__stage">
         <WorkspaceHeader {...props} menuRef={trigger} menuOpen={drawer}
-          onOpenMenu={mobile ? () => setDrawer(true) : undefined}
-          onNew={props.canCreate ? props.onNew : undefined} />
+          onOpenMenu={mobile ? () => setDrawer(true) : undefined} />
         <div className="app__body">{children}</div>
       </div>
     </div>

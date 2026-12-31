@@ -69,6 +69,23 @@ const credentials = z.strictObject({
   password: z.string().min(8).max(128),
 });
 
+async function matchesOwner(db: Database, userId: string, { email, password }: z.infer<typeof credentials>) {
+  const [account] = await db.select({ hash: accounts.password }).from(accounts)
+    .innerJoin(users, eq(users.id, accounts.userId))
+    .where(and(eq(users.id, userId), eq(users.email, email), eq(accounts.providerId, "credential"),
+      eq(accounts.accountId, userId)));
+  return Boolean(account?.hash && await verifyPassword({ hash: account.hash, password }));
+}
+
+export async function authenticateStandaloneOwner(input: unknown) {
+  requireStandaloneConfig();
+  const parsed = credentials.safeParse(input);
+  if (!parsed.success) return null;
+  await verifyDeploymentDatabase();
+  const owner = await getStandaloneOwner();
+  return owner && await matchesOwner(getDb(), owner.userId, parsed.data) ? owner : null;
+}
+
 export async function configureStandaloneOwner(command: "init" | "rebind", input: unknown) {
   requireStandaloneConfig();
   const parsed = credentials.safeParse(input);
@@ -82,11 +99,7 @@ export async function configureStandaloneOwner(command: "init" | "rebind", input
     const owner = await getStandaloneOwner({ db: tx });
     if (owner) {
       if (command !== "rebind") return { ok: false, code: "owner_already_initialized" };
-      const [account] = await tx.select({ hash: accounts.password }).from(accounts)
-        .innerJoin(users, eq(users.id, accounts.userId))
-        .where(and(eq(users.id, owner.userId), eq(users.email, email), eq(accounts.providerId, "credential"),
-          eq(accounts.accountId, owner.userId)));
-      if (!account?.hash || !await verifyPassword({ hash: account.hash, password })) {
+      if (!await matchesOwner(tx, owner.userId, parsed.data)) {
         return { ok: false, code: "invalid_credentials" };
       }
     } else if (command !== "init") {
@@ -111,6 +124,10 @@ export async function configureStandaloneOwner(command: "init" | "rebind", input
         await tx.execute(sql`DELETE FROM model_selections WHERE workspace_id=${owner.workspace.id}`);
         // A later A→B→A rebind must not resurrect old conversations.
         await tx.execute(sql`UPDATE conversations SET standalone_binding_id=NULL WHERE workspace_id=${owner.workspace.id}`);
+        await tx.execute(sql`DELETE FROM agent_run_tool_details d USING agent_runs r, conversations c
+          WHERE d.run_id=r.id AND r.conversation_id=c.id AND c.workspace_id=${owner.workspace.id}`);
+        await tx.execute(sql`DELETE FROM agent_run_activities a USING agent_runs r, conversations c
+          WHERE a.category='tool' AND a.run_id=r.id AND r.conversation_id=c.id AND c.workspace_id=${owner.workspace.id}`);
         const retired = await tx.delete(mcpConnections).where(and(
           eq(mcpConnections.workspaceId, owner.workspace.id), isNotNull(mcpConnections.standaloneSourceId),
         )).returning({ id: mcpConnections.id });

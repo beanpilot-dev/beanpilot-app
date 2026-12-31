@@ -3,6 +3,9 @@
 !package-lock.json
 !tsconfig.json
 !src/**/*.ts
+!src/services/ledger-tools.json
+!src/services/model-catalog.snapshot.json
+!src/services/model-providers.json
 !src/email-templates/*.html
 !drizzle/*.sql
 !drizzle/meta/*.json

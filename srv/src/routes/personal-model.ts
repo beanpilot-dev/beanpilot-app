@@ -8,14 +8,11 @@ import { rateLimit } from "../middleware/rate-limit.js";
 import { modelRuntimeReady, modelScope } from "../services/model-policy.js";
 import { revokeGrants } from "../services/personal-relay.js";
 import {
-  modelStatus, ModelError, retirePersonal, savePersonal, verifyPersonal,
+  modelStatus, ModelError, personalCredential, retirePersonal, savePersonal, verifyPersonal,
 } from "../services/personal-vault.js";
 
-const verify = z.strictObject({
-  provider: z.string().min(1).max(64), model: z.string().min(1).max(128),
-  key: z.string().min(1).max(1024).regex(/^[!-~]+$/),
-});
-const save = verify.extend({
+const verify = personalCredential.extend({ recipient_id: z.string().regex(/^[A-Za-z0-9_-]{43}$/).optional() });
+const save = personalCredential.extend({
   proof: z.string().regex(/^[A-Za-z0-9_-]{43}$/), version: z.uuid().nullable(),
 });
 const remove = z.strictObject({ version: z.uuid() });
@@ -53,14 +50,15 @@ export default async function personalModelRoutes(app: FastifyInstance): Promise
           await retirePersonal(scope, parsed.data.version, "remove");
           revokeGrants(scope, parsed.data.version);
         } else {
-          if (!await modelRuntimeReady()) throw new ModelError("model_unavailable");
           if (action === "verify") {
             const parsed = verify.safeParse(request.body);
             if (!parsed.success) throw new ModelError("model_invalid");
+            if (!await modelRuntimeReady(parsed.data)) throw new ModelError("model_unavailable");
             return await verifyPersonal(scope, request.session!.id, parsed.data, requestId, request.signal);
           }
           const parsed = save.safeParse(request.body);
           if (!parsed.success) throw new ModelError("model_invalid");
+          if (!await modelRuntimeReady(parsed.data)) throw new ModelError("model_unavailable");
           await savePersonal(scope, request.session!.id, parsed.data);
           if (parsed.data.version) revokeGrants(scope, parsed.data.version);
         }

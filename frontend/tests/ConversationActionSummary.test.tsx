@@ -35,6 +35,37 @@ function message(pendingAction: PendingActionSummary): { blocks: ConversationBlo
 }
 
 describe('conversation workflow summary', () => {
+  it.each([
+    ['unknown', 'Could not verify the decision'],
+    ['reconciliation_required', 'The result needs to be verified'],
+  ] as const)('prioritizes %s over empty or already committed history without any active review', (state, label) => {
+    const publications = [{ workflow_id: 'workflow-current', state }]
+    for (const messages of [[], [message(action('prior', 'applied', 'open_account'))]]) {
+      const markup = renderToStaticMarkup(
+        <InfoPane conversation={conversation} messages={messages} publications={publications} />,
+      )
+      expect(markup).toContain(label)
+      expect(markup).toContain('data-review-target="workflow-current"')
+      expect(markup).toContain('View details #current')
+      expect(markup).not.toContain('No active ledger change')
+      expect(markup).not.toContain('1 change committed in this conversation.')
+      expect(markup).not.toContain('>Review</button>')
+    }
+  })
+
+  it('keeps verification ahead of ongoing publications while preserving a separate active review', () => {
+    const markup = renderToStaticMarkup(
+      <InfoPane conversation={conversation} isStreaming reviewIds={['active-1234567']} publications={[
+        { workflow_id: 'publishing-1234567', state: 'publishing' },
+        { workflow_id: 'unknown-1234567', state: 'unknown' },
+      ]} />,
+    )
+    expect(markup).toContain('View details #unknown-1234567')
+    expect(markup).toContain('View details #publishing-1234567')
+    expect(markup.indexOf('Could not verify the decision')).toBeLessThan(markup.indexOf('>Publishing<'))
+    expect(markup).toContain('>Review</button>')
+  })
+
   it('summarizes resolved account opens independently of tag-scoped spending', () => {
     const messages = [message(action('open-1', 'applied', 'open_account'))]
     const summary = summarizeConversationActions(messages)

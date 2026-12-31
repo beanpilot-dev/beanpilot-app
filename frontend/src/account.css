@@ -1,0 +1,42 @@
+/* Keep hosted account actions separate from the two-column sign-in page. */
+.setup-main.account-action {
+  max-width: 424px;
+  margin: 9vh auto auto;
+  flex: 0 0 auto;
+}
+.account-action h1 { margin-bottom: 22px; }
+.account-action .login-page__form {
+  margin-top: 0;
+  gap: var(--space-5);
+}
+.account-action .login-page__field { gap: 9px; }
+.account-action .login-page__field label { font-size: var(--ledger-label); font-weight: 580; }
+.account-action .login-page__input {
+  height: 47px;
+  border-color: #cfd7e3;
+  padding-left: 14px;
+}
+.account-action .login-page__input:focus-visible { border-color: var(--color-brand); }
+.account-action .login-page__input:read-only { background: var(--color-surface-container-low); }
+.account-action .login-page__input::placeholder, .account-action .login-page__hint { color: var(--color-text-muted); }
+.account-action .login-page__submit {
+  margin-top: 0;
+  min-height: var(--control-height);
+  font-size: 14px;
+  font-weight: 580;
+}
+.account-action__links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-top: var(--space-5);
+}
+@media (max-width: 600px) {
+  .setup-main.account-action { margin-top: 5vh; }
+  .account-action h1 { margin-bottom: 19px; }
+  .account-action .login-page__field { gap: 6px; }
+  .account-action .login-page__input { height: 43px; }
+  .account-action .login-page__reveal { top: 2px; right: 2px; }
+}

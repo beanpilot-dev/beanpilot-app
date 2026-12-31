@@ -1,39 +1,55 @@
-import { CircleAlert, CircleCheck, GitBranch, RefreshCw } from 'lucide-react'
+import { Check, CircleAlert, CircleCheck, Copy, GitBranch } from 'lucide-react'
+import { useState } from 'react'
 import type { StandaloneWorkspace } from '../api/contracts/app'
 import { t } from '../i18n'
-import { AccountLayout } from './AccountLayout'
+import { Brand } from './Brand'
 import './OwnerSetup.css'
 
 export function OwnerInitialization() {
+  const [copied, setCopied] = useState<boolean>()
+  const command = 'npm run owner:init'
+  async function copyCommand() {
+    try {
+      await navigator.clipboard.writeText(command)
+      setCopied(true)
+    } catch { setCopied(false) }
+  }
   return (
-    <AccountLayout standalone title={t('owner.init')} description={t('owner.initHelp')}>
-      <code className="owner-command">npm run owner:init</code>
-      <button className="setup-button setup-button--filled" onClick={() => window.location.reload()}>{t('owner.refresh')}</button>
-    </AccountLayout>
+    <div className="setup-shell ledger-access">
+      <header className="setup-topbar"><Brand /></header>
+      <main className="setup-main owner-initialization">
+        <h1>{t('owner.init')}</h1>
+        <p>{t('owner.initHelp')}</p>
+        <div className="owner-command">
+          <code>{command}</code>
+          <button type="button" className="icon-btn" onClick={() => void copyCommand()}
+            aria-label={t('mcpSetup.copy')} title={t('mcpSetup.copy')}>
+            {copied ? <Check size={17} aria-hidden="true"/> : <Copy size={17} aria-hidden="true"/>}
+          </button>
+        </div>
+        {copied !== undefined && <span role="status" className={copied ? 'visually-hidden' : 'access-error'}>
+          {copied ? t('mcpSetup.copied') : t('owner.copyFailed')}
+        </span>}
+        <div className="setup-actions">
+          <button className="workspace-button workspace-button--primary" onClick={() => window.location.reload()}>{t('owner.refresh')}</button>
+        </div>
+      </main>
+    </div>
   )
 }
 
 type Check = StandaloneWorkspace | { status: 'failed' | 'denied' }
 
-export function OwnerBinding({ check, checking, onRecheck }: {
+export function OwnerBinding({ check, checking }: {
   check: Check | null
   checking: boolean
-  onRecheck: () => void
 }) {
   return (
-    <section className="workspace-overview__section" aria-labelledby="owner-title">
-      <div className="workspace-overview__section-heading">
-        <h2 id="owner-title">{t('owner.ledger')}</h2>
-      </div>
-      <article className="workspace-github" aria-live="polite" aria-busy={checking}>
-        {!checking && check ? <LedgerStatus check={check} /> : <p role="status">{t('owner.checking')}</p>}
-        <div className="workspace-github__actions">
-          <button className="workspace-button" type="button" disabled={checking || check?.status === 'denied'} onClick={onRecheck}>
-            <RefreshCw size={15} aria-hidden="true" />{t('owner.recheck')}
-          </button>
-        </div>
-      </article>
-    </section>
+    <article className="workspace-github owner-binding" aria-live="polite" aria-busy={checking}>
+      {checking ? <p role="status">{t('owner.checking')}</p>
+        : !check || check.status === 'ready' ? <p role="alert">{t('access.refreshFailure')}</p>
+        : <LedgerStatus check={check} />}
+    </article>
   )
 }
 
@@ -42,9 +58,9 @@ export function LedgerStatus({ check }: { check: Check }) {
   const Icon = ready ? CircleCheck : CircleAlert
   return (
     <div className="owner-result">
-      <h3 className={ready ? 'owner-result--ready' : 'owner-result--attention'}>
+      <h2 className={ready ? 'owner-result--ready' : 'owner-result--attention'}>
         <Icon aria-hidden="true" size={24} />{t(`owner.${check.status}`)}
-      </h3>
+      </h2>
       <p>{t(`owner.${check.status}Help`)}</p>
       {check.status === 'binding_changed' && <code className="owner-command">npm run owner:rebind</code>}
       {'branch' in check && (

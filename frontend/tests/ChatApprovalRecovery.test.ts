@@ -16,16 +16,15 @@ const messages: StructuredConversationMessage[] = [
 ]
 
 describe('approval recovery before final history', () => {
-  it('links only the running workflow to a temporary review without modifying the old assistant', () => {
+  it('does not open a review while the creating workflow is still running', () => {
     const other = { ...action, id: 'other', workflow_id: 'flow-1' }
     const mapped = mapStructuredMessages('conv', messages, true, [run], [other, action])
     expect(mapped).toHaveLength(3)
     expect(mapped[0].pendingAction).toBeUndefined()
     expect(mapped[0].trace).toBeUndefined()
-    expect(mapped[2]).toMatchObject({
-      content: '', pendingActions: [action], clientRequestId: 'client-2',
-      requireUserInput: true, isStreaming: false, processing: { state: 'waiting_for_review' },
-    })
+    expect(mapped[2]).toMatchObject({ content: '', clientRequestId: 'client-2', isStreaming: true })
+    expect(mapped[2].pendingActions).toBeUndefined()
+    expect(mapped[2].requireUserInput).toBeFalsy()
   })
 
   it('shows progress only when there is no live action for the active workflow', () => {

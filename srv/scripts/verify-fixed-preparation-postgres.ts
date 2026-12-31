@@ -11,6 +11,8 @@ try {
   await admin.query(`CREATE DATABASE "${name}"`);
   const url = new URL(adminUrl); url.pathname = `/${name}`;
   process.env.DATABASE_URL = url.toString();
+  process.env.BETTER_AUTH_URL = process.env.FRONTEND_URL = 'http://localhost:3000';
+  process.env.MCP_PUBLIC_BASE_URL = 'http://localhost:3000/api/mcp';
   process.env.BETTER_AUTH_SECRET = randomBytes(32).toString("hex");
   const { migrateDatabase } = await import("../src/db/migrate.js");
   close = (await import("../src/db/pool.js")).closePool;
@@ -18,7 +20,10 @@ try {
   fixture = new pg.Pool({ connectionString: url.toString() });
   await fixture.query(`INSERT INTO "user" (id,name,email) VALUES ('owner','Fixture','fixed-cost@example.test');
     INSERT INTO workspaces (id,name,integration_status) VALUES ('workspace','Fixture','ready');
-    INSERT INTO github_installations (id,workspace_id,installation_id,status) VALUES ('installation','workspace',42,'active');
+    INSERT INTO workspace_members (id,workspace_id,user_id,role) VALUES ('member','workspace','owner','owner');
+    INSERT INTO github_identities (id,user_id,github_user_id,login) VALUES ('actor','owner',23,'fixture');
+    INSERT INTO github_installations (id,workspace_id,installation_id,status,permissions,authorized_github_user_id,user_permission,last_check_status,last_checked_at)
+      VALUES ('installation','workspace',42,'active','{"contents":"write"}',23,'write','healthy',now());
     INSERT INTO github_repositories (id,installation_id,workspace_id,repo_id,full_name,owner,enabled_status)
       VALUES ('repository','installation','workspace',43,'fixture/repo','fixture','enabled');
     INSERT INTO workspace_ledger_configs (workspace_id,repository_id,setup_status,validation_status,beancount_entry_path,sidecar_main_path,sidecar_write_dir,validated_head_sha,validated_at)
@@ -42,21 +47,29 @@ try {
   const current = await db.getWorkspaceHealthRevision('workspace'); assert.ok(current);
   assert.deepEqual(await db.commitWorkspaceHealth({workspaceId:'workspace',revision:current,status:'healthy',reason:null}),{recovered:false});
   await fixture.query(`INSERT INTO workspaces (id,name,integration_status) VALUES ('workspace-other','Fixture','ready');
-    INSERT INTO github_installations (id,workspace_id,installation_id,status) VALUES ('installation-other','workspace-other',42,'active');
+    INSERT INTO "user" (id,name,email) VALUES ('other','Fixture','fixed-other@example.test');
+    INSERT INTO workspace_members (id,workspace_id,user_id,role) VALUES ('member-other','workspace-other','other','owner');
+    INSERT INTO github_identities (id,user_id,github_user_id,login) VALUES ('actor-other','other',24,'other');
+    INSERT INTO github_installations (id,workspace_id,installation_id,status,permissions,authorized_github_user_id,user_permission,last_check_status,last_checked_at)
+      VALUES ('installation-other','workspace-other',42,'active','{"contents":"write"}',24,'write','healthy',now());
     INSERT INTO github_repositories (id,installation_id,workspace_id,repo_id,full_name,owner,enabled_status)
-      VALUES ('repository-other','installation-other','workspace-other',43,'fixture/repo','fixture','enabled');`);
+      VALUES ('repository-other','installation-other','workspace-other',43,'fixture/repo','fixture','enabled');
+    INSERT INTO workspace_ledger_configs (workspace_id,repository_id,setup_status,validation_status,beancount_entry_path)
+      VALUES ('workspace-other','repository-other','completed','valid','main.beancount');`);
   const tenantRevision = await db.getRepositoryAuthorizationRevision('workspace',42,43);
   assert.ok(tenantRevision);
   assert.ok(await db.getRepositoryAuthorizationRevision('workspace-other',42,43));
   assert.notEqual(tenantRevision,await db.getRepositoryAuthorizationRevision('workspace-other',42,43));
   await fixture.query("UPDATE workspaces SET integration_status='revoked',updated_at=clock_timestamp()");
   assert.equal(await db.getRepositoryAuthorizationRevision('workspace',42,43),null);
+  await fixture.query("UPDATE workspaces SET integration_status='ready' WHERE id='workspace'");
   const connections = await import('../src/db/mcp-connections.js');
   await connections.createMcpConnection({id:'connection',userId:'owner',workspaceId:'workspace',repositoryId:'repository',branch:'main',configRevision:'revision',resource:'https://fixture.example.test/c/connection',label:'Fixture'});
   const {ProposalLifecycleService} = await import('../src/services/mcp-proposals.js');
   let warm = 0, applied = 0;
   const lifecycle = new ProposalLifecycleService({encryptionKey:randomBytes(32),prepareReview:async envelope=>{assert.equal(envelope.branch,'main');warm++;},dispatch:async()=>{applied++;return {outcome:'succeeded',receipt:{status:'published'}};}});
-  const prepared = await lifecycle.prepare({id:'fixture-proposal',ownerUserId:'owner',connectionId:'connection',workspaceId:'workspace',repositoryId:'repository',branch:'main',configRevision:'revision',baseHeadSha:'a'.repeat(40),actionType:'change_set',schemaVersion:'1',canonicalAction:{operations:[]},exactReview:{operations:[]}});
+  const developer = await connections.issueMcpDeveloperToken('connection',['ledger:read','ledger:propose'],new Date(Date.now()+3600000));
+  const prepared = await lifecycle.prepare({issuerId:developer.id,id:'fixture-proposal',ownerUserId:'owner',connectionId:'connection',workspaceId:'workspace',repositoryId:'repository',branch:'main',configRevision:'revision',baseHeadSha:'a'.repeat(40),actionType:'change_set',schemaVersion:'1',canonicalAction:{operations:[]},exactReview:{operations:[]}});
   await lifecycle.get('owner',prepared.proposal.id);
   await lifecycle.warmReview('other',prepared.proposal.id); assert.equal(warm,0);
   await lifecycle.warmReview('owner',prepared.proposal.id); assert.equal(warm,1);assert.equal(applied,0);

@@ -32,6 +32,13 @@ export const apiFetch: typeof fetch = isGuest() ? demoFetch : async (input, init
 
 export const BASE = isGuest() ? '/api' : (import.meta.env.VITE_API_BASE ?? '/api')
 
+// Parallel authenticated reads can race to issue the initial cookie. Use its
+// current value for decisions, falling back only to a server-issued token.
+export function browserCsrf(fallback = '') {
+  return typeof document === 'undefined' ? fallback
+    : document.cookie?.split('; ').find(part => part.startsWith('mcp_csrf='))?.slice(9) || fallback
+}
+
 export class ApiResponseError<T = unknown> extends Error {
   readonly status: number
   readonly data: T | null

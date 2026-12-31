@@ -1,122 +1,154 @@
-import { RefreshCw } from 'lucide-react'
+import { ArrowLeft, BookOpen, ChartNoAxesCombined, ClipboardCheck, Clock, Cloud, Layers, PanelRightClose, RefreshCw, Tag, TriangleAlert } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import type { Conversation, ConversationBlock, ConversationStats } from '../api/contracts/chat'
 import { getConversationStats } from '../api/conversations'
+import { isPublishing, type Publication } from '../hooks/chat-publications'
 import { summarizeConversationActions } from '../lib/conversation-action-summary'
 import { t } from '../i18n'
+import { publicationText, reviewLabel } from './TimelineEntry'
 
 interface Props {
-  conversation: Conversation
-  hasPendingProposal?: boolean
+  conversation: Conversation | null
+  ledgerName?: string
+  recipient?: { model: string; domain: string } | null
+  reviewIds?: string[]
+  publications?: Publication[]
   pendingProposalCount?: number
   isStreaming?: boolean
   messages?: Array<{ blocks?: ConversationBlock[] }>
+  mobile?: boolean
+  onReview?: (workflowId?: string) => void
+  onClose?: () => void
 }
 
-export function InfoPane({ conversation, hasPendingProposal = false, pendingProposalCount = 0, isStreaming = false, messages = [] }: Props) {
+export function InfoPane({
+  conversation, ledgerName, recipient, reviewIds = [], publications = [], pendingProposalCount = 0,
+  isStreaming = false, messages = [], mobile, onClose, onReview,
+}: Props) {
   const [stats, setStats] = useState<ConversationStats | null>(null)
   const [loading, setLoading] = useState(false)
-
+  const [failed, setFailed] = useState(false)
   const generation = useRef(0)
-  const actionSummary = summarizeConversationActions(messages)
+  const actions = summarizeConversationActions(messages)
+  const hasPendingProposal = reviewIds.length > 0
+  // A decision awaiting verification takes precedence over ongoing work
+  // and older receipts. Keep independent active reviews reachable as well.
+  const ordered = [...publications].sort((a, b) => Number(isPublishing(a)) - Number(isPublishing(b)))
+  const workflowIds = [...reviewIds, ...ordered.map(item => item.workflow_id)]
+  const id = conversation?.id
   const fetchStats = async () => {
+    if (!id) return
     const current = ++generation.current
     setLoading(true)
+    setFailed(false)
     try {
-      const next = await getConversationStats(conversation.id)
-      if (current === generation.current) setStats(next)
+      const next = await getConversationStats(id)
+      if (current !== generation.current) return
+      if (next.error || next.conversation?.id !== id) throw new Error()
+      setStats(next)
     } catch {
-      if (current === generation.current) setStats(null)
+      if (current === generation.current) {
+        setStats(null)
+        setFailed(true)
+      }
     } finally {
       if (current === generation.current) setLoading(false)
     }
   }
 
   useEffect(() => {
-    setStats(null)
     void fetchStats()
     return () => { generation.current++ }
-  }, [conversation.id, actionSummary.applied])
+  }, [id, actions.applied])
 
-  const resolvedLabel = actionSummary.latestState === 'failed'
-      ? t('conversation.changeNotCommitted')
-      : actionSummary.latestState === 'discarded'
-        ? t('conversation.changeDiscarded')
-        : actionSummary.latestState === 'superseded'
-          ? t('conversation.changeSuperseded')
-          : actionSummary.latestState === 'expired'
-            ? t('conversation.changeExpired')
-            : actionSummary.latestState === 'applied'
-              ? t('conversation.changesCommitted', { count: actionSummary.applied })
-              : null
+  const resolvedLabel = actions.latestState === 'failed' ? t('conversation.changeNotCommitted')
+    : actions.latestState === 'discarded' ? t('conversation.changeDiscarded')
+      : actions.latestState === 'superseded' ? t('conversation.changeSuperseded')
+        : actions.latestState === 'expired' ? t('conversation.changeExpired')
+          : actions.latestState === 'applied' ? t('conversation.changesCommitted', { count: actions.applied }) : null
+  const state = hasPendingProposal
+    ? pendingProposalCount > 1 ? t('agent.changeSetReady', { count: pendingProposalCount }) : t('approvals.pending')
+    : isStreaming ? t('status.processing') : resolvedLabel ?? t('conversation.previewOnly')
+  const spending = stats?.conversation.id === id ? stats?.spending : null
 
   return (
-    <div className="info-pane__content">
-      <section className="info-section info-section--state">
-        <div className="info-section__label">{t('conversation.workflowState')}</div>
-        <div className="workflow-state">
-          <span className={`workflow-state__dot ${hasPendingProposal ? 'workflow-state__dot--warning' : isStreaming ? 'workflow-state__dot--info' : 'workflow-state__dot--success'}`} />
+    <aside className="info-pane" id="infoPane" aria-labelledby="info-pane-heading">
+      {mobile && <button className="model-link" type="button" onClick={onClose}>
+        <ArrowLeft size={16} aria-hidden="true" />{t('approvals.returnConversation')}
+      </button>}
+      <div className="info-pane__header">
+        <h2 id="info-pane-heading">{t('conversation.summary')}</h2>
+        {conversation && <button type="button" className="icon-btn" onClick={fetchStats} disabled={loading}
+          title={t('status.refresh')} aria-label={t('status.refresh')}>
+          <RefreshCw size={17} aria-hidden="true" className={loading ? 'spin' : ''} />
+        </button>}
+        {!mobile && <button type="button" className="icon-btn" onClick={onClose}
+          title={t('app.unpinInfoPane')} aria-label={t('app.unpinInfoPane')}>
+          <PanelRightClose size={17} aria-hidden="true" />
+        </button>}
+      </div>
+      {ledgerName && <div className="info-block">
+        <BookOpen size={19} aria-hidden="true" /><strong>{ledgerName}</strong>
+      </div>}
+      {conversation ? <>
+        {ordered.map(item => {
+          const publishing = isPublishing(item)
+          const Icon = publishing ? Clock : TriangleAlert
+          const workflow = item.workflow_id
+          const reference = reviewLabel(workflow, workflowIds)
+          return <div key={workflow} className="info-block">
+            <Icon size={18} aria-hidden="true" />
+            <div role="status">
+              <strong>{item.state === 'unknown' ? t('approvals.unverified') : t(`approvals.${item.state}`)}</strong>
+              <code>{reference}</code>
+              {!publishing && <small>{publicationText(item.state)}</small>}
+            </div>
+            <button type="button" className="model-link" data-review-target={workflow}
+              aria-label={t('approvals.details') + ' ' + reference}
+              onClick={() => onReview?.(workflow)}>{t('approvals.details')}</button>
+          </div>
+        })}
+        {(hasPendingProposal || !ordered.length) && <div className="info-block">
+          <ClipboardCheck size={18} aria-hidden="true" />
           <div>
-            <strong>{hasPendingProposal && pendingProposalCount > 1 ? t('agent.changeSetReady', { count: pendingProposalCount }) : hasPendingProposal ? t('conversation.readyForReview') : isStreaming ? t('status.processing') : resolvedLabel ?? t('status.synced')}</strong>
-            <span>{hasPendingProposal ? t('commit.status') : actionSummary.totalResolved > 0 ? t('conversation.resolvedActions', { count: actionSummary.totalResolved }) : t('conversation.previewOnly')}</span>
+            <strong>{state}</strong>
+            {hasPendingProposal ? <small>{t('commit.status')}</small>
+              : actions.totalResolved > 0 && <small>{t('conversation.resolvedActions', { count: actions.totalResolved })}</small>}
+          </div>
+          {hasPendingProposal && <button className="model-link" type="button" onClick={() => onReview?.()}>{t('approvals.review')}</button>}
+        </div>}
+        <div className="info-block">
+          <Tag size={18} aria-hidden="true" />
+          <div><strong>{conversation.name}</strong>
+            {conversation.tag ? <code>{conversation.tag}</code> : <small>{t('conversation.noTag')}</small>}
           </div>
         </div>
-      </section>
-
-      <div className="info-block">
-        <div className="info-block__label">{t('conversation.total')}</div>
-        <div className="info-block__value">
-          {stats?.spending && stats.spending.length > 0 ? t('conversation.reviewCategoryTotals') : t('conversation.noTaggedSpending')}
-        </div>
-        <div className="info-block__sub">{t('conversation.expenseCategories', { count: stats?.spending?.length ?? 0 })}</div>
-      </div>
-
-      <div className="info-block">
-        <div className="info-block__label">{t('nav.conversations')}</div>
-        <div className="info-block__sub">
-          {conversation.tag ? (
-            <span className="code-data">{conversation.tag}</span>
-          ) : <span className="text-muted">{t('conversation.noTag')}</span>}
-        </div>
-      </div>
-
-      {conversation.account_whitelist && conversation.account_whitelist.length > 0 && (
-        <div className="info-block">
-          <div className="info-block__label">{t('conversation.allowedAccounts')}</div>
-          <div className="acct-list">
-            {conversation.account_whitelist.map((a) => (
-              <div key={a} className="acct-list__item">
-                <div className="acct-list__dot" />
-                {a}
-              </div>
-            ))}
-            <div className="acct-list__item text-muted">
-              <div className="acct-list__dot acct-list__dot--locked" />
-              {t('conversation.otherAccountsPermission')}
-            </div>
+        {!!conversation.account_whitelist?.length && <div className="info-block">
+          <Layers size={18} aria-hidden="true" />
+          <div><strong>{t('conversation.allowedAccounts')}</strong>
+            {conversation.account_whitelist.map(account => <code key={account}>{account}</code>)}
+            <small>{t('conversation.otherAccountsPermission')}</small>
+          </div>
+        </div>}
+        <div className="info-block" aria-busy={loading}>
+          <ChartNoAxesCombined size={18} aria-hidden="true" />
+          <div><strong>{t('conversation.spendingByCategory')}</strong>
+            {failed ? <small role="alert">{t('chat.statsFailed')}</small>
+              : spending?.length ? <>
+                <small>{t('conversation.expenseCategories', { count: spending.length })}</small>
+                {spending.map((row, index) => <div key={index} className="txn-row">
+                  <code>{row.account}</code><span>{row.total}</span>
+                </div>)}
+              </> : <small>{loading ? t('app.loading') : t('conversation.noTaggedSpending')}</small>}
           </div>
         </div>
-      )}
-
-      {stats?.spending && stats.spending.length > 0 && (
-        <div className="info-block">
-          <div className="info-block__label">{t('conversation.spendingByCategory')}</div>
-          {stats.spending.map((row) => (
-            <div key={row.account} className="txn-row">
-              <span className="txn-row__account">
-                {row.account}
-              </span>
-              <span className="txn-row__amount">{row.total}</span>
-            </div>
-          ))}
+      </> : <div className="info-pane__empty">{t('conversation.awaitingFirstMessage')}</div>}
+      {recipient && <div className="info-block">
+        <Cloud size={18} aria-hidden="true" />
+        <div><strong>{t('chat.recipient')}</strong>
+          <small>{recipient.model}</small><code>{recipient.domain}</code>
         </div>
-      )}
-
-      <div className="info-pane__actions">
-        <button className="icon-btn" onClick={fetchStats} disabled={loading} title={t('status.refresh')}>
-          <RefreshCw size={14} className={loading ? 'spin' : ''} />
-        </button>
-      </div>
-    </div>
+      </div>}
+    </aside>
   )
 }

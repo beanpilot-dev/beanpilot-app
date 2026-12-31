@@ -190,7 +190,7 @@ export async function startAgentRunWithMessage(input: {
           source: input.message.source,
         })
         .returning();
-      if (config.standalone) retainBody(messageRows[0].id, input.message);
+      if (config.standalone) retainBody(messageRows[0].id, input.message, input.conversationId);
       const message = rowToConversationMessage(messageRows[0]);
       const contextManifest = {
         ...(config.standalone ? {} : input.contextManifest),
@@ -227,8 +227,43 @@ export async function startAgentRunWithMessage(input: {
   ));
 }
 
+export class RunClosed extends Error {}
+
+// Lock the running row in the same transaction as each persistent write.
+// A worker returning after its lease was retired cannot attach an answer or
+// a new preview to a later user turn.
+export async function guardChatWrite(
+  tx: Pick<ReturnType<typeof getDb>, "execute">, runId: string, conversationId: string, workflowId?: string,
+) {
+  const claimed = await tx.execute(sql`
+    UPDATE agent_runs SET updated_at=clock_timestamp()
+     WHERE id=${runId} AND conversation_id=${conversationId} AND status='running'
+       ${workflowId ? sql`AND workflow_id=${workflowId}` : sql``}`);
+  if (!claimed.rowCount) throw new RunClosed();
+}
+
+export async function refreshChatRun(runId: string) {
+  const row = await getDb().execute(sql`UPDATE agent_runs SET updated_at=clock_timestamp()
+    WHERE id=${runId} AND status='running' AND agent_version IN ('srv-chat-dispatch','srv-post-publication')`);
+  return row.rowCount === 1;
+}
+
+// Ordinary streaming turns and server continuations both hold the active
+// conversation slot. Leave completed actions and other run types untouched.
+export async function expireInterruptedChatRuns() {
+  await getDb().execute(sql`
+    UPDATE agent_runs SET status='failed', phase='failed', ended_at=now(), updated_at=now(),
+        failure_code=CASE WHEN agent_version='srv-post-publication'
+          THEN 'POST_APPROVAL_FAILED' ELSE 'SRV_STREAM_INTERRUPTED' END,
+        failure_message=CASE WHEN agent_version='srv-post-publication'
+          THEN 'The follow-up was interrupted after publication.' ELSE 'Request interrupted before completion' END
+     WHERE status='running' AND agent_version IN ('srv-chat-dispatch','srv-post-publication')
+       AND updated_at < now() - interval '5 minutes'`);
+}
+
 export async function markRunSucceeded(input: {
   runId: string;
+  afterPublication?: "finished_on_publication" | "remaining_work";
   finalAssistantMessageId?: string | null;
   phase?: string | null;
 }): Promise<AgentRunRecord> {
@@ -236,6 +271,7 @@ export async function markRunSucceeded(input: {
     .update(agentRuns)
     .set({
       status: "succeeded",
+      afterPublication: input.afterPublication ?? null,
       phase: input.phase ?? "completed",
       finalAssistantMessageId: input.finalAssistantMessageId ?? null,
       failureCode: null,
@@ -244,8 +280,9 @@ export async function markRunSucceeded(input: {
       endedAt: new Date(),
       updatedAt: new Date(),
     })
-    .where(eq(agentRuns.id, input.runId))
+    .where(and(eq(agentRuns.id, input.runId), eq(agentRuns.status, "running")))
     .returning();
+  if (!rows[0]) throw new RunClosed();
   return rowToAgentRun(rows[0]);
 }
 
@@ -269,8 +306,9 @@ export async function markRunFailed(input: {
       endedAt: new Date(),
       updatedAt: new Date(),
     })
-    .where(eq(agentRuns.id, input.runId))
+    .where(and(eq(agentRuns.id, input.runId), eq(agentRuns.status, "running")))
     .returning();
+  if (!rows[0]) throw new RunClosed();
   return rowToAgentRun(rows[0]);
 }
 
@@ -322,7 +360,7 @@ export async function listRecentRuns(conversationId: string, limit = 20): Promis
 }
 
 export async function listRunActivitiesForRuns(runIds: string[]): Promise<AgentRunActivityRecord[]> {
-  if (runIds.length === 0) return [];
+  if (runIds.length === 0 || (config.standalone && !config.retainToolDetails)) return [];
   const rows = await getDb()
     .select()
     .from(agentRunActivities)
@@ -395,7 +433,7 @@ function nestedErrorCode(error: unknown): string | null {
   return null;
 }
 
-function rowToAgentRun(row: typeof agentRuns.$inferSelect): AgentRunRecord {
+export function rowToAgentRun(row: typeof agentRuns.$inferSelect): AgentRunRecord {
   return {
     id: row.id,
     conversation_id: row.conversationId,
@@ -420,7 +458,7 @@ function rowToAgentRun(row: typeof agentRuns.$inferSelect): AgentRunRecord {
   };
 }
 
-function rowToAgentRunActivity(row: typeof agentRunActivities.$inferSelect): AgentRunActivityRecord {
+export function rowToAgentRunActivity(row: typeof agentRunActivities.$inferSelect): AgentRunActivityRecord {
   return {
     id: row.id,
     run_id: row.runId,

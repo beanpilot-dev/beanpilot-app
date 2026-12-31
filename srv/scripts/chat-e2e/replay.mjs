@@ -5,11 +5,14 @@ import { mock } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import Fastify from "fastify";
 import { chromium } from "playwright";
-import { leaveBeforeFirstId, firstMessage, navigateConversations, lateTitle, discardPreview } from "./journeys.mjs";
+import { leaveBeforeFirstId, firstMessage, navigateConversations, lateTitle, discardPreview, observeChat, reloadHistory } from "./journeys.mjs";
 
 let phase = "configuration";
 function check(ok, label) {
-  if (!ok) throw new Error(label);
+  if (!ok) {
+    if (/^[a-z0-9-]+$/.test(label)) phase += "/" + label;
+    throw new Error("Check failed");
+  }
 }
 
 function git(...args) {
@@ -26,39 +29,27 @@ async function replay() {
     && (withModels || AGENT_CORE_URL !== APPLY_URL), "fixture-urls");
   const initial = head();
   // The real routes, persistence, SSE and application services are under test.
-  // Only GitHub credentials, trusted workspace config and session are substituted.
+  // Only GitHub credentials and the authenticated session are substituted.
   mock.module("../../dist/services/github.js", {
     namedExports: {
       acquireGitHubRepository: async (repositoryId, context) => {
         check(repositoryId === "fixture-repo" && context.workspaceId === "fixture", "workspace-binding");
-        return { url: "local-fixture", token: "local-fixture" };
+        return { url: "https://github.com/fixture/ledger.git", token: "local-fixture" };
       },
       invalidateExecutionToken() {},
       checkInstallationHealth() { throw new Error("unexpected-github-probe"); },
-      getMcpRepoToken({ workspaceId, installationId, repositoryId, accessMode }) {
-        check(withModels && workspaceId === "fixture" && installationId === 11 && repositoryId === 12
-          && ["read", "write"].includes(accessMode), "unexpected-mcp-token");
+      getMcpRepoToken({ workspaceId, installationId, repositoryId, publication }) {
+        check(workspaceId === "fixture" && installationId === 11 && repositoryId === 12
+          && (!publication || publication.purpose === "ledger"), "unexpected-mcp-token");
         return "local-fixture";
       },
-    },
-  });
-  if (!withModels) mock.module("../../dist/db/onboarding.js", {
-    namedExports: {
-      getLedgerConfig: async () => ({
-        repository_id: "fixture-repo",
-        setup_status: "completed",
-        validation_status: "valid",
-        beancount_entry_path: "data/main.beancount",
-        sidecar_main_path: "data/agent_inc/main.beancount",
-        sidecar_write_dir: "data/agent_inc",
-      }),
     },
   });
   phase = "migration";
   const { migrateDatabase } = await import("../../dist/db/migrate.js");
   const { getPool, closePool } = await import("../../dist/db/pool.js");
   const { getDb } = await import("../../dist/db/drizzle.js");
-  const { users, workspaces, workspaceMembers, githubInstallations, githubRepositories,
+  const { users, workspaces, workspaceMembers, githubIdentities, githubInstallations, githubRepositories,
     workspaceLedgerConfigs } = await import("../../dist/db/schema.js");
   await migrateDatabase();
   const { auth } = await import("../../dist/lib/auth.js");
@@ -69,8 +60,11 @@ async function replay() {
   const app = Fastify({ logger: false });
   const user = { id: "test-owner", name: "Fixture", email: "fixture@example.invalid", emailVerified: true };
   const session = { user, session: { id: "fixture-session", userId: user.id, expiresAt: new Date(Date.now() + 3600000) } };
-  const workspace = { id: "fixture", name: "Fixture", integrationStatus: "ready" };
+  const workspace = { id: "fixture", name: "Fixture", integrationStatus: "ready", managementEnabled: true };
   const barrier = Promise.withResolvers();
+  const snapshotReached = Promise.withResolvers();
+  const { createFollowupWorker } = await import("../../dist/services/approval-followups.js");
+  const followups = createFollowupWorker(app.log);
   let browser;
   let relay;
 
@@ -79,37 +73,41 @@ async function replay() {
     await db.insert(users).values(user);
     await db.insert(workspaces).values(workspace);
     await db.insert(workspaceMembers).values({ id: "owner", role: "owner", userId: user.id, workspaceId: workspace.id });
-    if (withModels) {
-      await db.insert(githubInstallations).values({
-        id: "installation", workspaceId: workspace.id, installationId: 11, githubAccountId: 13,
-        lastCheckStatus: "healthy", lastCheckedAt: new Date(),
-      });
-      await db.insert(githubRepositories).values({
-        id: "fixture-repo", workspaceId: workspace.id, installationId: "installation", repoId: 12,
-        fullName: "fixture/ledger", owner: "fixture", defaultBranch: "main", enabledStatus: "enabled",
-      });
-      await db.insert(workspaceLedgerConfigs).values({
-        workspaceId: workspace.id, repositoryId: "fixture-repo", setupStatus: "completed",
-        validationStatus: "valid", validatedHeadSha: initial, beancountEntryPath: "data/main.beancount",
-        sidecarMainPath: "data/agent_inc/main.beancount", sidecarWriteDir: "data/agent_inc",
-      });
-    }
+    await db.insert(githubIdentities).values({ id: "actor", userId: user.id, githubUserId: 13, login: "fixture" });
+    await db.insert(githubInstallations).values({
+      authorizedGithubUserId: 13, permissions: { contents: "write" }, userPermission: "write",
+      id: "installation", workspaceId: workspace.id, installationId: 11, githubAccountId: 13,
+      lastCheckStatus: "healthy", lastCheckedAt: new Date(),
+    });
+    await db.insert(githubRepositories).values({
+      id: "fixture-repo", workspaceId: workspace.id, installationId: "installation", repoId: 12,
+      fullName: "fixture/ledger", owner: "fixture", defaultBranch: "main", enabledStatus: "enabled",
+    });
+    await db.insert(workspaceLedgerConfigs).values({
+      workspaceId: workspace.id, repositoryId: "fixture-repo", setupStatus: "completed",
+      validationStatus: "valid", validatedHeadSha: initial, beancountEntryPath: "data/main.beancount",
+      sidecarMainPath: "data/agent_inc/main.beancount", sidecarWriteDir: "data/agent_inc",
+    });
     auth.api.getSession = async () => session;
     const original = deps.dispatchChat;
     let dispatches = 0;
     const previewStats = { tools: 0, approvals: 0, snapshots: 0, failures: 0 };
-    deps.dispatchChat = async function* (req, ctx) {
+    deps.dispatchChat = async function* (req, ctx, signal) {
       dispatches++;
-      for await (const item of original(req, ctx)) {
+      for await (const item of original(req, ctx, signal)) {
         if (req.query === "fixture-interrupted" && item.phase === "preflight") {
           throw new Error("fixture-interrupted");
         }
         if (req.query === "fixture-import-approve") {
           if (item.category === "tool" && item.state === "started") previewStats.tools++;
           if (item.type === "approval_required") previewStats.approvals++;
-          if (item.type === "fatal") previewStats.failures++;
+          if (item.type === "fatal") {
+            previewStats.failures++;
+            snapshotReached.resolve(false);
+          }
           if (item.type === "history_snapshot") {
             previewStats.snapshots++;
+            snapshotReached.resolve(true);
             await barrier.promise;
           }
         }
@@ -123,13 +121,17 @@ async function replay() {
       relay = createRelay();
       await relay.listen({ path: process.cwd() + "/relay/models.sock" });
       await app.register((await import("@fastify/multipart")).default);
-      for (const route of ["model-selection", "personal-model", "upload"]) {
+      for (const route of ["personal-model", "upload"]) {
         await app.register((await import(`../../dist/routes/${route}.js`)).default, { prefix: "/api" });
       }
     }
-    for (const route of ["app", "chat", "conversations", "pending-actions"]) {
+    for (const route of ["app", "model-selection", "chat", "conversations", "approvals"]) {
       await app.register((await import(`../../dist/routes/${route}.js`)).default, { prefix: "/api" });
     }
+    await app.register((await import("../../dist/routes/pending-actions.js")).default, {
+      prefix: "/api", wakeFollowups: followups.wake,
+    });
+    followups.start();
     app.get("/api/auth/get-session", async () => session);
     app.get("/api/github/status", async () => ({ workspace: { ...workspace, integration_status: "ready" } }));
     app.get("/api/workspace/activity", async () => ({ events: [] }));
@@ -146,7 +148,8 @@ async function replay() {
       return reply.type(name.endsWith(".svg") ? "image/svg+xml" : name.endsWith(".css") ? "text/css" : "text/javascript")
         .send(await readFile(new URL(`assets/${name}`, frontend)));
     });
-    for (const path of ["/", "/mcp", "/models", "/playground", "/conversations/:id"]) {
+    for (const path of ["/", "/mcp", "/ledger-guide", "/models", "/playground", "/conversations/:id",
+      "/approvals", "/approvals/chat/:id", "/approvals/mcp/:id", "/approve/:id"]) {
       app.get(path, async (_, reply) =>
         reply.type("text/html").send(await readFile(new URL("index.html", frontend))));
     }
@@ -157,8 +160,8 @@ async function replay() {
       body: payload && JSON.stringify(payload),
       signal: AbortSignal.timeout(timeout),
     });
+    config.browserOrigins.add(origin);
     if (withModels) {
-      config.browserOrigins.add(origin);
       if (process.env.CHAT_TEST_GUIDE_ONLY !== "1") {
         phase = "personal-models";
         const { modelJourneys } = await import("./models.mjs");
@@ -166,14 +169,16 @@ async function replay() {
         await modelJourneys(browser, origin, head, getPool(), config, api, value => { phase = value; });
       }
       phase = "hosted-guide";
-      const { guideJourney } = await import("./guide.mjs");
+      const { guideJourney, guideNavigation } = await import("./guide.mjs");
       await guideJourney(origin, api, remote, getPool(), value => { phase = value; });
+      if (browser) await guideNavigation(browser, origin, api, value => { phase = value; });
       return;
     }
     const history = async (id) => (await api(`/conversations/${id}/history`)).json();
     const create = async () => (await (await api("/conversations", { name: "Fixture" })).json()).id;
+    const csrfHeaders = { origin, cookie: "mcp_csrf=" + "a".repeat(32), "x-csrf-token": "a".repeat(32) };
     const resolve = (id, action = "confirm") =>
-      api(`/pending-actions/${id}/${action}`, { idempotency_key: `fixture-${id}` });
+      api(`/pending-actions/${id}/${action}`, { idempotency_key: `fixture-${id}` }, 25000, csrfHeaders);
     async function waitFor(id, status) {
       for (let i = 0; i < 120; i++) {
         const result = await history(id);
@@ -192,10 +197,13 @@ async function replay() {
     }
     function approval(snapshot) {
       const action = snapshot.active_pending_action;
-      check(snapshot.pending_actions.length === 1 && action?.action_type === "bulk_commit", "approval-contract");
+      check(snapshot.pending_actions.length === 1 && action?.action_type === "change_set", "approval-contract");
+      check(action.display_summary.review.impact.positions.total === 2, "native-impact");
+      check(action.display_summary.review.operations.length === 1, "native-items");
       const diff = action.display_summary.diff;
       check(/Expenses:Demo\s+4 USD/.test(diff) && /Assets:Demo\s+-4 USD/.test(diff), "expected-postings");
-      check(!Object.hasOwn(action, "opaque_payload"), "private-payload");
+      check(!Object.hasOwn(action, "opaque_payload") && !JSON.stringify(snapshot).includes("after_publication"),
+        "private-payload");
       return action.id;
     }
 
@@ -210,7 +218,7 @@ async function replay() {
           repo: { url: "local-fixture", token: "local-fixture" },
         }),
       });
-      check(runtime.status === 503, "private-runtime-disabled");
+      check(runtime.status === 401, "private-runtime-needs-service-auth");
     }
     phase = "cancellation";
     const cancelId = await create();
@@ -229,13 +237,19 @@ async function replay() {
     const welcome = await ensureOnboardingWelcomeConversation({
       logger: app.log, userId: user.id, workspace: await requireOwnerWorkspace(user.id),
       requestId: "onboarding", repositoryId: "fixture-repo", setupKind: "existing_ledger",
+      bindingId: (await (await import("../../dist/db/hosted-ledger.js")).currentHostedLedger({ userId: user.id })).bindingId,
     });
     const onboarded = await waitFor(welcome.id, "succeeded");
     check(onboarded.messages.length === 1 && onboarded.pending_actions.length === 0, "welcome");
     phase = "browser";
     const id = await create();
     browser = await chromium.launch();
-    const page = await browser.newPage({ locale: "en-US" });
+    const invalidZone = await api("/chat", { context_id: id, message: "test", time_zone: "invalid/calendar" });
+    const refused = await invalidZone.json();
+    check(invalidZone.status === 400 && refused.code === "invalid_time_zone"
+      && refused.request_id && !JSON.stringify(refused).includes("invalid/calendar"), "invalid-time-zone");
+    const page = await browser.newPage({ locale: "en-US", timezoneId: "Asia/Shanghai" });
+    await observeChat(page);
     page.setDefaultTimeout(15000);
     await page.route("**/*", (route) =>
       new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
@@ -266,11 +280,15 @@ async function replay() {
     await input.fill("fixture-import-approve");
     const pendingRequest = page.waitForRequest((r) => r.url() === origin + "/api/chat");
     await input.press("Enter");
-    const payload = (await pendingRequest).postDataJSON();
+    const chatRequest = await pendingRequest;
+    const payload = chatRequest.postDataJSON();
+    const chatResponse = await chatRequest.response();
+    check(chatResponse?.ok(), "chat-http-" + chatResponse?.status());
+    check(payload.time_zone === "Asia/Shanghai" && !("as_of" in payload), "browser-time-zone");
     check(payload.context_id === id && payload.client_request_id, "active-context");
     phase = "durable-preview";
     try {
-      await page.locator(".review-composer__commit").waitFor();
+      check(await Promise.race([snapshotReached.promise, sleep(15000, false, { ref: false })]), "snapshot");
     } catch (error) {
       const snapshot = await history(id);
       console.error("Preview diagnostics", {
@@ -283,22 +301,23 @@ async function replay() {
       throw error;
     }
     const first = await history(id);
-    const action = approval(first);
     const run = first.agent_runs[0];
     check(run.status === "running" && run.client_request_id === payload.client_request_id, "active-run");
     check(head() === initial && first.messages.length === 1, "no-write-before-review");
-    phase = "reload";
-    const restore = page.waitForResponse(historyUrl);
-    await page.reload();
-    const restored = await (await restore).json();
-    check(approval(restored) === action && restored.agent_runs[0].status === "running", "reload-pending");
-    await page.locator(".review-composer__commit").waitFor();
+    check(previewStats.approvals === 1 && !first.pending_actions.length && !first.requires_user_input
+      && !await page.locator(".review-composer__commit").count(), "no-partial-review");
     barrier.resolve();
     const later = await waitFor(id, "succeeded");
+    const action = approval(later);
+    await page.locator(".review-composer__commit").waitFor();
+    phase = "reload";
+    const restored = await reloadHistory(page, origin, id);
+    check(approval(restored) === action && restored.agent_runs[0].status === "succeeded", "reload-pending");
+    await page.locator(".review-composer__commit").waitFor();
     check(later.last_client_request_id === payload.client_request_id && later.messages.length === 2, "recovery");
     check(later.agent_runs.length === 1 && later.agent_runs[0].activities.length > 0 &&
       later.agent_runs[0].activities.every((e) => e.run_id === run.id), "activities");
-    const duplicate = await api("/chat", payload);
+    const duplicate = await api("/chat", payload, 25000, csrfHeaders);
     const replay = await duplicate.text();
     check(payload.history_mode === "incremental" && !replay.includes("history_snapshot") &&
       replay.includes(run.id) && dispatches === 1, "replay-no-new-agent");
@@ -313,7 +332,11 @@ async function replay() {
     const [browserResult, concurrent] = await Promise.all([firstConfirmation, resolve(action)]);
     const statuses = [browserResult.status(), concurrent.status];
     check(statuses.includes(200) && statuses.every((s) => [200, 409].includes(s)), "claim");
-    check((await resolve(action)).ok && !(await history(id)).requires_user_input, "resolved");
+    check((await resolve(action)).ok, "repeated-confirm");
+    const ordinary = await history(id);
+    check(!ordinary.requires_user_input && ordinary.agent_runs.length === 1
+      && ordinary.structured_messages.map(row => row.source).join() === "user,agent,ui_action,pending_action_resolution",
+      "resolved-without-new-run");
     if (browserResult.ok()) await reviewBadge.waitFor({ state: "detached" });
     const published = head();
     check(remote("rev-list", "--count", initial + "..HEAD") === "1", "publish-count");
@@ -358,9 +381,9 @@ async function replay() {
     const preview = await chat("fixture-import-discard");
     const discard = approval(preview);
     await discardPreview(page, origin, preview.conversation.id, discard);
-    // A late confirmation from another tab must return the discarded state.
+    // A late confirmation from another tab cannot reverse the user's decision.
     const late = await resolve(discard);
-    check(late.ok && (await late.json()).pending_action.state === "discarded"
+    check(late.status === 409 && (await late.json()).error.code === "PENDING_ACTION_CONFLICT"
       && head() === published, "discard-not-claimable");
     phase = "expired";
     const expired = approval(await chat("fixture-import-expired"));
@@ -425,12 +448,54 @@ async function replay() {
     git("-C", "drift", "push", "--quiet");
     const drift = head();
     check((await resolve(stale)).status === 409 && head() === drift, "stale-action");
-    console.log("Chat E2E passed. One reviewed publication, no unauthorized changes.");
+    if (process.env.CHAT_TEST_FOLLOWUPS === "1") {
+      phase = "prepare-followup";
+      const contextId = await create();
+      await page.goto(`${origin}/conversations/${contextId}`);
+      let sends = 0;
+      page.on("request", r => { if (r.url() === origin + "/api/chat") sends++; });
+      await input.fill("fixture-import-followup");
+      const [sent] = await Promise.all([
+        page.waitForRequest(origin + "/api/chat"),
+        input.press("Enter"),
+      ]);
+      check(sent.postDataJSON().model_choice?.id, "pinned-recipient");
+      await page.locator(".review-composer__commit").waitFor();
+      const before = await waitFor(contextId, "succeeded");
+      const actionId = approval(before);
+      const prose = "I prepared the entry and will verify the posted total after approval.";
+      check(before.structured_messages[1].content === prose && head() === drift, "answer-before-approval");
+      await page.getByText(prose, { exact: true }).first().waitFor();
+      phase = "inbox-followup";
+      await page.goto(origin + "/approvals");
+      const list = await (await api("/approvals?section=pending&source=chat")).json();
+      const item = list.items.find(row => row.conversation_id === contextId);
+      check(item?.state === "active", "inbox-item");
+      await page.locator(`.approval-row[href="/approvals/chat/${item.id}"]`).click();
+      const [published] = await Promise.all([
+        page.waitForResponse(`${origin}/api/pending-actions/${actionId}/confirm`),
+        page.locator(".mcp-review__actions .workspace-button--primary").click(),
+      ]);
+      check(published.ok() && (await resolve(actionId)).ok, "followup-published");
+      phase = "posted-query";
+      await page.goto(`${origin}/conversations/${contextId}`);
+      const answer = "Published total verified: 8 USD.";
+      await page.getByText(answer, { exact: true }).first().waitFor();
+      const after = await history(contextId);
+      check(after.agent_runs.length === 2 && after.agent_runs[0].triggering_action_id === actionId
+        && after.agent_runs.every(run => run.status === "succeeded")
+        && after.structured_messages.map(row => row.source).join() === "user,agent,ui_action,pending_action_resolution,agent"
+        && after.structured_messages[4].content === answer, "single-followup");
+      check(sends === 1 && remote("rev-list", "--count", drift + "..HEAD") === "1", "no-chat-replay");
+      console.log("Published BQL follow-up passed. One user send and one server continuation.");
+    }
+    console.log("Chat E2E passed. One publication per confirmation, no unauthorized changes.");
   } finally {
     barrier.resolve();
     await browser?.close();
     await relay?.close();
     await app.close();
+    await followups.stop();
     await closePool();
   }
 }

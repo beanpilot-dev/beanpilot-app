@@ -8,7 +8,6 @@ interface Loaded { id: string | null; model?: string | null; data: GuideState | 
 export function useLedgerGuide(enabled: boolean, id: string | null, model?: string | null) {
   const [loaded, setLoaded] = useState<Loaded | null>(null)
   const [generation, setGeneration] = useState(0)
-  const [conflict, setConflict] = useState(false)
   useEffect(() => {
     if (!enabled) { setLoaded(null); return }
     const controller = new AbortController()
@@ -27,7 +26,6 @@ export function useLedgerGuide(enabled: boolean, id: string | null, model?: stri
       controller.abort()
     }
   }, [enabled, id, model, generation])
-  useEffect(() => { setConflict(false) }, [id])
   const ready = enabled && loaded?.id === id && loaded.model === model
   const data = ready ? loaded.data : null
   const supported = data?.state === 'available'
@@ -38,9 +36,7 @@ export function useLedgerGuide(enabled: boolean, id: string | null, model?: stri
 
   return {
     data, client: supported ? { csrf: data.csrf_token, choice: data.choice, binding: data.binding } : undefined,
-    conflict, refresh, loading: enabled && !ready, unavailable: ready && !supported,
-    dismissConflict: () => setConflict(false),
-    invalidate() { setConflict(true); refresh() },
+    refresh, loading: enabled && !ready, unavailable: ready && data === null,
   }
 }
 

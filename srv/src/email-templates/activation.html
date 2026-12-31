@@ -4,28 +4,38 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>{{title}}</title>
+    <style>
+      @media only screen and (max-width: 480px) {
+        .message-heading { font-size: 22px !important; }
+        .message-header { padding-bottom: 40px !important; }
+      }
+    </style>
   </head>
-  <body style="margin:0;padding:0;background:#f8fafc;color:#191c20;font-family:Inter,Arial,sans-serif;">
-    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f8fafc;padding:32px 16px;">
+  <body style="margin:0;padding:0;background:#ffffff;color:#19212d;font-family:system-ui,-apple-system,'Segoe UI',Arial,sans-serif;">
+    <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="background:#ffffff;table-layout:fixed;">
       <tr>
-        <td align="center">
-          <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:560px;background:#ffffff;border:1px solid #e5e7eb;border-radius:8px;padding:0;overflow:hidden;">
+        <td align="center" style="padding:24px 16px 40px;">
+          <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="max-width:424px;table-layout:fixed;">
             <tr>
-              <td style="padding:24px 28px 0;">
-                <p style="font-size:13px;line-height:1.4;margin:0 0 8px;color:#44474e;font-weight:650;">{{productName}}</p>
-                <p style="font-size:12px;line-height:1.4;margin:0 0 24px;color:#74777f;letter-spacing:0;">{{eyebrow}}</p>
+              <td class="message-header" align="left" style="padding-bottom:64px;">
+                <strong style="font-size:20px;line-height:1.4;color:#121519;">{{productName}}</strong>
+                <span style="font-size:13px;line-height:1.5;color:#647286;padding-left:8px;">{{eyebrow}}</span>
               </td>
             </tr>
             <tr>
-              <td style="padding:0 28px 28px;">
-                <h1 style="font-size:24px;line-height:1.25;margin:0 0 14px;font-weight:650;color:#191c20;">{{title}}</h1>
-                <p style="font-size:15px;line-height:1.65;margin:0 0 24px;color:#44474e;">{{body}}</p>
-                <p style="margin:0 0 28px;">
-                  <a href="{{activationLink}}" style="display:inline-block;background:#1978e5;color:#ffffff;text-decoration:none;border-radius:6px;padding:12px 18px;font-size:15px;font-weight:600;">{{button}}</a>
-                </p>
-                <p style="font-size:13px;line-height:1.55;margin:0;color:#74777f;">{{fallback}}</p>
-                <p style="font-size:13px;line-height:1.55;margin:8px 0 20px;color:#44474e;word-break:break-all;">{{activationLink}}</p>
-                <p style="font-size:12px;line-height:1.55;margin:0;padding-top:18px;border-top:1px solid #e5e7eb;color:#74777f;">{{note}}</p>
+              <td align="left">
+                <h1 class="message-heading" style="font-size:26px;line-height:1.38;margin:0 0 22px;font-weight:650;color:#19212d;">{{title}}</h1>
+                <p style="font-size:15px;line-height:1.7;margin:0 0 20px;color:#4c5868;">{{body}}</p>
+                <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0">
+                  <tr>
+                    <td align="center" bgcolor="#126ed8" style="background:#126ed8;border-radius:12px;mso-padding-alt:11px 16px;">
+                      <a href="{{activationLink}}" style="display:block;padding:11px 16px;color:#ffffff;text-decoration:none;font-size:14px;line-height:20px;font-weight:600;">{{button}}</a>
+                    </td>
+                  </tr>
+                </table>
+                <p style="font-size:13px;line-height:1.65;margin:20px 0 28px;color:#647286;">{{note}}</p>
+                <p style="font-size:13px;line-height:1.65;margin:0 0 6px;color:#647286;">{{fallback}}</p>
+                <p style="font-size:13px;line-height:1.65;margin:0;color:#4c5868;word-break:break-all;overflow-wrap:anywhere;">{{activationLink}}</p>
               </td>
             </tr>
           </table>

@@ -3,41 +3,32 @@ import { useState } from 'react'
 import type { GuideChange, GuideState } from '../api/guide'
 import type { ChatGuideReviewState } from '../hooks/useChatGuideReview'
 import { t } from '../i18n'
+import { ApprovalActions } from './ApprovalActions'
 
 interface Props {
   change: GuideChange
   busy: boolean
   canApprove: boolean
+  readOnly?: boolean
   onDecide: (approve: boolean) => void
   children?: React.ReactNode
 }
 
 /** Owner review only. Never render ledger text as Markdown or HTML. */
-export function GuideReviewCard({ change, canApprove, busy, onDecide, children }: Props) {
+export function GuideReviewCard({ change, canApprove, readOnly, busy, onDecide, children }: Props) {
   const { deleted, created } = change
   const action = deleted ? 'clear' : change.action
-  return <article className="guide-card" aria-label={t('guide.title')} aria-busy={busy}>
-    <header className="guide-card__heading">
-      <BookOpen size={19} aria-hidden="true" />
-      <strong>{t(`guide.${action}`)}</strong>
-      <span>{created ? t('guide.first') : t('guide.title')}</span>
-    </header>
-    <GuideChanges change={change} />
-    <p className="guide-meta"><ShieldCheck size={16} aria-hidden="true" />
-      <span>{t('guide.effect')} {deleted ? t('guide.deleted') : t('guide.readers')}</span></p>
-    {action === 'clear' && <p className="guide-danger">{t('guide.clearWarning')}</p>}
-    {children}
-    <div className="guide-card__actions">
-      <button type="button" className={'workspace-button workspace-button--' + (action === 'clear' ? 'danger' : 'primary')}
-        disabled={busy || !canApprove} onClick={() => onDecide(true)}>
-        <Check size={16} aria-hidden="true" />{t(action === 'clear' ? 'guide.confirmClear'
-          : action === 'remove' ? 'guide.confirmRemove' : 'guide.save')}
-      </button>
-      <button type="button" className="workspace-button" disabled={busy} onClick={() => onDecide(false)}>
-        {t(action === 'clear' || action === 'remove' ? 'conversation.cancel' : 'guide.skip')}
-      </button>
-    </div>
-  </article>
+  return <>
+    <section className="ledger-changes approval-guide" aria-label={t('guide.title')}>
+      <h2>{created ? t('guide.first') : t(`guide.${action}`)}</h2>
+      <GuideChanges change={change} />
+      {!readOnly && <p className="approval-guide__scope"><ShieldCheck size={16} aria-hidden="true" />
+        <span>{t('guide.effect')} {deleted ? t('guide.deleted') : t('guide.readers')}</span></p>}
+      {!readOnly && deleted && <p className="guide-danger">{t('guide.clearWarning')}</p>}
+      {children}
+    </section>
+    {!readOnly && <ApprovalActions guideAction={action} busy={busy} canApprove={canApprove} onDecide={onDecide} />}
+  </>
 }
 
 function GuideChanges({ change: { before, after } }: { change: GuideChange }) {
@@ -75,15 +66,15 @@ export function ChatGuideReview({ state, data, canApprove, busy }: {
         <summary>{t('mcpApproval.fullDiff')}</summary><pre>{event.diff}</pre>
       </details>}
       <div className="guide-card__actions">
-        <button type="button" className={'workspace-button' + (removing ? ' workspace-button--danger' : '')}
-          disabled={disabled || !canApprove || !event.diff} onClick={() => void decide('approve')}>
-          {t(deleted ? 'guide.confirmClear' : removing ? 'guide.confirmDelete' : 'guide.adopt')}
-        </button>
+        {before && !removing && <button type="button" className="model-link" aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}>{t(expanded ? 'guide.hideOriginal' : 'guide.original')}</button>}
         <button type="button" className="model-link" disabled={disabled} onClick={() => void decide('discard')}>
           {t(removing ? 'conversation.cancel' : 'guide.once')}
         </button>
-        {before && !removing && <button type="button" className="model-link" aria-expanded={expanded}
-          onClick={() => setExpanded(!expanded)}>{t(expanded ? 'guide.hideOriginal' : 'guide.original')}</button>}
+        <button type="button" className={'workspace-button workspace-button--' + (removing ? 'danger' : 'primary')}
+          disabled={disabled || !canApprove || !event.diff} onClick={() => void decide('approve')}>
+          {t(deleted ? 'guide.confirmClear' : removing ? 'guide.confirmDelete' : 'guide.adopt')}
+        </button>
       </div>
     </article>
   }

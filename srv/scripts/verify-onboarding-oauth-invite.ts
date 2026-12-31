@@ -13,6 +13,7 @@ import { betterAuth } from "better-auth";
 import { jwt } from "better-auth/plugins";
 import { mcp } from "@better-auth/mcp";
 import { memoryAdapter } from "@better-auth/memory-adapter";
+import type { InviteRequestRouteOptions } from "../src/routes/invite-requests.js";
 
 process.env.RATE_LIMIT_AUTH_MAX = "300";
 process.env.RATE_LIMIT_INVITE_REQUEST_MAX = "300";
@@ -47,30 +48,24 @@ const missingShaDiscovery = safeAgentResult({
 assert.equal(missingShaDiscovery.head_sha, null);
 
 const setupFromAttempt = setupRequest(
-  { operation: "initialize_ledger", entry_path: "main.beancount" },
+  { operation: "initialize_ledger" },
   { url: "https://github.com/example/empty.git", token: "tok" },
   "user_1",
   "req_1",
-  {
-    expected_head_sha: "",
-    selected_entry_path: null,
-    sidecar_main_path: "data/agent_inc/main.beancount",
-    sidecar_write_dir: "data/agent_inc",
-  },
+  { expected_head_sha: "" },
 );
 assert.equal(setupFromAttempt.expected_head_sha, "");
+assert.equal(setupFromAttempt.entry_path, "data/main.beancount");
+assert.equal(setupFromAttempt.sidecar_main_path, undefined);
+assert.equal(setupFromAttempt.sidecar_write_dir, undefined);
+assert.equal(setupFromAttempt.operating_currency, null);
 
 const setupFromBody = setupRequest(
   { operation: "initialize_ledger", expected_head_sha: "" },
   { url: "https://github.com/example/empty.git", token: "tok" },
   "user_1",
   "req_2",
-  {
-    expected_head_sha: null,
-    selected_entry_path: null,
-    sidecar_main_path: null,
-    sidecar_write_dir: null,
-  },
+  { expected_head_sha: null },
 );
 assert.equal(setupFromBody.expected_head_sha, "");
 
@@ -79,12 +74,7 @@ const setupMissingSha = setupRequest(
   { url: "https://github.com/example/empty.git", token: "tok" },
   "user_1",
   "req_3",
-  {
-    expected_head_sha: null,
-    selected_entry_path: null,
-    sidecar_main_path: null,
-    sidecar_write_dir: null,
-  },
+  { expected_head_sha: null },
 );
 assert.equal(setupMissingSha.expected_head_sha, null);
 
@@ -92,6 +82,7 @@ assert.equal(setupMissingSha.expected_head_sha, null);
 const noopLogger = Fastify({ logger: false }).log;
 const fixtureWorkspace = {
   id: "ws_1",
+  storage_kind: "github" as const,
   name: "Personal",
   integration_status: "ready" as const,
   integration_status_reason: null,
@@ -105,8 +96,8 @@ const fixtureConversation = {
   name: "Welcome to BeanPilot",
   tag: "welcome",
   account_whitelist: [],
-  created_at: new Date(),
-  updated_at: new Date(),
+  created_at: new Date().toISOString(),
+  updated_at: new Date().toISOString(),
 };
 const fixtureRun = {
   id: "run_1",
@@ -125,10 +116,10 @@ const fixtureRun = {
   failure_code: null,
   failure_message: null,
   failure_metadata: {},
-  started_at: new Date(),
+  started_at: new Date().toISOString(),
   ended_at: null,
-  created_at: new Date(),
-  updated_at: new Date(),
+  created_at: new Date().toISOString(),
+  updated_at: new Date().toISOString(),
 };
 const welcomeInput = {
   logger: noopLogger,
@@ -139,12 +130,18 @@ const welcomeInput = {
   conversation: fixtureConversation,
   locale: "en",
 };
+const fixtureWorkflow = {
+  id: fixtureRun.workflow_id, conversation_id: fixtureConversation.id, workspace_id: fixtureWorkspace.id,
+  repository_id: null, protocol_mode: "pending_action" as const, status: "active" as const,
+  created_by_run_id: null, superseded_by_workflow_id: null, metadata: {},
+  created_at: fixtureRun.created_at, updated_at: fixtureRun.updated_at, completed_at: null,
+};
 
 // Case 2a: activeRun already exists -> returns null (no duplicate background dispatch)
 let workflowCreated = 0;
 const whenActive = await startOnboardingWelcomeRun(welcomeInput, {
   getActiveRun: async () => fixtureRun,
-  createWorkflow: async () => { workflowCreated += 1; return { id: "wf_should_not_run" } as never; },
+  createWorkflow: async () => { workflowCreated += 1; return fixtureWorkflow; },
   startAgentRunWithMessage: async () => { throw new Error("should not be called"); },
 });
 assert.equal(whenActive, null);
@@ -153,24 +150,28 @@ assert.equal(workflowCreated, 0);
 // Case 2b: runStart.reused === true -> returns null
 const whenReused = await startOnboardingWelcomeRun(welcomeInput, {
   getActiveRun: async () => null,
-  createWorkflow: async () => ({ id: "wf_1" }) as never,
-  startAgentRunWithMessage: async () => ({ run: fixtureRun, message: {} as never, reused: true, activeConflict: false }),
+  createWorkflow: async () => fixtureWorkflow,
+  startAgentRunWithMessage: async () => ({ run: fixtureRun, message: null, reused: true, activeConflict: null }),
 });
 assert.equal(whenReused, null);
 
-// Case 2c: runStart.activeConflict === true -> returns null
+// Case 2c: an existing run conflicts with the start -> returns null
 const whenConflict = await startOnboardingWelcomeRun(welcomeInput, {
   getActiveRun: async () => null,
-  createWorkflow: async () => ({ id: "wf_1" }) as never,
-  startAgentRunWithMessage: async () => ({ run: fixtureRun, message: {} as never, reused: false, activeConflict: true }),
+  createWorkflow: async () => fixtureWorkflow,
+  startAgentRunWithMessage: async () => ({ run: fixtureRun, message: null, reused: false, activeConflict: fixtureRun }),
 });
 assert.equal(whenConflict, null);
 
 // Case 2d: fresh run -> returns { run, messageContent }
 const whenFresh = await startOnboardingWelcomeRun(welcomeInput, {
   getActiveRun: async () => null,
-  createWorkflow: async () => ({ id: "wf_1" }) as never,
-  startAgentRunWithMessage: async () => ({ run: fixtureRun, message: {} as never, reused: false, activeConflict: false }),
+  createWorkflow: async () => fixtureWorkflow,
+  startAgentRunWithMessage: async ({ message }) => ({
+    run: fixtureRun, reused: false, activeConflict: null,
+    message: { ...message, id: fixtureRun.triggering_message_id, conversation_id: fixtureConversation.id,
+      sequence: 1, created_at: fixtureRun.created_at, updated_at: fixtureRun.updated_at },
+  }),
 });
 assert.ok(whenFresh);
 assert.equal(whenFresh.run.id, "run_1");
@@ -195,7 +196,7 @@ const testAuth = betterAuth({
       loginPage: `${origin}/login`,
       consentPage: `${origin}/mcp/consent`,
       resource: `${origin}/api/mcp`,
-      scopes: ["openid", "profile", "email", "offline_access", "ledger:read", "ledger:propose", "ledger:execute"],
+      scopes: ["openid", "profile", "email", "offline_access", "ledger:read", "ledger:propose"],
       allowDynamicClientRegistration: false,
       clientRegistrationRequirePKCE: true,
     }),
@@ -317,7 +318,7 @@ await inviteApp.register(inviteRequestRoutes, {
     if (shouldFailSmtp) throw new Error("smtp_timeout");
     sent.push({ email, token });
   },
-});
+} satisfies InviteRequestRouteOptions);
 
 try {
   const sendInvite = (email: string) =>

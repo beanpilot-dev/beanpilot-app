@@ -99,6 +99,20 @@ describe('ledger memory transport', () => {
     await expect(stream(client)).rejects.toMatchObject({ code: 'model_guide_conflict' })
   })
 
+  it.each([
+    [503, 'REPO_UNREACHABLE', 'chat.repoUnreachable'],
+    [403, 'REPO_AUTH_FAILED', 'chat.repoAuthFailed'],
+    [503, 'LEDGER_UNAVAILABLE', 'chat.ledgerUnavailable'],
+    [502, 'REPO_AUTH_FAILED', 'model.error'],
+    [502, 'model_guide_conflict', 'model.error'],
+    [503, { reason: 'internal' }, 'model.error'],
+    [503, 'UNKNOWN', 'model.error'],
+  ] as const)('uses safe, localized feedback for %s %s', async (status, code, key) => {
+    vi.stubGlobal('fetch', mockFetch.mockResolvedValueOnce(Response.json({ code, detail: 'private' }, { status })))
+    await expect(stream(client)).rejects.toMatchObject({ message: t(key) })
+    expect(mockFetch).toHaveBeenCalledOnce()
+  })
+
   it('undo is a direct owner action, with no replay on conflict or success on an unknown receipt', async () => {
     vi.stubGlobal('fetch', mockFetch.mockResolvedValueOnce(Response.json({ status: 'applied', review_id: 'inverse' }))
       .mockResolvedValueOnce(new Response(null, { status: 409 })).mockResolvedValueOnce(Response.json({})))
@@ -202,7 +216,7 @@ describe('ledger memory review', () => {
   it('opens the document by default and documents MCP behavior separately', () => {
     expect(renderToStaticMarkup(<LedgerMemory />)).toContain(t('guide.title'))
     const help = renderToStaticMarkup(<GuideHelp branch="feature/ledger" />)
-    for (const text of ['feature/ledger', 'include_guide=false', 'expected_head_sha', 'prepare_guide_change']) {
+    for (const text of ['feature/ledger', 'include_guide=true', 'expected_head_sha', 'prepare_guide_change']) {
       expect(help).toContain(text)
     }
   })

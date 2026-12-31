@@ -5,9 +5,28 @@ import { oauthRedirectTarget } from '../src/lib/oauth-redirect'
 import { createMcpOAuthClient, getMcpSetup, changeMcpOAuthClient, issueMcpDeveloperToken } from '../src/api/mcp'
 import { createInformationDisplay, isInformationDisplayActive, resolveMcpDocumentationUrl } from '../src/components/McpAccessContent'
 import { McpInformationPanel, openMcpInformationWindow } from '../src/components/McpInformationWindow'
+import { ConsentDetails } from '../src/components/McpConsentPage'
 import type { McpInformationTarget } from '../src/components/McpInformationWindow'
 afterEach(() => vi.unstubAllGlobals())
 describe('OAuth setup and continuation', () => {
+  it('only shows the verified callback host and permissions in the consent context', () => {
+    const context = {
+      client_name: 'Sample client', connection_name: 'Sample connection',
+      repository_name: 'example/book', branch: 'main', scopes: ['ledger:read'],
+    }
+    const query = new URLSearchParams({ redirect_uri: 'https://app.example.test:8443/return?private=value', state: 'synthetic-state' }).toString()
+    const render = (scopes: string[], search = query) => renderToStaticMarkup(createElement(ConsentDetails, {
+      context: { ...context, scopes }, query: search,
+    }))
+    const readOnly = render(context.scopes)
+    expect(readOnly).toContain('app.example.test:8443')
+    expect(readOnly).toContain('Read ledger')
+    expect(readOnly).not.toMatch(/synthetic-state|return\?|private=value|Propose changes|Every publication/)
+    expect(render(['ledger:read', 'ledger:propose', 'offline_access'])).toContain('Every publication requires your separate approval.')
+    expect(render([], query + '&' + query)).not.toContain('app.example.test')
+    expect(render([], 'redirect_uri=https://user:pass@app.example.test')).not.toContain('app.example.test')
+  })
+
   it('falls back to inline one-time display when window.open is blocked and guards staleness on dismiss/close', () => {
     vi.stubGlobal('window', { open: vi.fn(() => null), location: { origin: 'https://books.example.test:8443' } })
     const blockedTarget = openMcpInformationWindow()
@@ -52,7 +71,9 @@ describe('OAuth setup and continuation', () => {
     }))
     expect(tokenHtml).toContain('This token is shown only once. Save it before closing.')
     expect(tokenHtml).toContain('I have saved these credentials')
-    expect(tokenHtml).toContain('bp_synthetic_token')
+    expect(tokenHtml).not.toContain('bp_synthetic_token')
+    expect(tokenHtml).toContain('Show credential')
+    expect(tokenHtml).toContain('Copy · Bearer token')
 
     const infoOnlyHtml = renderToStaticMarkup(createElement(McpInformationPanel, {
       values: { endpoint: 'https://books.example.test:8443/api/mcp/c/1', clientId: 'client-1', publicClient: true },

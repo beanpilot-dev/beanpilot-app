@@ -102,7 +102,7 @@ export async function suggestGuide(userId: string, requestId: string,
   guide: ChatGuide, change: GuideChange, origin: DraftOrigin) {
   if (!guide.context || change.expected_head_sha !== guide.context.head_sha
     || (change.action !== "add" && !guide.context.digest)) guideConflict();
-  const preview = await prepareOwnerGuide(userId, requestId, change);
+  const preview = await prepareOwnerGuide(userId, requestId, guide.status, change);
   const event = { content: "", require_user_input: false };
   if (!preview) return { ...event, type: "guide_unchanged" };
   if (!sameGuideTarget(guide.status, preview)
@@ -118,7 +118,7 @@ export async function editDocument(userId: string, requestId: string, input: z.i
   const status = await ownerGuideStatus(userId, requestId, true);
   if (!status?.editable || status.workspaceId !== scope.workspaceId || binding !== bindingFingerprint(status)
     || status.head_sha !== args.expected_head_sha || status.guide?.state !== "available") guideConflict();
-  const preview = await prepareOwnerGuide(userId, requestId, args).catch(guideConflict);
+  const preview = await prepareOwnerGuide(userId, requestId, status, args).catch(guideConflict);
   if (!preview || !sameGuideTarget(status, preview) || status.guide.digest !== preview.guide.old_digest) guideConflict();
   return publish(userId, requestId, randomUUID(), preview);
 }
@@ -133,7 +133,7 @@ async function reverse(userId: string, requestId: string, previous: OwnerGuidePr
     ...(old.after && { before: old.after }), ...(old.before && { after: old.before }),
     expected_head_sha: current.head_sha,
   };
-  const preview = await prepareOwnerGuide(userId, requestId, args, previous.baseHeadSha).catch(guideConflict);
+  const preview = await prepareOwnerGuide(userId, requestId, current, args, previous.baseHeadSha).catch(guideConflict);
   if (!preview || !sameGuideTarget(current, preview) || preview.guide.new_digest !== old.old_digest
     || preview.guide.old_digest !== old.new_digest) guideConflict();
   return publish(userId, requestId, randomUUID(), preview);

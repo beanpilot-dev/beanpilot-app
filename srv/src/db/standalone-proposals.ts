@@ -3,55 +3,9 @@ import { config } from "../config.js";
 import { pendingBodies } from "../lib/standalone-proposal-memory.js";
 import { getDb } from "./drizzle.js";
 import { getPool } from "./pool.js";
+import { liveProposalConnection } from "./mcp-proposal-access.js";
 
 type Transaction = Parameters<Parameters<ReturnType<typeof getDb>["transaction"]>[0]>[0];
-
-// The composite connection FK pins workspace, owner, source, branch and layout.
-// Check the membership role as well. It can change without breaking that FK.
-export const liveProposalConnection = `
-  SELECT 1 FROM mcp_connections c
-  JOIN workspace_members m ON m.workspace_id=c.workspace_id AND m.user_id=c.user_id
-  WHERE c.id=p.connection_id AND c.status='active' AND c.revoked_at IS NULL
-    AND c.user_id=p.owner_user_id AND c.workspace_id=p.workspace_id AND m.role='owner'
-    AND ${config.standalone ? "c.standalone_source_id" : "c.repository_id"}=p.repository_id AND c.branch=p.branch
-    AND c.config_revision=p.config_revision`;
-
-// A developer token authorizes preparation only. Its identifier stays in
-// process memory so revoking one credential can retire its active previews.
-export function liveProposalIssuer(param: "$3" | "$4" | "$17"): string {
-  if (!config.standalone) {
-    // The issuer identifier is server-generated, kept only with the pending
-    // envelope. OAuth uses a JSON tuple of non-secret client metadata.
-    return `CASE WHEN left(${param}::text,1)='{' THEN EXISTS (
-      SELECT 1 FROM "oauthClient" client
-      JOIN "oauthClientResource" r ON r."clientId"=client."clientId"
-      JOIN mcp_connections c ON c.resource=r."resourceId"
-      WHERE c.id=p.connection_id AND client."userId"=p.owner_user_id AND client.disabled IS NOT TRUE
-        AND client."clientId"=(${param}::text::jsonb->>'clientId')
-        AND CASE WHEN client.metadata->>'token_generation' IS NOT NULL
-          THEN client.metadata->>'token_generation'=(${param}::text::jsonb->>'generation')
-          ELSE (${param}::text::jsonb->>'issuedAt')::bigint>=COALESCE((client.metadata->>'tokens_valid_after')::bigint,0)
-        END FOR SHARE OF client,r
-    ) ELSE EXISTS (
-      SELECT 1 FROM mcp_developer_tokens t WHERE t.id=${param} AND t.connection_id=p.connection_id
-        AND t.revoked_at IS NULL AND t.expires_at>clock_timestamp()
-        AND t.scopes @> ARRAY['ledger:read','ledger:propose'] FOR SHARE
-    ) END`;
-  }
-  return `EXISTS (SELECT 1 FROM mcp_developer_tokens t
-    WHERE t.id=${param} AND t.connection_id=p.connection_id AND t.revoked_at IS NULL
-      AND t.expires_at > clock_timestamp() AND t.scopes=ARRAY['ledger:read','ledger:propose'] FOR SHARE)`;
-}
-
-export async function hasLiveStandaloneBinding(id: string, ownerId: string, state: "active" | "queued"): Promise<boolean> {
-  const result = await getPool().query(
-    `SELECT 1 FROM mcp_proposals p WHERE id=$1 AND owner_user_id=$2 AND payload_storage='memory'
-       AND state=$3 AND expires_at > clock_timestamp() AND EXISTS (${liveProposalConnection})
-       AND ${liveProposalIssuer("$4")}`,
-    [id, ownerId, state, pendingBodies.issuer(id) ?? null],
-  );
-  return result.rowCount === 1;
-}
 
 // Lock proposals before operations, matching approval. Once dispatch started,
 // no absence of local data can prove that publication failed.

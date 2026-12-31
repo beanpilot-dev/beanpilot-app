@@ -2,14 +2,21 @@ import { createHmac, hkdfSync, randomBytes, randomUUID, timingSafeEqual } from "
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { CompactEncrypt, compactDecrypt } from "jose";
+import { z } from "zod";
 import type { PoolClient } from "pg";
+import { config } from "../config.js";
+import { currentHostedLedger } from "../db/hosted-ledger.js";
 import { getPool } from "../db/pool.js";
-import { catalog, modelBindingId } from "./model-catalog.js";
+import { modelBindingId, providerDestination, resolvePersonalModel } from "./model-catalog.js";
 
 export interface ModelScope { userId: string; workspaceId: string; bindingId: string }
 interface Target { provider: string; model: string }
 export type PersonalSource = ModelScope & Target & { version: string };
-type Credential = Target & { key: string };
+export const personalCredential = z.strictObject({
+  provider: z.string().min(1).max(64), model: z.string().min(1).max(128),
+  key: z.string().min(1).max(1024).regex(/^[!-~]+$/),
+});
+type Credential = z.infer<typeof personalCredential>;
 type Row = Target & { version: string; enabled: boolean; envelope: Buffer; context: string };
 
 export const modelStatus = {
@@ -42,10 +49,11 @@ export function keyFileReady(): boolean {
 }
 
 function target({ provider, model }: Target) {
-  const known = catalog.find(entry => entry.provider === provider && entry.model === model);
+  const known = resolvePersonalModel({ provider, model });
   if (!known) throw new ModelError("model_invalid");
-  return known;
+  return providerDestination(known);
 }
+type Destination = ReturnType<typeof target>;
 
 // Bind a sealed credential to the current logical database. pg_dump into a
 // new database must not silently activate the old provider. Physical restores
@@ -69,22 +77,22 @@ async function current(scope: ModelScope): Promise<Row | undefined> {
 
 // Keep ciphertext verification separate from opening the key. Reading the
 // sidebar may need to know about a rotated master key but never needs plaintext.
-function keys(scope: ModelScope, row: Target & { version: string; context: string }, root: Buffer) {
-  const domain = target(row).domain;
-  const info = JSON.stringify([...scopeValues(scope), row.context, row.provider, row.model, domain, row.version]);
+function keys(scope: ModelScope, row: Target & { version: string; context: string }, root: Buffer, to: Destination) {
+  const info = JSON.stringify([...scopeValues(scope), row.context, row.provider, row.model, to.binding, row.version]);
   const material = Buffer.from(hkdfSync("sha256", root, "beanpilot:personal-model:v1", info, 64));
   return { encryption: material.subarray(0, 32), mac: material.subarray(32), clear: () => material.fill(0) };
 }
 
 function checkEnvelope(scope: ModelScope, row: Row, root: Buffer) {
-  const pair = keys(scope, row, root);
+  const destination = target(row);
+  const pair = keys(scope, row, root, destination);
   const ciphertext = row.envelope.subarray(32);
   const tag = createHmac("sha256", pair.mac).update(ciphertext).digest();
   if (row.envelope.length <= 32 || !timingSafeEqual(row.envelope.subarray(0, 32), tag)) {
     pair.clear();
     throw new ModelError("model_unauthorized");
   }
-  return { ...pair, ciphertext };
+  return { ...pair, ciphertext, destination };
 }
 
 export async function personalMetadata(scope: ModelScope) {
@@ -126,23 +134,31 @@ async function mutate(scope: ModelScope, fn: (tx: PoolClient) => Promise<void>) 
 // credential is held between verification and the user's explicit save.
 const proofs = new Map<string, { digest: Buffer; expires: number }>();
 const lifetime = 120_000;
-function proofDigest(scope: ModelScope, sessionId: string, value: Credential, version: string | null, root: Buffer) {
+function proofDigest(scope: ModelScope, sessionId: string, value: Credential, version: string | null,
+  root: Buffer, to: Destination) {
   return createHmac("sha256", root).update(JSON.stringify([
-    "verify", ...scopeValues(scope), sessionId, value.provider, value.model, target(value).domain, version, value.key,
+    "verify", ...scopeValues(scope), sessionId, value.provider, value.model, to.binding, version, value.key,
   ])).digest();
 }
 
-export async function verifyPersonal(scope: ModelScope, sessionId: string, value: Credential, requestId: string,
-  aborted?: AbortSignal) {
+export async function verifyPersonal(scope: ModelScope, sessionId: string,
+  value: Credential & { recipient_id?: string }, requestId: string, aborted?: AbortSignal) {
+  const destination = target(value);
+  // A form can outlive a deployment. Check the exact recipient shown when
+  // it was opened before using any key, including the first probe.
+  if (value.recipient_id === undefined ? !destination.legacy : value.recipient_id !== destination.recipientId) {
+    throw new ModelError("model_conflict");
+  }
   const version = (await current(scope))?.version ?? null;
   const root = masterKey();
   let digest: Buffer;
-  try { digest = proofDigest(scope, sessionId, value, version, root); }
+  try { digest = proofDigest(scope, sessionId, value, version, root, destination); }
   finally { root.fill(0); }
   const timeout = AbortSignal.timeout(12_000);
   const signal = aborted ? AbortSignal.any([aborted, timeout]) : timeout;
-  const response = await providerCall(value, value.key, requestId, {
-    model: value.model, messages: [{ role: "user", content: "Reply OK." }], max_tokens: 4, stream: false,
+  const response = await providerCall(destination, value.key, requestId, {
+    model: value.model, messages: [{ role: "user", content: "Reply OK." }], stream: false,
+    ...(value.provider === "openai" ? { max_completion_tokens: 16 } : { max_tokens: 4 }),
   }, signal);
   try {
     const body = await response.json() as { choices?: { message?: { content?: unknown } }[] };
@@ -159,16 +175,17 @@ export async function savePersonal(scope: ModelScope, sessionId: string,
   value: Credential & { proof: string; version: string | null }) {
   const proof = proofs.get(value.proof);
   proofs.delete(value.proof);
+  const destination = target(value);
   const root = masterKey();
   try {
     if (!proof || proof.expires <= Date.now() ||
-      !timingSafeEqual(proof.digest, proofDigest(scope, sessionId, value, value.version, root))) {
+      !timingSafeEqual(proof.digest, proofDigest(scope, sessionId, value, value.version, root, destination))) {
       throw new ModelError("model_conflict");
     }
+    const version = randomUUID();
     await mutate(scope, async tx => {
       const { context } = (await tx.query(`SELECT ${contextSql}`)).rows[0];
-      const version = randomUUID();
-      const pair = keys(scope, { ...value, version, context }, root);
+      const pair = keys(scope, { ...value, version, context }, root, destination);
       const input = Buffer.from(value.key);
       try {
         const encrypted = await new CompactEncrypt(input)
@@ -186,6 +203,7 @@ export async function savePersonal(scope: ModelScope, sessionId: string,
         if (result.rowCount !== 1) throw new ModelError("model_conflict");
       } finally { input.fill(0); pair.clear(); }
     });
+    return version;
   } finally { root.fill(0); }
 }
 
@@ -200,11 +218,10 @@ export async function retirePersonal(scope: ModelScope, version: string, mode: "
   });
 }
 
-async function providerCall(to: Target, key: string, requestId: string, body: object, signal: AbortSignal) {
-  const endpoint = `https://${target(to).domain}/v1/chat/completions`;
+async function providerCall(to: Destination, key: string, requestId: string, body: object, signal: AbortSignal) {
   let response: Response;
   try {
-    response = await fetch(endpoint, {
+    response = await fetch(to.endpoint, {
       method: "POST", redirect: "manual", signal,
       headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json", "X-Request-Id": requestId },
       body: JSON.stringify(to.provider === "deepseek" ? { ...body, thinking: { type: "disabled" } } : body),
@@ -220,8 +237,14 @@ async function providerCall(to: Target, key: string, requestId: string, body: ob
   return response;
 }
 
+export async function requireGrantLedger(source: ModelScope & { conversationId: string }) {
+  if (!config.standalone && !await currentHostedLedger(source)) throw new ModelError("model_unauthorized");
+}
+
 // Only the relay calls this function. No public method can export a stored key.
-export async function invokePersonal(source: PersonalSource, requestId: string, body: object, signal: AbortSignal) {
+export async function invokePersonal(
+  source: PersonalSource & { conversationId: string }, requestId: string, body: object, signal: AbortSignal,
+) {
   const row = await current(source);
   if (!row?.enabled || row.version !== source.version || row.provider !== source.provider || row.model !== source.model) {
     throw new ModelError("model_unauthorized");
@@ -232,7 +255,11 @@ export async function invokePersonal(source: PersonalSource, requestId: string, 
     try {
       const { plaintext } = await compactDecrypt(pair.ciphertext, pair.encryption,
         { keyManagementAlgorithms: ["dir"], contentEncryptionAlgorithms: ["A256GCM"] });
-      try { return providerCall(source, new TextDecoder().decode(plaintext), requestId, body, signal); }
+      try {
+        // A single grant can span multiple tool calls and repository changes.
+        await requireGrantLedger(source);
+        return providerCall(pair.destination, new TextDecoder().decode(plaintext), requestId, body, signal);
+      }
       finally { plaintext.fill(0); }
     } finally { pair.clear(); }
   } finally { root.fill(0); }

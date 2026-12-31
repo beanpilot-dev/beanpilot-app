@@ -7,7 +7,7 @@ import { getStandaloneOwner } from "../db/standalone.js";
 import { sendResetPasswordEmail } from "../services/email.js";
 import { getMcpConnection } from "../db/mcp-connections.js";
 
-const mcpScopes = ["openid", "profile", "email", "offline_access", "ledger:read", "ledger:propose", "ledger:execute"];
+const mcpScopes = ["openid", "profile", "email", "offline_access", "ledger:read", "ledger:propose"];
 
 export const AUTH_BASE_PATH = "/api/auth";
 

@@ -49,8 +49,9 @@ try {
 
   step = "bind synthetic runtime";
   const initial = { source_id: "sha256:" + "1".repeat(64), branch: "books", config_version: "sha256:" + "2".repeat(64) };
-  const full = ["preflight", "search_accounts", "search_transactions", "get_transaction", "run_report", "prepare_change_set", "apply_sealed_plan"];
-  const reads = ["ledger_status", "ledger_accounts", "ledger_transactions", "ledger_transaction_get", "ledger_report"];
+  const { catalog, readOperations } = await import("../src/services/ledger-tool-contract.js");
+  const reads: string[] = [...readOperations];
+  const full = ["preflight", ...reads, "prepare_change_set", "prepare_guide_change", "apply_sealed_plan"];
   let binding = initial;
   let capabilities = full;
   let head = "a".repeat(40);
@@ -63,10 +64,14 @@ try {
     declared_currencies: [], has_postings: true, display_name: null, within_conversation_scope: true,
     ...canary,
   };
-  const summary = {
-    transaction_ref: "synthetic", date: "2026-01-02", payee: null, narration: "fixture",
-    postings: [{ account: "sample", amount: "1 USD", ...canary }], ...canary,
+  const ref = "dir1_" + "1".repeat(64);
+  const summary = { ref, date: "2026-01-02", kind: "transaction", editable: true, summary: "fixture", ...canary };
+  const validation = {
+    status: "validated", operation_count: 1, transaction_count: 0, historical_edit_count: 0,
+    assertion_count: 0, account_closure_count: 0, error_count: 0, ...canary,
   };
+  const empty = { rows: [], total: 0, truncated: false, ...canary };
+  const impact = { positions: empty, assertions: empty, padding: empty, ...canary };
   const posting = {
     account: "sample", units: { number: "1", currency: "USD", ...canary }, metadata: canary,
     cost: "booked", cost_basis: { number: "1.2300", currency: "EUR", date: "2026-01-01", label: "lot", ...canary },
@@ -76,6 +81,7 @@ try {
   let onPreflight: ((includeGuide: boolean) => Promise<void>) | undefined;
   let reviewDiff = false;
   let guideEnabled = false;
+  let mountedReadOnly = false;
   const privateRule = "guide-only-fixture";
   let guideDigest = "d".repeat(64);
   let outcome = "ok";
@@ -94,7 +100,7 @@ try {
     if (init?.method !== "POST" || init.redirect !== "error" || headers.get("x-agent-core-secret") !== config.ledgerRuntimeSecret
       || headers.get("x-request-id") !== input.request_id || input.protocol_version !== "ledger.v1"
       || (userId && input.user_id !== userId)
-      || Object.keys(input).some(key => !["protocol_version", "request_id", "execution_id", "operation", "user_id", "binding", "arguments",
+      || Object.keys(input).some(key => !["protocol_version", "request_id", "execution_id", "operation", "user_id", "binding", "arguments", "management_id",
         ...(input.operation === "apply_sealed_plan" ? ["sealed_action", "expected_head_sha"] : [])].includes(key))) {
       invalid.push("private envelope");
     }
@@ -105,6 +111,8 @@ try {
         invalid.push("binding assertion");
       }
       const result = { ...snapshot, binding,
+        source: { kind: "local", entry_path: "main.beancount", sidecar_write_dir: mountedReadOnly ? null : "agent_inc",
+          write_access: mountedReadOnly ? "read" : "unknown" },
         ...(guideEnabled && input.operation === "preflight" && { guide: {
           version: 1, state: "available", digest: guideDigest, text: privateRule, ...canary,
         } }), preflight: { status: "CLEAN" }, capabilities, internal: "sensitive-fixture",
@@ -129,25 +137,28 @@ try {
         digest: "fixture", signature: "fixture", expires_at: new Date(Date.now() + 120_000).toISOString(),
         display: { kind: "guide_change_preview", review },
         execution_spec: {
-          runtime_binding: { owner: userId, deployment: initial, branch: binding.branch, base_head_sha: head },
+          runtime_binding: { owner: userId, management_id: input.management_id, deployment: initial, branch: binding.branch, base_head_sha: head },
           mutation_plan: { kind: "guide_change", target_file, ...edit, ...digests },
         },
       } });
     }
     if (input.operation === "prepare_change_set") {
+      if (input.arguments.expected_head_sha !== head) {
+        return Response.json({ status: "error", error: { code: "CONCURRENT_REVISION" } });
+      }
       if (outcome === "invalid") return Response.json({
         status: "error", error: { code: "VALIDATION_FAILED", message: "sensitive-fixture",
           details: { operation_index: 0, ...canary } },
       }, { status: 400 });
       if (!reviewDiff || JSON.stringify(input.binding) !== JSON.stringify(initial)
-        || input.arguments.operations[0]?.kind !== "open_account") invalid.push("invalid prepare");
+        || input.arguments.operations[0]?.op !== "insert") invalid.push("invalid prepare");
       const review = {
         title: "Preview", owner: userId, branch: binding.branch, base_head_sha: head,
         operations: [{
-          kind: "open_account", diff: "review-only", warning: "review notice", risk: "high",
+          type: "insert", kind: "open", summary: "Insert open", diff: outcome === "wrong_edit" ? "review-only" : input.arguments.operations[0].directive, warning: "review notice", risk: "high",
           current_balance: "before", target_balance: "after", adjustment: "change", ...canary,
         }],
-        target_files: ["data/agent_inc/fixture.bean"], validation: { status: "validated", ...canary },
+        target_files: ["data/agent_inc/fixture.bean"], validation, impact,
         ...(outcome !== "missing_diff" && { diff: patch }), ...canary,
       };
       const action = {
@@ -155,8 +166,8 @@ try {
         digest: "fixture", signature: "fixture", expires_at: new Date(Date.now() + 120_000).toISOString(),
         display: { kind: "change_set_preview", review },
         execution_spec: {
-          runtime_binding: { owner: userId, deployment: initial, branch: binding.branch, base_head_sha: head },
-          mutation_plan: { preconditions: [canary] },
+          runtime_binding: { owner: userId, management_id: input.management_id, deployment: initial, branch: binding.branch, base_head_sha: head },
+          mutation_plan: { preconditions: [canary], output_digest: "0".repeat(64), operations: [{}] },
         },
       };
       return Response.json({ ...snapshot, status: "approval_required", review, base_head_sha: head, action });
@@ -177,40 +188,50 @@ try {
       });
       return Response.json({ status: "error", error: { code: outcome, message: "sensitive-fixture" } });
     }
-    if (!capabilities.includes(input.operation) || !full.slice(1, 5).includes(input.operation)
+    if (!capabilities.includes(input.operation) || !reads.includes(input.operation)
       || JSON.stringify(input.binding) !== JSON.stringify(initial) || !input.request_id.startsWith("mcp-check-")) {
       invalid.push("forbidden dispatch");
     }
+    if (outcome === "transport") throw new Error("sensitive-fixture");
     if (privateError) return Response.json({ status: "error", error: { code: "FAILED", message: "sensitive-fixture" } });
     if (onQuery) await onQuery();
-    const page = { count: pageSize, total: pageSize + 1, ...canary };
-    const results = { ...page, status: "SUCCESS", truncated: true, omitted: 1, error: null };
+    const snap = { ...snapshot, ...canary };
     const limit = input.arguments.limit ?? 20;
-    if (input.operation === "run_report") {
-      const report_kind = input.arguments.report_kind;
-      const row = report_kind === "account_activity" ? summary
-        : ["account_balance", "trial_balance"].includes(report_kind)
-          ? { account: "sample", balance: "1 USD", ...canary }
-          : { account: "sample", total: "1 USD", ...canary };
+    const total = pageSize + (pageSize >= limit ? 1 : 0);
+    const page = { count: pageSize, total, truncated: total > pageSize };
+    if (input.operation === "ledger_status") {
+      if (onPreflight) await onPreflight(input.arguments.include_guide === true);
       return Response.json({
-        ...snapshot, report_kind, rows: Array(pageSize).fill(row), ...page,
-        ...(report_kind !== "account_activity" && { truncated: true }),
+        ...snap, preflight: { status: "CLEAN", error_count: 0, ...canary },
+        ledger: {
+          entry_path: "data/main.beancount", sidecar_main_path: "data/agent_inc/main.beancount",
+          sidecar_write_dir: "data/agent_inc", included_file_count: 2, operating_currencies: ["USD"],
+          as_of: "2026-07-01",
+          account_types: { assets: "Money", liabilities: "Liabilities", equity: "Equity", income: "Income", expenses: "Expenses" },
+          directive_kinds: ["open", "transaction"], booking: "STRICT", processing_mode: "default", max_operations: 128,
+          max_argument_bytes: 98304, ...canary,
+        },
+        ...(guideEnabled && { guide: {
+          version: 1, state: "available", digest: guideDigest, text: privateRule, ...canary,
+        } }),
       });
     }
-    if (input.operation === "search_accounts") return Response.json({ ...snapshot, ...canary, result: {
-      ...results, query: "sample", account_type: "", lifecycle_status: "open", limit,
-      candidates: Array(pageSize).fill(candidate),
-    } });
-    if (input.operation === "search_transactions") return Response.json({ ...snapshot, ...canary, result: {
-      ...results, rows: Array(pageSize).fill(summary),
-      filters_applied: { account: null, date_from: null, date_to: null, narration_contains: null, limit, ...canary },
-    } });
-    const transaction = {
-      ...summary, directive: "fixture", revision_fingerprint: "sha256:" + "3".repeat(64), source_path: sourcePath,
-      source_start_line: 3, source_end_line: 7, tags: [], links: [], metadata: canary, postings: [posting],
-    };
-    return Response.json({ ...snapshot, ...canary, result: {
-      ...results, ...transaction, count: 1, total: 1, truncated: false, omitted: 0, transaction, rows: [transaction],
+    if (input.operation === "ledger_accounts") return Response.json({
+      ...snap, ...page, as_of: "2026-07-01", offset: 0, rows: Array(pageSize).fill(candidate),
+    });
+    if (input.operation === "ledger_directives") return Response.json({
+      ...snap, ...page, offset: 0, rows: Array(pageSize).fill(summary),
+    });
+    if (input.operation === "ledger_inventory") return Response.json({
+      ...snap, account: "sample", before: null, descendants: false,
+      units: { USD: "1" }, positions: [{ account: "sample", number: "1", currency: "USD", cost: null, ...canary }],
+    });
+    if (input.operation === "ledger_simulate") return Response.json({ ...snap, validation, impact });
+    if (input.operation === "ledger_query") return Response.json({ ...snap, count: 1, rows: [{ value: "1 USD" }] });
+    return Response.json({ ...snap, entry: {
+      ...summary, directive: "fixture", revision: "sha256:" + "3".repeat(64),
+      source: { path: sourcePath, start: 3, end: 7, ...canary }, metadata: canary,
+      accounts: ["sample"], postings: [posting],
     } });
   };
   const credentials = { email: "fixture@example.test", password: randomBytes(24).toString("hex") };
@@ -238,14 +259,20 @@ try {
   assert.equal(status.headers["cache-control"], "no-store");
   assert(!status.body.includes("sensitive-fixture"));
   assert.deepEqual(status.json().binding, initial);
-  assert.deepEqual(status.json().capabilities, { developer_token: true, oauth: false, scopes: ["ledger:read"], tools: reads });
+  assert.equal((await get(base)).json().guide_binding, null);
+  assert.deepEqual(status.json().capabilities, {
+    developer_token: true, oauth: false, scopes: ["ledger:read"], tools: reads.filter(name => name !== "ledger_simulate"),
+  });
+  // The remaining scenarios exercise an owner-approved layout.
+  await db.query("UPDATE workspaces SET management_enabled=true WHERE id=$1", [owner.workspace.id]);
   for (const key of ["repository_id", "repo", "source_id", "branch", "binding", "workspace_id", "config_version"]) {
     assert.equal((await post(base, { label: "Test", [key]: "other" })).statusCode, 400);
   }
 
   step = "create and constrain standalone connections";
+  assert.equal((await post(base, { label: "Fixture", expected_binding: { ...initial, branch: "old" } })).statusCode, 409);
   const create = async () => {
-    const result = await post(base, { label: "Fixture" });
+    const result = await post(base, { label: "Fixture", expected_binding: initial });
     assert.equal(result.statusCode, 201);
     const row = result.json().connection;
     assert.deepEqual(row.binding, initial);
@@ -340,29 +367,35 @@ try {
   };
   assert.deepEqual(await discover(), [...reads].sort());
   const call = (name: string, args = {}) => rpc(first.token, "tools/call", { name, arguments: args });
-  for (const [index, args] of [{}, { query: "sample" }, { limit: 1 }, { transaction_ref: "synthetic" }, { report_kind: "trial_balance" }].entries()) {
-    step = "read " + reads[index];
-    const result = await call(reads[index], args);
+  const example = { op: "insert", directive: "2026-01-03 open Expenses:Fixture USD" };
+  const argsByTool: Record<string, object> = {
+    ledger_status: {}, ledger_accounts: { query: "sample" }, ledger_directives: { limit: 1 },
+    ledger_get_directive: { ref }, ledger_inventory: { account: "sample" },
+    ledger_query: { bql: "SELECT account" }, ledger_simulate: { operations: [example] },
+  };
+  for (const name of reads) {
+    step = "read " + name;
+    const result = await call(name, argsByTool[name]);
     assert.equal(result.statusCode, 200);
     assert(!result.body.includes("sensitive-fixture"));
     const data = JSON.parse(result.json().result.content[0].text);
     assert.equal(data.head_sha, head);
     assert.equal(data.branch, initial.branch);
-    if (index === 0) assert.deepEqual(data.capabilities, reads);
-    if (index === 1) assert.equal(data.result.candidates[0].account_name, candidate.account_name);
-    if (index === 2) assert.equal(data.result.rows[0].postings[0].amount, summary.postings[0].amount);
-    if (index === 3) {
-      assert.equal(data.result.transaction.postings[0].cost_basis.number, posting.cost_basis.number);
-      assert.equal(data.result.rows[0].source_path, sourcePath);
-      assert.equal(data.result.directive, "fixture");
+    if (name === "ledger_status") assert.equal(data.ledger.max_operations, 128);
+    if (name === "ledger_accounts") assert.equal(data.rows[0].account_name, candidate.account_name);
+    if (name === "ledger_directives") assert.equal(data.rows[0].ref, ref);
+    if (name === "ledger_get_directive") {
+      assert.equal(data.entry.postings[0].cost_basis.number, posting.cost_basis.number);
+      assert.equal(data.entry.source.path, sourcePath);
+      assert.equal(data.entry.directive, "fixture");
     }
-    if (index === 4) assert.equal(data.rows[0].balance, "1 USD");
+    if (name === "ledger_query") assert.equal(data.rows[0].value, "1 USD");
+    if (name === "ledger_inventory") assert.equal(data.units.USD, "1");
+    if (name === "ledger_simulate") assert.equal(data.impact.positions.total, 0);
   }
   step = "nested result projections and query bounds";
   for (const [name, args] of [
-    ["ledger_accounts", { query: "sample" }], ["ledger_transactions", {}],
-    ...["trial_balance", "account_balance", "income_statement", "cash_flow", "account_activity"]
-      .map(report_kind => ["ledger_report", { report_kind }] as const),
+    ["ledger_accounts", { query: "sample" }], ["ledger_directives", {}],
   ] as const) {
     pageSize = 100;
     const valid = await call(name, { ...args, limit: 100 });
@@ -377,7 +410,7 @@ try {
   }
   pageSize = 1;
   sourcePath = "/private/sensitive-fixture";
-  const unsafePath = await call("ledger_transaction_get", { transaction_ref: "synthetic" });
+  const unsafePath = await call("ledger_get_directive", { ref });
   assert(unsafePath.json().result.isError && !unsafePath.body.includes("sensitive-fixture"));
   sourcePath = "data/fixture.bean";
   step = "closed tool surface";
@@ -388,8 +421,8 @@ try {
   }
   const injected = (await call("ledger_accounts", { query: "sample", repo: { url: "other" } })).json();
   assert(injected.error || injected.result?.isError);
-  capabilities = ["preflight", "run_report", "prepare_change_set"];
-  assert.deepEqual(await discover(), ["ledger_report", "ledger_status"]);
+  capabilities = ["preflight", "ledger_status", "ledger_query", "prepare_change_set"];
+  assert.deepEqual(await discover(), ["ledger_query", "ledger_status"]);
   const unavailable = (await call("ledger_accounts", { query: "sample" })).json();
   assert(unavailable.error || unavailable.result?.isError);
   assert(operations.slice(before).every(operation => operation === "preflight"));
@@ -398,6 +431,10 @@ try {
   const failed = await call("ledger_accounts", { query: "sample" });
   assert(failed.json().result.isError && !failed.body.includes("sensitive-fixture"));
   privateError = false;
+  outcome = "transport";
+  const unexpected = await call("ledger_query", { bql: "SELECT account" });
+  assert(unexpected.json().result.isError && !unexpected.body.includes("sensitive-fixture"));
+  outcome = "ok";
 
   step = "review-capable runtime and explicit proposal grant";
   const scopes = ["ledger:read", "ledger:propose"];
@@ -426,7 +463,7 @@ try {
     const { error, result } = response.json();
     return error || result?.isError ? null : JSON.parse(result.content[0].text);
   };
-  const proposalArgs = { operations: [{ kind: "open_account", account_name: "Expenses:Fixture", open_date: "2026-01-03", currency: "USD" }] };
+  const proposalArgs = { expected_head_sha: head, operations: [example] };
   const prepare = async (token = reviewed.token) => {
     const data = await attempt("prepare_change_set", proposalArgs, token);
     assert.equal(data?.status, "approval_required");
@@ -445,7 +482,9 @@ try {
   assert(!invalidPreview.body.includes("sensitive-fixture"));
   const failure = JSON.parse(invalidPreview.json().result.content[0].text);
   assert.equal(failure.error.code, "VALIDATION_FAILED");
-  assert.deepEqual(failure.error.details, { operation_index: 0 });
+  assert.deepEqual(failure.error.details, { operation_index: 0, path: "operations[0]" });
+  outcome = "wrong_edit";
+  assert.equal(await attempt("prepare_change_set", proposalArgs), null);
   outcome = "missing_diff";
   assert.equal(await attempt("prepare_change_set", proposalArgs), null);
   assert.equal((await db.query("SELECT 1 FROM mcp_proposals")).rowCount, 0);
@@ -463,8 +502,7 @@ try {
   assert(!/sensitive-fixture|runtime_seal|canonical_action/.test(detail.body));
   assert.equal(detail.json().proposal.review.diff, patch);
   assert.deepEqual(detail.json().proposal.review.operations, [{
-    kind: "open_account", diff: "review-only", warning: "review notice", risk: "high",
-    current_balance: "before", target_balance: "after", adjustment: "change",
+    type: "insert", kind: "open", summary: "Insert open", diff: example.directive, warning: "review notice", risk: "high",
   }]);
   assert.equal(detail.json().csrf_token, browser["x-csrf-token"]);
   assert.deepEqual(operations.slice(beforeReview), ["preflight"]);
@@ -475,9 +513,37 @@ try {
     assert.equal((await mutate({ ...browser, "x-csrf-token": "bad" })).statusCode, 403);
     assert.equal((await post(path + "/" + action, { sealed_action: canary })).statusCode, 400);
   }
-  assert.equal((await post(path + "/reject")).json().proposal.status, "rejected");
+  const { pendingBodies } = await import("../src/lib/standalone-proposal-memory.js");
+  const dismissed = (await post(path + "/reject")).json().proposal;
+  assert.equal(dismissed.status, "rejected");
+  assert.match(dismissed.review_revision, /^[a-f0-9]{64}$/);
+  assert.equal(dismissed.review_revision, detail.json().proposal.review_revision);
+  assert.equal(dismissed.review, null);
+  assert.equal(pendingBodies.read(proposal_id), undefined);
+  assert.equal(pendingBodies.issuer(proposal_id), undefined);
+  assert.equal((await get(path)).json().proposal.review_revision, dismissed.review_revision);
   assert.equal((await post(path + "/approve")).statusCode, 409);
   assert.equal((await get(path)).json().proposal.review, null);
+  assert.equal(applies.length, 0);
+
+  step = "MCP preflight permanently retires a read-only remount";
+  const beforeMount = await prepare();
+  const version = async () => (await db.query(
+    "SELECT management_enabled, management_version FROM workspaces WHERE id=$1", [owner.workspace.id])).rows[0];
+  const previous = await version();
+  assert.equal(previous.management_enabled, true);
+  const guideBinding = (await get(base)).json().guide_binding;
+  assert.match(guideBinding, /^[0-9a-f]{64}$/);
+  mountedReadOnly = true;
+  const reduced = (await get("/mcp/ledger")).json();
+  assert.equal((await get(base)).json().guide_binding, null);
+  assert.deepEqual(reduced.capabilities.scopes, ["ledger:read"]);
+  assert.equal((await version()).management_enabled, false);
+  assert.notEqual((await version()).management_version, previous.management_version);
+  mountedReadOnly = false;
+  assert.deepEqual((await get("/mcp/ledger")).json().capabilities.scopes, ["ledger:read"]);
+  await db.query("UPDATE workspaces SET management_enabled=true WHERE id=$1", [owner.workspace.id]);
+  assert.equal((await post(beforeMount.path + "/approve")).statusCode, 409);
   assert.equal(applies.length, 0);
 
   step = "owner revalidation and token revocation";
@@ -517,7 +583,6 @@ try {
   assert.equal(applies.length, 0);
 
   const { sweepStandaloneProposals } = await import("../src/db/standalone-proposals.js");
-  const { pendingBodies } = await import("../src/lib/standalone-proposal-memory.js");
   for (const [mode, expected, code] of [
     ["ok", "succeeded", null], ["CONCURRENT_REVISION", "failed", "HEAD_CONFLICT"],
     ["PUBLICATION_CONFLICT", "failed", "HEAD_CONFLICT"], ["PUSH_REJECTED", "failed", "PUSH_REJECTED"],
@@ -531,6 +596,8 @@ try {
     step = "publish once, recover receipt: " + mode;
     outcome = mode;
     const proposal = await prepare();
+    const revision = (await get(proposal.path)).json().proposal.review_revision;
+    assert.match(revision, /^[0-9a-f]{64}$/);
     const beforeApproval: number = applies.length;
     const approve = () => post(proposal.path + "/approve", { idempotency_key: randomBytes(16).toString("hex") });
     const results = await Promise.all([approve(), approve()]);
@@ -539,6 +606,11 @@ try {
     const operation_id: string = applies[beforeApproval];
     assert(results.every(result => result.json().operation.id === operation_id));
     assert(!pendingBodies.read(proposal.proposal_id));
+    if (expected === "succeeded") {
+      const completed = (await get(proposal.path)).json().proposal;
+      assert.equal(completed.review_revision, revision);
+      assert.equal(completed.review, null);
+    }
     const op = await attempt("operation_get", { operation_id });
     assert.equal(op.status, expected);
     assert.equal(op.failure_code, code);
@@ -560,23 +632,30 @@ try {
     const rows = (await db.query(`SELECT * FROM ${table}`)).rows;
     assert(rows.length && !/sensitive-fixture|review-only|runtime_seal|canonical_action/.test(JSON.stringify(rows)));
   }
-  step = "guide capability, default inclusion, opt-out and revision checks";
+  step = "guide capability, explicit inclusion and revision checks";
   outcome = "ok";
   const add = { action: "add", after: privateRule, expected_head_sha: head };
   assert.equal(await attempt("prepare_guide_change", add), null);
-  assert.equal(await attempt("prepare_change_set", { ...proposalArgs, expected_head_sha: head }), null);
+  const noGuide = await attempt("prepare_change_set", proposalArgs);
+  assert.equal(noGuide.status, "approval_required");
+  assert.equal((await post("/mcp/proposals/" + noGuide.proposal.id + "/reject")).statusCode, 200);
   assert.equal((await attempt("ledger_status", {})).guide, undefined);
   guideEnabled = true;
   const withGuide = (await rpc(reviewed.token, "tools/list")).json().result.tools;
   assert(withGuide.some((tool: { name: string }) => tool.name === "prepare_guide_change"));
   const statusTool = withGuide.find((tool: { name: string }) => tool.name === "ledger_status");
-  assert.equal(statusTool.inputSchema.properties.include_guide.default, true);
+  assert.equal(statusTool.inputSchema.properties.include_guide.default, false);
+  for (const [name, definition] of Object.entries(catalog)) {
+    const actual = withGuide.find((t: { name: string }) => t.name === name);
+    assert.deepEqual(actual.inputSchema, definition.inputSchema, "schema drift for " + name);
+    assert.equal(actual.description, definition.description, "description drift for " + name);
+  }
   assert(!statusTool.inputSchema.required?.includes("include_guide"));
   assert((await get("/mcp/ledger")).json().capabilities.tools.includes("prepare_guide_change"));
   const metadata = { version: 1, state: "available", digest: guideDigest };
   const expectedGuide = { ...metadata, text: privateRule };
-  assert.deepEqual((await attempt("ledger_status", {})).guide, expectedGuide);
-  assert.deepEqual((await attempt("ledger_status", {}, first.token)).guide, expectedGuide);
+  assert.deepEqual((await attempt("ledger_status", {})).guide, metadata);
+  assert.deepEqual((await attempt("ledger_status", {}, first.token)).guide, metadata);
   assert.deepEqual((await attempt("ledger_status", { include_guide: true }, first.token)).guide, expectedGuide);
   assert.deepEqual((await attempt("ledger_status", { include_guide: false }, first.token)).guide, metadata);
   assert.equal(await attempt("ledger_status", { include_guide: "false" }), null);
@@ -584,7 +663,7 @@ try {
   onPreflight = async includeGuide => {
     if (includeGuide) await db.query("UPDATE mcp_developer_tokens SET revoked_at=NOW() WHERE id=$1", [temporary.id]);
   };
-  const revoked = await rpc(temporary.token, "tools/call", { name: "ledger_status", arguments: {} });
+  const revoked = await rpc(temporary.token, "tools/call", { name: "ledger_status", arguments: { include_guide: true } });
   onPreflight = undefined;
   assert.equal(revoked.statusCode, 401);
   assert(!revoked.body.includes(privateRule));
@@ -606,12 +685,14 @@ try {
   assert(!JSON.stringify([guideResult, guideSummary]).includes(privateRule));
   const preview = (await get(guidePath)).json().proposal;
   assert.equal(preview.action_type, "guide_change");
+  assert.match(preview.review_revision, /^[a-f0-9]{64}$/);
   assert.equal(preview.review.guide.after, privateRule);
   assert.equal(preview.review.diff, patch);
   assert.equal((await post(guidePath + "/undo")).statusCode, 409);
   const appliedBefore = applies.length;
   const publication = await post(guidePath + "/approve");
   assert.equal(publication.json().operation.status, "succeeded");
+  assert.equal(publication.json().proposal.review_revision, preview.review_revision);
   assert.equal(applies.length, appliedBefore + 1);
   assert(!publication.body.includes(privateRule));
   head = "c".repeat(40);
@@ -628,6 +709,11 @@ try {
   assert.equal(stored.rowCount, 2);
   assert(!JSON.stringify(stored.rows).includes(privateRule));
   assert(stored.rows.every(row => row.encrypted_payload === null && row.payload_storage === "memory"));
+  await db.query("UPDATE mcp_developer_tokens SET revoked_at=now() WHERE id=$1", [reviewed.id]);
+  const revokedReceipt = (await get(guidePath)).json().proposal;
+  assert.equal(revokedReceipt.review_revision, null);
+  assert.equal(revokedReceipt.review, null);
+  assert.equal(revokedReceipt.status, "succeeded");
   guideEnabled = false;
   reviewDiff = false;
 
@@ -638,7 +724,7 @@ try {
     assert.equal(ledger.status, "binding_changed");
     assert.deepEqual(ledger.binding, initial);
     assert.deepEqual(ledger.capabilities.tools, []);
-    assert.equal((await post(base, { label: "Stale" })).statusCode, 409);
+    assert.equal((await post(base, { label: "Stale", expected_binding: initial })).statusCode, 409);
     assert.equal((await post(url + "/developer-token")).statusCode, 409);
     assert.equal((await rpc(first.token, "tools/list")).statusCode, 403);
     assert.equal((await call("ledger_status")).statusCode, 403);
@@ -676,7 +762,7 @@ try {
     binding = { ...initial, branch: "new" };
     if (!(await configureStandaloneOwner("rebind", credentials)).ok) invalid.push("rebind");
   };
-  assert.equal((await post(base, { label: "Old session" })).statusCode, 409);
+  assert.equal((await post(base, { label: "Old session", expected_binding: initial })).statusCode, 409);
   onPreflight = undefined;
   assert.equal((await get(base)).statusCode, 401);
   assert.equal((await rpc(active.token, "tools/list", {}, last)).statusCode, 401);

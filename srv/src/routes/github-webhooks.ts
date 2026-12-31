@@ -34,7 +34,7 @@ export default async function githubWebhookRoutes(app: FastifyInstance): Promise
     }
     // Ignore authenticated event types this endpoint does not consume so an
     // arbitrary header value cannot enter structured operational logs.
-    if (event !== "installation" && event !== "installation_repositories") {
+    if (!["installation", "installation_repositories", "github_app_authorization"].includes(event)) {
       return reply.code(202).send({ accepted: true });
     }
 

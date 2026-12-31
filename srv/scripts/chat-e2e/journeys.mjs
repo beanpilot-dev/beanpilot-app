@@ -3,11 +3,34 @@ import assert from "node:assert/strict";
 const prompt = "First **message**\n\n  <draft>";
 const title = "Fixture conversation";
 
+// Chromium can deliver the full no-store SSE body to fetch while refusing
+// Network.getResponseBody over CDP. Check a clone in this synthetic page
+// without changing caching, intercepting chunks or issuing a second POST.
+export async function observeChat(page) {
+  await page.addInitScript(() => {
+    const fetch = window.fetch;
+    window.fetch = (...args) => {
+      const request = fetch(...args);
+      if (args[0] === "/api/chat") {
+        window.fixtureStream = request.then(res => res.clone().text()).catch(() => "");
+      }
+      return request;
+    };
+  });
+}
+
+export async function readChat(page, response) {
+  assert(response.ok() && response.headers()["cache-control"] === "no-store");
+  return page.evaluate(() => window.fixtureStream);
+}
+
 async function expectDraft(page, origin) {
   await page.waitForURL(origin + "/playground");
   await page.locator(".conversation-empty").waitFor();
   await page.locator(".sidebar [aria-current=page]").filter({ hasText: "New conversation" }).waitFor();
   const input = page.getByRole("textbox");
+  // The draft can render while the ledger guide is still loading.
+  await input.and(page.locator(":enabled")).waitFor();
   assert(await input.isEditable() && await input.inputValue() === "");
   assert(await page.locator(".tl-entry").count() === 0);
 }
@@ -20,7 +43,7 @@ async function expectTranscript(page, url) {
   await page.locator(".sidebar [aria-current=page]").getByText(title, { exact: true }).waitFor();
 }
 
-async function reloadHistory(page, origin, id) {
+export async function reloadHistory(page, origin, id) {
   // Finishing a chat can trigger the same history URL in the old document.
   const navigation = page.waitForEvent("framenavigated", (frame) => frame === page.mainFrame());
   const [request] = await Promise.all([
@@ -48,7 +71,7 @@ export async function firstMessage(page, origin, api) {
   ]);
   const payload = chat.request().postDataJSON();
   assert(!payload.context_id && payload.client_request_id && payload.message === prompt);
-  assert(chat.ok() && (await chat.text()).trim().endsWith("data: [DONE]"));
+  assert((await readChat(page, chat)).trim().endsWith("data: [DONE]"));
   const created = (await conversations()).filter((item) => !previous.has(item.id));
   assert(created.length === 1);
   const { id } = created[0];
@@ -86,12 +109,12 @@ export async function leaveBeforeFirstId(page, origin, api) {
   try {
     await Promise.all([page.waitForRequest(endpoint), page.getByRole("textbox").press("Enter")]);
     await page.locator('.sidebar a[href="/mcp"]').click();
-    await page.locator(".mcp-management--detailed").waitFor();
+    await page.locator("#mcp-connections").waitFor();
   } finally {
     gate.resolve();
   }
   const response = await page.waitForResponse(endpoint);
-  assert(response.ok() && (await response.text()).trim().endsWith("data: [DONE]"));
+  assert((await readChat(page, response)).trim().endsWith("data: [DONE]"));
   const created = (await conversations()).filter((item) => !previous.has(item.id));
   assert(created.length === 1);
   const path = "/conversations/" + created[0].id;
@@ -120,8 +143,13 @@ export async function navigateConversations(page, origin, id) {
   const input = page.getByRole("textbox");
   await input.fill("Unsent draft");
   await page.locator('.sidebar a[href="/mcp"]').click();
-  await page.locator(".mcp-management--detailed").waitFor();
-  await page.locator(".mcp-management__overview-link").click();
+  await page.locator("#mcp-connections").waitFor();
+  await page.getByRole("heading", { name: "MCP connections", exact: true }).waitFor();
+  // This fixture intentionally omits the GitHub health check. Retain the
+  // dependency warning, with no ledger summary between Add and the list.
+  await page.locator(".mcp-management__heading + .mcp-management__dependency ~ .mcp-management__list-heading").waitFor();
+  assert(!await page.locator(".mcp-management__ledger").count());
+  await page.locator('.sidebar a[href="/"]').click();
   await page.locator(".workspace-overview__heading").waitFor();
   await page.locator(".sidebar__add").click();
   await expectDraft(page, origin);
@@ -161,10 +189,10 @@ async function checkLateTitle(page, origin, releaseTitle) {
   const input = page.getByRole("textbox");
   await input.fill("fixture-late-title");
   const [chat] = await Promise.all([
-    page.waitForEvent("requestfinished", (request) => request.url() === origin + "/api/chat"),
+    page.waitForResponse(origin + "/api/chat"),
     input.press("Enter"),
   ]);
-  const stream = await (await chat.response()).text();
+  const stream = await readChat(page, chat);
   assert(stream.trim().endsWith("data: [DONE]") && !stream.includes("conversation_title_updated"));
   await page.waitForURL(origin + "/conversations/*");
   const url = page.url();
@@ -189,25 +217,29 @@ async function checkLateTitle(page, origin, releaseTitle) {
 }
 
 async function expectDiscarded(page) {
-  await page.getByRole("article").getByText("Discarded", { exact: true }).waitFor();
+  await page.getByRole("status").getByText("Discarded", { exact: true }).waitFor();
   await page.locator(".ui-action-event").waitFor();
   assert(await page.locator(".review-composer__actions").count() === 0);
+  // The model recipient and guide binding are rechecked after a decision.
+  await page.locator("textarea:enabled").waitFor();
   assert(await page.getByRole("textbox").isEditable());
 }
 
 export async function discardPreview(page, origin, id, actionId) {
   await page.goto(origin + "/conversations/" + id);
   await page.locator(".review-composer__commit").waitFor();
+  assert.equal(await page.getByRole("textbox").count(), 1);
+  const review = page.getByRole("article").filter({ has: page.locator(".review-composer__commit") });
   const row = page.locator(`.sidebar [href="/conversations/${id}"]`);
   await row.locator(".sidebar__item__badge").waitFor();
   const [response] = await Promise.all([
     page.waitForResponse(origin + "/api/pending-actions/" + actionId + "/discard"),
-    page.getByRole("button", { name: "Discard pending action" }).click(),
+    review.getByRole("button", { name: "Reject", exact: true }).click(),
   ]);
   assert(response.ok() && (await response.json()).pending_action.state === "discarded");
   await expectDiscarded(page);
   await page.locator('.sidebar a[href="/mcp"]').click();
-  await page.locator(".mcp-management--detailed").waitFor();
+  await page.locator("#mcp-connections").waitFor();
   await row.locator(".sidebar__item__badge").waitFor({ state: "detached" });
   await row.click();
   await expectDiscarded(page);

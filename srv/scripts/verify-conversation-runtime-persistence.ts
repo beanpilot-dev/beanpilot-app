@@ -2,6 +2,11 @@ import dotenv from "dotenv";
 import Fastify from "fastify";
 import { and, eq } from "drizzle-orm";
 import { auth } from "../src/lib/auth.js";
+import { config } from "../src/config.js";
+import { approvalInput } from "./approval-fixture.js";
+import { currentHostedLedger } from "../src/db/hosted-ledger.js";
+import { seedHostedLedger } from "./hosted-ledger-fixture.js";
+import { createConversation } from "../src/db/conversations.js";
 import { getDb } from "../src/db/drizzle.js";
 import { closePool, getPool } from "../src/db/pool.js";
 import {
@@ -11,6 +16,8 @@ import {
   listConversationMessages,
   ONBOARDING_WELCOME_PROMPT_SOURCE,
   pendingActionSummaryBlock,
+  readReviewMessages,
+  hasResolutionReceipt,
   structuredMessagesToHistory,
   textBlock,
   uiActionBlock,
@@ -24,7 +31,7 @@ import {
   listActivePendingActions,
   resolvePendingActionApplied,
   summarizePendingAction,
-  supersedeActivePendingActionsForWorkflow,
+  resolveReviewedBatch,
   getPendingAction,
 } from "../src/db/workflows.js";
 import {
@@ -37,6 +44,7 @@ import {
 } from "../src/db/agent-runs.js";
 import { assembleConversationContext, loadContextWindow } from "../src/services/conversation-context.js";
 import {
+  appendPendingActionBatchUserReceipts,
   appendPendingActionResolutionMessage,
   appendPendingActionUserReceipt,
   buildPendingActionResolutionHistory,
@@ -62,7 +70,7 @@ const suffix = `${process.pid}_${Date.now()}`;
 const userId = `verify_user_${suffix}`;
 const workspaceId = `verify_workspace_${suffix}`;
 const memberId = `verify_member_${suffix}`;
-const conversationId = `verify_conversation_${suffix}`;
+let conversationId = "";
 
 const app = Fastify({ logger: false });
 const originalGetSession = auth.api.getSession;
@@ -78,8 +86,16 @@ try {
   assertEqual(empty.updated_at, null, "empty history has no timestamp");
   assertEqual(empty.last_client_request_id, null, "empty history has no request id");
 
+  await getPool().query("UPDATE workspaces SET management_enabled=TRUE WHERE id=$1", [workspaceId]);
+  const ledger = await currentHostedLedger({ userId, workspaceId });
+  if (!ledger?.ledger.management_id) throw new Error("Missing test management binding");
+  const target = {
+    owner: userId, branch: ledger.branch, managementId: ledger.ledger.management_id,
+    hosted: { url: "https://github.com/" + ledger.repository + ".git", ledger: ledger.ledger },
+  };
+  const workflow = await createWorkflow({ conversationId, workspaceId, protocolMode: "pending_action" });
   const run = await startAgentRunWithMessage({
-    conversationId,
+    conversationId, workflowId: workflow.id,
     message: {
       role: "user",
       blocks: [textBlock("Record lunch")],
@@ -101,30 +117,9 @@ try {
   assertEqual(run.reused, false, "first run is new");
   assertEqual(run.message?.sequence, 1, "trigger message sequence");
 
-  const workflow = await createWorkflow({
-    conversationId,
-    workspaceId,
-    protocolMode: "pending_action",
-    createdByRunId: run.run.id,
-  });
   const pendingAction = await createPendingAction({
-    workflowId: workflow.id,
-    conversationId,
-    workspaceId,
-    creatingRunId: run.run.id,
-    actionType: "verify_action",
-    schemaVersion: "verify-v1",
-    idempotencyKey: `verify_action_${suffix}`,
-    opaquePayload: {
-      action_type: "verify_action",
-      schema_version: "verify-v1",
-      execution_spec: { operation: "verify" },
-    },
-    displaySummary: {
-      summary: "Prepared verification action",
-      diff: "+ verification action",
-    },
-    expiresAt: new Date(Date.now() + 15 * 60 * 1000),
+    workflowId: workflow.id, conversationId, workspaceId, creatingRunId: run.run.id,
+    ...await approvalInput(target),
   });
   const pendingSummary = summarizePendingAction(pendingAction.action);
   const assistantPreview = await appendConversationMessage({
@@ -141,8 +136,8 @@ try {
   const liveHistory = await fetchHistory();
   assertEqual(liveHistory.last_client_request_id, run.run.client_request_id, "reconnect matches active run");
   assertEqual(liveHistory.agent_runs[0].status, "running", "reconnect keeps polling active run");
-  assertEqual(liveHistory.requires_user_input, true, "active approval requires user input");
-  assertEqual(liveHistory.active_pending_action.id, pendingSummary.id, "active approval recovered");
+  assertEqual(liveHistory.requires_user_input, false, "preparing preview is not actionable");
+  assertEqual(liveHistory.active_pending_action, null, "wait for the full assistant reply");
   assertEqual(liveHistory.updated_at, assistantPreview.updated_at, "timestamp covers latest preview");
   const nonAsciiAction = await createVerificationPendingAction("non_ascii_digest", {
     pending_action_id: "pa_123",
@@ -171,6 +166,9 @@ try {
     finalAssistantMessageId: assistantPreview.id,
     phase: "preview_completed",
   });
+  const ready = await fetchHistory();
+  assertEqual(ready.requires_user_input, true, "active approval requires user input");
+  assertEqual(ready.active_pending_action.id, pendingSummary.id, "active approval recovered");
   await recordRunActivity({
     runId: run.run.id,
     eventId: "agent_run_started",
@@ -403,6 +401,35 @@ try {
     true,
     "pending action projected as non-executable context",
   );
+  // Both independent previews may have identical display text. A revision
+  // must refer to the selected turn even when a newer preview is in context.
+  const proposals = ["private-action-one", "private-action-two"].map(id => ({
+    ...pendingSummary, id, display_summary: {},
+  }));
+  for (const index of [0, 1]) {
+    const selected = proposals[index];
+    const projection = await assembleConversationContext({
+      conversationId, trigger: "Please change the date", model: "verify-model", promptVersion: "verify-context-v1",
+      messages: [
+        ...proposals.flatMap((proposal, i) => [
+          { ...assistantPreview, sequence: 2 * i + 1, role: "user" as const, source: "user",
+            blocks: [textBlock(`Request ${i}`)] },
+          { ...assistantPreview, sequence: 2 * i + 2, blocks: [pendingActionSummaryBlock(proposal)] },
+        ]),
+        { ...assistantPreview, sequence: 5, role: "system", source: "ui_action",
+          blocks: [uiActionBlock({ action: "request_changes", text: "Changes requested", pendingActionId: selected.id })] },
+        { ...assistantPreview, sequence: 6, source: "pending_action_resolution",
+          blocks: [pendingActionSummaryBlock({ ...selected, state: "superseded" }, "Superseded")] },
+      ],
+    });
+    const projected = projection.messages.slice(-6);
+    const refs = projected.map(m => m.content.match(/\[review [0-9a-f]{16}\]/)?.[0]);
+    assertEqual(Boolean(refs[1] && refs[3] && refs[1] !== refs[3]), true, "independent preview references");
+    assertEqual(refs[4], refs[index * 2 + 1], "the decision points to the exact preview");
+    assertEqual(refs[5], refs[4], "the outcome points to the same preview");
+    assertEqual(projection.messages.filter(m => m.role === "user").length, 2, "original requests are not repeated");
+    assertEqual(JSON.stringify(projection.messages).includes("private-action-"), false, "action ids are not model input");
+  }
   assertEqual(
     assembled.messages.some((message) => message.content.includes("agent_run_started")),
     false,
@@ -448,13 +475,16 @@ try {
   };
   const blockedRevision = await app.inject({
     method: "POST", url: `/workflows/${revision.workflowId}/request-changes-all`,
+    headers: { origin: config.frontendUrl, cookie: "mcp_csrf=verify_" + suffix, "x-csrf-token": "verify_" + suffix },
     payload: { idempotency_key: revision.resolutionIdempotencyKey },
   });
   assertEqual(blockedRevision.statusCode, 409, "in-flight review blocks batch revision");
-  assertEqual(blockedRevision.json().error.code, "PENDING_ACTION_IN_PROGRESS", "revision conflict code");
+  assertEqual(blockedRevision.json().error.code, "PENDING_ACTION_CONFLICT", "revision conflict code");
   assertEqual((await getPendingAction(concurrentClaimAction.id))?.claim_id, winningClaim.action.claim_id, "claim retained");
   const revisable = await createVerificationPendingAction("batch_revision");
-  const changed = await supersedeActivePendingActionsForWorkflow({ ...revision, workflowId: revisable.workflow_id });
+  const second = await createVerificationPendingAction("batch_revision_second", undefined, undefined, revisable.workflow_id);
+  const changed = await resolveReviewedBatch({ ...revision, workflowId: revisable.workflow_id, state: "superseded",
+    members: [revisable, second].map(({ id, payload_digest }) => ({ id, payload_digest })) });
   assertEqual(changed?.[0]?.state, "superseded", "unclaimed batch can be revised");
   await failClaimedPendingAction({
     actionId: concurrentClaimAction.id,
@@ -477,7 +507,7 @@ try {
     actionId: appliedAction.id,
     workspaceId,
     resolutionIdempotencyKey: "verify_apply_pending_action",
-    receipt: { status: "ok", commit_sha: "abcdef1234567890" },
+    receipt: { status: "published", commit_sha: "abcdef1234567890abcdef1234567890abcdef12" },
   });
   assertEqual(appliedResult?.state, "applied", "pending action applied");
   if (!appliedResult) throw new Error("applied pending action missing");
@@ -500,6 +530,7 @@ try {
     text: terminalReceiptText(appliedResult),
   });
   const appliedHistory = await buildPendingActionResolutionHistory(conversationId, "verify_resolution_history");
+  assertEqual(Number.isFinite(Date.parse(appliedHistory.now)), true, "decision includes server time");
   assertEqual(appliedHistory.requires_user_input, false, "applied resolution history does not require input");
   const lastTwoAppliedMessages = appliedHistory.structured_messages.slice(-2);
   assertEqual(lastTwoAppliedMessages[0].blocks[0].type, "ui_action", "confirm receipt message persisted");
@@ -519,6 +550,11 @@ try {
     true,
     "applied receipt includes safe commit sha",
   );
+  assertEqual(
+    terminalReceiptText({ ...appliedResult, result_receipt: { commit_sha: "abcdef1234567890" } }).includes("abcdef"),
+    false,
+    "an incomplete hash is not presented as a verified commit",
+  );
   const restored = await fetchHistory();
   assertEqual(appliedHistory.last_client_request_id, "client_req_concurrent", "approval preserves latest request");
   assertEqual(restored.last_client_request_id, appliedHistory.last_client_request_id, "reload matches approval request");
@@ -526,13 +562,18 @@ try {
   assertEqual(restored.updated_at, appliedHistory.updated_at, "reload matches receipt timestamp");
   assertEqual(restored.messages.at(-1).content, lastTwoAppliedMessages[1].content, "legacy clients recover receipt");
   assertEqual(restored.structured_messages.at(-1).id, lastTwoAppliedMessages[1].id, "receipt identity retained");
-  const failedAction = await createVerificationPendingAction("failed_terminal");
+  const failedFlow = await createWorkflow({ workspaceId, conversationId, protocolMode: "pending_action" });
+  const { action: failedAction } = await createPendingAction({
+    workspaceId, conversationId, workflowId: failedFlow.id, ...await approvalInput(target),
+  });
   const cursor = restored.structured_messages.at(-1).sequence;
   const activePage = await fetchHistory(`?after=${cursor}`);
+  assertEqual(Number.isFinite(Date.parse(activePage.now)), true, "paged history includes server time");
   assertEqual(activePage.structured_messages.length, 0, "state only poll");
   assertEqual(activePage.requires_user_input, true, "another tab has a live approval");
   const delivery = { contextId: conversationId, requestId: "verify", run: (await listRecentRuns(conversationId))[0] };
   const initialStatus = (await buildRunEvents(delivery))[0];
+  assertEqual(Number.isFinite(Date.parse(String(initialStatus.now))), true, "SSE status includes server time");
   assertEqual(initialStatus.require_user_input, true, "review initially active");
   const failedClaim = await claimPendingAction({
     actionId: failedAction.id,
@@ -605,8 +646,13 @@ try {
   const incremental = await buildRunEvents({ ...args, incrementalHistory: true });
   assertEqual(legacy[1]?.type, "history_snapshot", "legacy replay includes snapshot");
   assertEqual(incremental.length, 1, "incremental replay avoids snapshot");
-  assertEqual(JSON.stringify(legacy[0]) === JSON.stringify(incremental[0]), true, "status parity");
+  const { now: legacyTime, ...legacyStatus } = legacy[0];
+  const { now: incrementalTime, ...incrementalStatus } = incremental[0];
+  assertEqual(Number.isFinite(Date.parse(String(legacyTime))) && Number.isFinite(Date.parse(String(incrementalTime))),
+    true, "both history modes include the time of this response");
+  assertEqual(JSON.stringify(legacyStatus) === JSON.stringify(incrementalStatus), true, "status parity");
   await verifyHistoryPages(repeated.structured_messages.length);
+  await verifyReviewLookup(appliedResult);
   console.log("[conversation-runtime] Runtime persistence verification passed.");
 } finally {
   Object.assign(auth.api, { getSession: originalGetSession });
@@ -658,6 +704,55 @@ async function verifyHistoryPages(start: number) {
   }
 }
 
+async function verifyReviewLookup(example: NonNullable<Awaited<ReturnType<typeof getPendingAction>>>) {
+  const first = { ...example, id: "earlier-" + suffix };
+  const second = { ...example, id: "later-" + suffix };
+  const preview = await appendConversationMessage({
+    conversationId, role: "assistant", source: "agent",
+    blocks: [
+      textBlock("not a preview"),
+      { id: "legacy", text: "earlier", type: "batch_preview", pending_action_id: first.id },
+      { id: "nested", text: "later", type: "transaction_preview", pending_action: summarizePendingAction(second) },
+    ],
+  });
+  await appendConversationMessage({
+    conversationId, role: "system", source: "ui_action",
+    blocks: [
+      uiActionBlock({ action: "cancel", text: "different kind", pendingActionId: second.id }),
+      uiActionBlock({ action: "confirm", text: "old client", targetMessageId: preview.id, targetBlockId: "legacy" }),
+    ],
+  });
+  await appendConversationMessage({
+    conversationId, role: "assistant", source: "agent", blocks: [pendingActionSummaryBlock(summarizePendingAction(first))],
+  });
+  const unrelated = await createConversation(userId, "Other verifier conversation");
+  if (!unrelated) throw new Error("Missing test ledger binding");
+  try {
+    await appendPendingActionResolutionMessage({ action: { ...second, conversation_id: unrelated.id }, text: "elsewhere" });
+    assertEqual(await hasResolutionReceipt(conversationId, second.id), false, "same action id elsewhere is unrelated");
+    const lookup = () => readReviewMessages(conversationId, [first.id, second.id], "confirm");
+    assertEqual((await lookup()).length, 3, "skip unrelated history and keep all relevant previews");
+    await Promise.all(Array.from({ length: 3 }, async () => {
+      await appendPendingActionBatchUserReceipts({
+        actions: [first, second], actionKind: "confirm",
+        textForAction: (_, index, count) => `approved item ${index + 1} of ${count}`,
+      });
+      await appendPendingActionResolutionMessage({ action: second, text: "ok" });
+    }));
+    const rows = await lookup();
+    assertEqual(rows.length, 5, "one new ui message and one new outcome");
+    const [receipt] = rows[3].blocks;
+    if (receipt.type !== "ui_action") throw new Error("expected UI action");
+    assertEqual(rows[3].blocks.length, 1, "legacy target-only receipt deduplicated against first preview");
+    assertEqual(receipt.text, "approved item 2 of 2", "batch position retained");
+    assertEqual(receipt.target_message_id, preview.id, "first message with the preview");
+    assertEqual(receipt.target_block_id, "nested", "nested preview in a multi-block message");
+    assertEqual(await hasResolutionReceipt(conversationId, second.id), true, "durable outcome visible");
+  } finally {
+    await getDb().delete(conversations).where(eq(conversations.id, unrelated.id));
+  }
+}
+
 async function measureHistory(query: string) {
   const pool = getPool();
   const original = pool.query;
@@ -695,12 +790,10 @@ async function seedConversation(): Promise<void> {
     userId,
     role: "owner",
   });
-  await db.insert(conversations).values({
-    id: conversationId,
-    userId,
-    workspaceId,
-    name: "Verifier Conversation",
-  });
+  await seedHostedLedger(workspaceId);
+  const conversation = await createConversation(userId, "Verifier Conversation");
+  if (!conversation) throw new Error("Missing test ledger binding");
+  conversationId = conversation.id;
 }
 
 async function createVerificationPendingAction(
@@ -711,8 +804,9 @@ async function createVerificationPendingAction(
     execution_spec: { operation: "verify" },
   },
   expiresAt = new Date(Date.now() + 15 * 60 * 1000),
+  workflowId?: string,
 ) {
-  const workflow = await createWorkflow({
+  const workflow = workflowId ? { id: workflowId } : await createWorkflow({
     conversationId,
     workspaceId,
     protocolMode: "pending_action",

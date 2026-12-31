@@ -1,8 +1,9 @@
 import { config } from "../config.js";
-import { readBody, retainBody } from "../lib/standalone-chat-memory.js";
-import { and, count, desc, eq, gt, lt, max, min } from "drizzle-orm";
+import { readBody, retainBody, retainedReviewIds } from "../lib/standalone-chat-memory.js";
+import { and, count, desc, eq, gt, lt, max, min, sql } from "drizzle-orm";
 import { v4 as uuid } from "uuid";
 import { getDb } from "./drizzle.js";
+import { guardChatWrite } from "./agent-runs.js";
 import { conversationMessages } from "./schema.js";
 import type { PendingActionSummary } from "./workflows.js";
 
@@ -45,35 +46,58 @@ export interface AgentHistoryMessage {
 
 export const ONBOARDING_WELCOME_PROMPT_SOURCE = "onboarding_welcome_prompt";
 
-export async function appendConversationMessage(input: {
+export type MessageTransaction = Parameters<Parameters<ReturnType<typeof getDb>["transaction"]>[0]>[0];
+type ReceiptReader = Pick<ReturnType<typeof getDb>, "execute">;
+
+type NewMessage = {
   conversationId: string;
   role: ConversationRole;
   blocks: ConversationBlock[];
   content?: string | null;
   source?: string | null;
-}): Promise<ConversationMessageRecord> {
+  authorRunId?: string;
+};
+
+export async function appendConversationMessage(input: NewMessage): Promise<ConversationMessageRecord> {
   return withSerializableRetry(() => getDb().transaction(
-    async (tx) => {
-      const sequence = await nextMessageSequence(tx, input.conversationId);
-      const rows = await tx
-        .insert(conversationMessages)
-        .values({
-          id: uuid().replace(/-/g, ""),
-          conversationId: input.conversationId,
-          sequence,
-          role: input.role,
-          // Only the server-generated outcome and public action identifiers
-          // survive restart. Standalone previews and messages stay in memory.
-          blocks: config.standalone && input.source !== "pending_action_resolution" ? [] : input.blocks,
-          content: config.standalone ? null : input.content ?? null,
-          source: input.source ?? null,
-        })
-        .returning();
-      if (config.standalone) retainBody(rows[0].id, input);
-      return rowToConversationMessage(rows[0]);
-    },
-    { isolationLevel: "serializable" },
+    (tx) => insertMessage(tx, input), { isolationLevel: "serializable" },
   ));
+}
+
+// A concurrent retry may have won the sequence while the first attempt was
+// looking up receipts. Repeat the lookup and append in the same transaction.
+export async function appendReceiptIfMissing(
+  conversationId: string,
+  build: (tx: ReceiptReader) => Promise<Omit<NewMessage, "conversationId"> | undefined>,
+  transaction?: MessageTransaction,
+): Promise<void> {
+  const append = async (tx: MessageTransaction) => {
+    const message = await build(tx);
+    if (message) await insertMessage(tx, { ...message, conversationId });
+  };
+  if (transaction) return append(transaction);
+  await withSerializableRetry(() => getDb().transaction(append, { isolationLevel: "serializable" }));
+}
+
+async function insertMessage(tx: MessageTransaction, input: NewMessage) {
+  if (input.authorRunId) await guardChatWrite(tx, input.authorRunId, input.conversationId);
+  const sequence = await nextMessageSequence(tx, input.conversationId);
+  const rows = await tx
+    .insert(conversationMessages)
+    .values({
+      id: uuid().replace(/-/g, ""),
+      conversationId: input.conversationId,
+      sequence,
+      role: input.role,
+      // Only the server-generated outcome and public action identifiers
+      // survive restart. Standalone previews and messages stay in memory.
+      blocks: config.standalone && input.source !== "pending_action_resolution" ? [] : input.blocks,
+      content: config.standalone ? null : input.content ?? null,
+      source: input.source ?? null,
+    })
+    .returning();
+  if (config.standalone) retainBody(rows[0].id, input, input.conversationId);
+  return rowToConversationMessage(rows[0]);
 }
 
 export async function listConversationMessages(conversationId: string): Promise<ConversationMessageRecord[]> {
@@ -83,6 +107,61 @@ export async function listConversationMessages(conversationId: string): Promise<
     .where(eq(conversationMessages.conversationId, conversationId))
     .orderBy(conversationMessages.sequence);
   return rows.map(rowToConversationMessage);
+}
+
+// The outcome is durable even in standalone mode. Keep this check separate
+// from previews: a batch dispatch can finish one action at a time.
+export async function hasResolutionReceipt(
+  conversationId: string, actionId: string, tx: ReceiptReader = getDb(),
+) {
+  const result = await tx.execute(sql`
+    SELECT 1 FROM conversation_messages m
+    WHERE conversation_id = ${conversationId} AND source = 'pending_action_resolution'
+      AND EXISTS (
+        SELECT FROM jsonb_array_elements(m.blocks) block
+        WHERE CASE block->>'type'
+          WHEN 'pending_action_summary' THEN block->'pending_action'->>'id'
+          WHEN 'transaction_preview' THEN COALESCE(block->'pending_action'->>'id', block->>'pending_action_id')
+          WHEN 'batch_preview' THEN COALESCE(block->'pending_action'->>'id', block->>'pending_action_id')
+        END = ${actionId}
+      )
+    LIMIT 1`);
+  return result.rows.length > 0;
+}
+
+// Pick candidate messages in the database. Older UI receipts identify their
+// target by message and block only. Preserve the first preview in sequence
+// order and match those receipts in memory using the same rules as today.
+export async function readReviewMessages(
+  conversationId: string, actionIds: string[], kind: string, tx: ReceiptReader = getDb(),
+) {
+  const memoryIds = config.standalone ? retainedReviewIds(conversationId, actionIds, kind) : [];
+  type Review = Pick<ConversationMessageRecord, "id" | "source" | "blocks">;
+  const { rows } = await tx.execute<Review>(sql`
+    WITH matching AS (
+      SELECT m.id FROM conversation_messages m
+      WHERE m.conversation_id = ${conversationId} AND (
+        id = ANY(${sql.param(memoryIds)}::text[]) OR EXISTS (
+          SELECT FROM jsonb_array_elements(m.blocks) block WHERE
+            block->'pending_action'->>'id' = ANY(${sql.param(actionIds)}::text[])
+            OR block->>'pending_action_id' = ANY(${sql.param(actionIds)}::text[])
+        )
+      )
+    )
+    SELECT m.id, m.source, m.blocks FROM conversation_messages m
+    WHERE m.conversation_id = ${conversationId} AND (
+      m.id IN (SELECT id FROM matching)
+      OR (m.source = 'ui_action' AND EXISTS (
+        SELECT FROM jsonb_array_elements(m.blocks) block
+        WHERE block->>'type' = 'ui_action' AND block->>'action' = ${kind}
+          AND COALESCE(block->>'pending_action_id', '') = ''
+          AND block->>'target_message_id' IN (SELECT id FROM matching)
+      ))
+    ) ORDER BY m.sequence`);
+  if (config.standalone) {
+    for (const row of rows) row.blocks = readBody(row.id)?.blocks ?? row.blocks;
+  }
+  return rows;
 }
 
 // The sequence index is unique per conversation. Only append operations are
@@ -220,7 +299,7 @@ export function firstBlockId(message: ConversationMessageRecord | null): string 
 }
 
 async function nextMessageSequence(
-  tx: Parameters<Parameters<ReturnType<typeof getDb>["transaction"]>[0]>[0],
+  tx: MessageTransaction,
   conversationId: string,
 ): Promise<number> {
   const rows = await tx
@@ -258,13 +337,14 @@ function nestedErrorCode(error: unknown): string | null {
 }
 
 function rowToConversationMessage(row: typeof conversationMessages.$inferSelect): ConversationMessageRecord {
+  const body = config.standalone ? readBody(row.id) : undefined;
   return {
     id: row.id,
     conversation_id: row.conversationId,
     sequence: row.sequence,
     role: row.role as ConversationRole,
-    blocks: (config.standalone ? readBody(row.id)?.blocks : undefined) ?? row.blocks as ConversationBlock[],
-    content: (config.standalone ? readBody(row.id)?.content : undefined) ?? row.content,
+    blocks: body?.blocks ?? row.blocks as ConversationBlock[],
+    content: body?.content ?? row.content,
     source: row.source,
     created_at: row.createdAt instanceof Date ? row.createdAt.toISOString() : row.createdAt,
     updated_at: row.updatedAt instanceof Date ? row.updatedAt.toISOString() : row.updatedAt,

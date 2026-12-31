@@ -10,9 +10,12 @@ import { logOperationalEvent, safeError } from "../lib/logging.js";
 export interface RepoInfo {
   url: string;
   token: string;
+  branch?: string;
+  github_repository_id?: string;
 }
 
 export interface LedgerPayload {
+  management_id?: string | null;
   entry_path: string;
   sidecar_main_path: string;
   sidecar_write_dir: string;
@@ -27,6 +30,9 @@ export interface ChatConversationMeta {
 }
 
 export interface ChatRequest {
+  // Internal negotiation. Never serialize this flag in the strict chat body.
+  toolDetailVersion?: 1;
+  as_of?: string;
   guide_context?: { head_sha: string; branch: string; digest?: string };
   selection?: ChatSelection;
   repo: RepoInfo;
@@ -35,7 +41,8 @@ export interface ChatRequest {
   agent_run_id?: string | null;
   api_key: string;
   model?: string;
-  query: string;
+  query: string | null;
+  resume_after_publication?: { commit_sha: string };
   conversation: ChatConversationMeta;
   messages: object[];
   ledger: LedgerPayload;
@@ -128,6 +135,7 @@ export interface OnboardingDiscoveryRequest {
 }
 
 export interface OnboardingSetupRequest {
+  approved_digest?: string;
   repo: RepoInfo;
   user_id: string;
   request_id?: string | null;
@@ -141,6 +149,7 @@ export interface OnboardingSetupRequest {
 }
 
 export interface AgentChunk {
+  after_publication?: unknown;
   change?: unknown;
   draft_version?: number;
   is_task_complete?: boolean;
@@ -201,16 +210,22 @@ export async function* streamSSE(
   url: string,
   body: unknown,
   logContext: DispatchLogContext = {},
+  signal?: AbortSignal,
+  toolDetailVersion?: 1,
 ): AsyncGenerator<AgentChunk> {
   logDispatch(logContext, "debug", "agent.dispatch.start", {
     endpoint: endpointName(url),
     response_type: "sse",
   });
+  const toolDetails = toolDetailVersion === 1 && !config.demo && Boolean(config.ledgerRuntimeSecret)
+    && (url === config.agentCoreUrl + "/agent/v1/chat" || url === config.agentCoreUrl + "/agent/v1/builtin/chat");
   const response = await fetch(url, {
     method: "POST",
     redirect: "error",
+    signal,
     headers: {
       ...(url.startsWith(config.agentCoreUrl + "/agent/v1/") && { "X-Agent-Core-Secret": config.ledgerRuntimeSecret }),
+      ...(toolDetails && { "X-Beanpilot-Tool-Detail": "1" }),
       "Content-Type": "application/json",
       Accept: "text/event-stream",
       ...requestIdHeader(logContext),
@@ -268,6 +283,10 @@ export async function* streamSSE(
         }
         if (!chunk || typeof chunk !== "object" || Array.isArray(chunk)) {
           throw new Error("Malformed agent event");
+        }
+        if (chunk.type === "tool_detail") {
+          if (toolDetails) yield chunk;
+          continue;
         }
         if (chunk.code === "REPO_AUTH_FAILED") invalidateBodyToken(body);
         if (chunk.type === "fatal") {
@@ -350,14 +369,16 @@ async function postJSON<T = unknown>(
 export function dispatchChat(
   req: ChatRequest,
   logContext: DispatchLogContext = {},
+  signal?: AbortSignal,
 ): AsyncGenerator<AgentChunk> {
   try {
-    const { selection, ...body } = req;
-    if (selection?.source === "personal") return dispatchPersonalChat(body, selection, logContext);
+    const { selection, toolDetailVersion, ...body } = req;
+    if (req.resume_after_publication && !selection) throw new Error("Missing original recipient");
+    if (selection?.source === "personal") return dispatchPersonalChat(body, selection, logContext, signal, toolDetailVersion);
     if (config.standalone) throw new Error("Personal model required");
     if (selection) return streamSSE(config.agentCoreUrl + "/agent/v1/builtin/chat",
-      { ...body, model: selection.model, builtin_domain: selection.domain }, logContext);
-    return streamSSE(`${config.agentCoreUrl}/agent/chat`, body, logContext);
+      { ...body, model: selection.model, builtin_domain: selection.domain }, logContext, signal, toolDetailVersion);
+    return streamSSE(`${config.agentCoreUrl}/agent/chat`, body, logContext, signal);
   } catch (error) {
     logDispatch(logContext, "error", "agent.dispatch.failed", safeError(error));
     throw error;
@@ -416,15 +437,18 @@ export async function dispatchCacheWarmup(
 /**
  * dispatchConversationTitle: POST to agent-core /agent/conversation-title.
  */
-async function* dispatchPersonalChat(req: ChatRequest, selection: ChatSelection, context: DispatchLogContext) {
+async function* dispatchPersonalChat(
+  req: ChatRequest, selection: ChatSelection, context: DispatchLogContext, signal?: AbortSignal,
+  toolDetailVersion?: 1,
+) {
   const { api_key: _unused, repo, ledger, uploaded_files, ...payload } = req;
   const auth = await issueGrant({ ...selection, version: selection.credential_version,
     conversationId: context.conversationId!, requestId: context.requestId!, purpose: "chat" });
   try {
     yield* streamSSE(config.agentCoreUrl + "/agent/v1/chat", {
-      ...payload, grant: auth.grant, provider: selection.provider,
-      ...(selection.binding ? { binding: selection.binding } : { repo, ledger, uploaded_files }),
-    }, context);
+      ...payload, grant: auth.grant, provider: auth.profile,
+      ...(selection.binding ? { binding: selection.binding, management_id: ledger.management_id ?? null } : { repo, ledger, uploaded_files }),
+    }, context, signal, toolDetailVersion);
   } finally { auth.release(); }
 }
 
@@ -440,7 +464,7 @@ export async function dispatchConversationTitle(
       try {
         return await postJSON<ConversationTitleResponse>(config.agentCoreUrl + "/agent/v1/conversation-title", {
           user_id: req.user_id, request_id: req.request_id, query: req.query, model: selection.model,
-          provider: selection.provider, grant: auth.grant,
+          provider: auth.profile, grant: auth.grant,
           ...(selection.binding ? { binding: selection.binding } : {}),
         }, logContext);
       } finally { auth.release(); }

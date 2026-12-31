@@ -2,7 +2,6 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { setTimeout as sleep } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pg from "pg";
@@ -37,6 +36,9 @@ try {
   process.env.ALLOW_INSECURE_HTTP = "true";
   process.env.MCP_ALLOW_INSECURE_HTTP = "true";
   process.env.GITHUB_APP_ID = "123456";
+  process.env.BEANPILOT_PERSONAL_MODELS = "0";
+  process.env.OPENAI_API_KEY = "synthetic";
+  process.env.AGENT_CORE_URL = "https://core.example.test";
   process.env.MCP_ENABLED = "true";
   process.env.GITHUB_APP_INSTALL_URL = "https://github.com/apps/beanpilot/installations/new";
   process.env.GITHUB_APP_PRIVATE_KEY_PATH = privateKeyPath;
@@ -67,13 +69,18 @@ try {
   const api = auth.api as unknown as { getSession: (input: unknown) => Promise<unknown> };
   api.getSession = async () => ({ user: authenticatedUser, session: { id: "health-session", userId: authenticatedUser.id, expiresAt: new Date(Date.now() + 60_000) } });
 
-  type Scenario = "healthy" | "app_removed" | "suspended" | "repository_removed" | "transient";
+  type Scenario = "healthy" | "app_removed" | "suspended" | "repository_removed" | "branch_changed" | "transient";
   let scenario: Scenario = "healthy";
   let mockInstallationId = 88001;
   let mockRepositoryId = 99001;
+  let mockName = "health-fixture-org/ledger";
   let githubCalls: string[] = [];
+  let delayedCoreResponse: (() => Promise<Response>) | undefined;
   globalThis.fetch = async (input: URL | RequestInfo, init?: RequestInit) => {
     const url = String(input);
+    if (delayedCoreResponse && url.startsWith(process.env.AGENT_CORE_URL + "/agent/onboarding/")) {
+      return delayedCoreResponse();
+    }
     const method = init?.method ?? "GET";
     githubCalls.push(`${method} ${url.replace("https://api.github.com", "")}`);
     if (url.includes("/app/installations/") && !url.endsWith("/access_tokens")) {
@@ -81,7 +88,7 @@ try {
       if (scenario === "transient") return jsonResponse(503, { message: "Service Unavailable" });
       return jsonResponse(200, {
         id: mockInstallationId,
-        account: { id: 771, login: "health-fixture-org" },
+        account: mockInstallationId === 88002 ? { id: 772, login: "replacement-fixture-org" } : { id: 771, login: "health-fixture-org" },
         target_type: "Organization",
         repository_selection: "selected",
         permissions: { contents: "write" },
@@ -89,14 +96,19 @@ try {
       });
     }
     if (url.endsWith("/access_tokens")) {
-      return jsonResponse(201, { token: "fixture-installation-token", permissions: { contents: "write" }, repositories: [{ id: mockRepositoryId }] });
+      const { permissions, repository_ids } = JSON.parse(String(init?.body));
+      return jsonResponse(201, { token: "fixture-installation-token", permissions, expires_at: new Date(Date.now() + 3600_000).toISOString(),
+        repositories: repository_ids?.map((id: number) => ({ id })) });
+    }
+    if (url.endsWith("/collaborators/fixture-reader/permission")) {
+      return jsonResponse(200, { permission: "write", user: { id: 772 } });
     }
     if (url.includes("/installation/repositories")) {
       const repositories = scenario === "repository_removed" ? [] : [{
         id: mockRepositoryId,
-        full_name: "health-fixture-org/ledger",
+        full_name: mockInstallationId === 88002 ? "replacement-fixture-org/ledger" : mockName,
         owner: { login: "health-fixture-org" },
-        default_branch: "main",
+        default_branch: scenario === "branch_changed" ? "replacement" : "main",
         private: true,
       }];
       return jsonResponse(200, { repositories });
@@ -106,6 +118,7 @@ try {
 
   app = Fastify({ logger: false });
   await app.register(githubRoutes);
+  await app.register((await import("../src/routes/onboarding.js")).default);
   await app.register(mcpRoutes);
   await app.ready();
 
@@ -119,7 +132,9 @@ try {
     await db.insert(schema.users).values({ id: userId, name: "Fixture Owner", email: `${userId}@example.invalid`, emailVerified: true });
     await db.insert(schema.workspaces).values({ id: workspaceId, name: "Fixture Workspace", integrationStatus: options.status ?? "ready" });
     await db.insert(schema.workspaceMembers).values({ id: randomUUID(), workspaceId, userId, role: "owner" });
+    await db.insert(schema.githubIdentities).values({ id: randomUUID(), userId, githubUserId: 772, login: "fixture-reader" });
     await db.insert(schema.githubInstallations).values({
+      authorizedGithubUserId: 772, userPermission: "write",
       id: installRowId, workspaceId, installationId: 88001, githubAccountId: 771,
       githubAccountLogin: "health-fixture-org", targetType: "Organization", repositorySelection: "selected",
       permissions: { contents: "write" }, status: "active", lastCheckStatus: options.checked ?? "healthy",
@@ -131,7 +146,7 @@ try {
       private: true, enabledStatus: "enabled",
     });
     await db.insert(schema.workspaceLedgerConfigs).values({
-      workspaceId, repositoryId: repositoryRowId, beancountEntryPath: "main.bean",
+      workspaceId, repositoryId: repositoryRowId, beancountEntryPath: "main.bean", readRevision: "fixture-read",
       sidecarMainPath: "data/agent_inc/main.bean", sidecarWriteDir: "data/agent_inc",
       setupStatus: "completed", validationStatus: "valid", validatedHeadSha: "a".repeat(40), validatedAt: new Date(),
     });
@@ -149,7 +164,7 @@ try {
       );
       await db.insert(schema.mcpConnections).values({
         id: connectionId, userId, workspaceId, repositoryId: repositoryRowId,
-        branch: "main", configRevision: `${config.updatedAt.toISOString()}:${config.validatedHeadSha ?? ""}`, resource,
+        branch: "main", configRevision: config.readRevision!, resource,
         status: "active",
       });
       developerTokenId = randomUUID();
@@ -211,6 +226,12 @@ try {
   });
   assert.equal(issuedToken.statusCode, 201, issuedToken.body);
   assert.equal(typeof issuedToken.json().token, "string");
+  assert.deepEqual(issuedToken.json().scopes, ["ledger:read"]);
+  const deniedProposals = await app.inject({
+    method: "POST", url: `/mcp/connections/${tokenAllowed.connectionId}/developer-token`,
+    headers: browserHeaders, payload: { scopes: ["ledger:read", "ledger:propose"] },
+  });
+  assert.equal(deniedProposals.statusCode, 409);
 
   // Healthy GitHub access alone does not make the private runtime or the
   // encrypted proposal lifecycle available to a hosted MCP client.
@@ -228,11 +249,15 @@ try {
     const readOnly = (await app.inject({ method: "GET", url: "/mcp/ledger" })).json();
     assert.equal(readOnly.status, "ready");
     assert.deepEqual(readOnly.capabilities.scopes, ["ledger:read"]);
-    assert.deepEqual(readOnly.capabilities.tools, ["ledger_status", "ledger_accounts", "ledger_transactions", "ledger_transaction_get", "ledger_report"]);
+    assert.deepEqual(readOnly.capabilities.tools, ["ledger_status", "ledger_accounts", "ledger_directives", "ledger_get_directive", "ledger_query", "ledger_inventory"]);
+    assert.equal(readOnly.management_enabled, false);
     process.env.MCP_PROPOSAL_ENCRYPTION_KEY = randomBytes(32).toString("hex");
+    const noGrant = (await app.inject({ method: "GET", url: "/mcp/ledger" })).json();
+    assert.deepEqual(noGrant.capabilities, readOnly.capabilities);
+    await testPool.query("UPDATE workspaces SET management_enabled=TRUE WHERE id=$1", [tokenAllowed.workspaceId]);
     const configured = (await app.inject({ method: "GET", url: "/mcp/ledger" })).json();
     assert(configured.capabilities.tools.includes("prepare_change_set"));
-    assert.deepEqual(configured.capabilities.scopes, ["ledger:read", "ledger:propose", "ledger:execute"]);
+    assert.deepEqual(configured.capabilities.scopes, ["ledger:read", "ledger:propose"]);
   } finally {
     Object.assign(config, { ledgerRuntimeSecret: runtimeSecret });
     if (key === undefined) delete process.env.MCP_PROPOSAL_ENCRYPTION_KEY;
@@ -267,6 +292,17 @@ try {
   assert.equal(await rowStatus("SELECT status FROM mcp_connections WHERE workspace_id = $1", removedRepo.workspaceId), "revoked");
   assert.equal((await testPool.query<{ disabled: boolean }>(`SELECT disabled FROM "oauthResource" WHERE identifier = $1`, [removedRepo.resource])).rows[0]?.disabled, true);
 
+  // While selecting an entry, lost access must allow a new connection.
+  for (const [failure, expected] of [["repository_removed", "revoked"], ["branch_changed", "revoked"],
+    ["suspended", "suspended"], ["app_removed", "revoked"]] as const) {
+    const setup = await createReadyFixture({ status: "setting_up" });
+    await testPool.query("UPDATE workspace_ledger_configs SET setup_status='active' WHERE workspace_id=$1", [setup.workspaceId]);
+    scenario = failure;
+    const response = await recheck(setup.userId);
+    assert.equal(response.statusCode, 200);
+    assert.equal(await rowStatus("SELECT integration_status AS status FROM workspaces WHERE id = $1", setup.workspaceId), expected);
+  }
+
   // Suspension is reported separately and preserves the selected repository record.
   const suspended = await createReadyFixture({ mcp: true });
   scenario = "suspended";
@@ -292,6 +328,7 @@ try {
   const db = getDb();
   await testPool.query(`UPDATE github_repositories SET enabled_status = 'removed' WHERE id = $1`, [replacement.repositoryRowId]);
   await db.insert(schema.githubInstallations).values({
+    authorizedGithubUserId: 772, userPermission: "write",
     id: replacementInstallationRowId, workspaceId: replacement.workspaceId, installationId: 88002,
     githubAccountId: 772, githubAccountLogin: "replacement-fixture-org", targetType: "Organization",
     repositorySelection: "selected", permissions: { contents: "write" }, status: "active",
@@ -357,7 +394,18 @@ try {
   await installIdentity(reset.userId);
   scenario = "healthy";
   const beforeReset = githubCalls.length;
-  const resetResponse = await app.inject({ method: "POST", url: "/github/reset", headers: browserHeaders });
+  const resetAccess = (await app.inject({ method: "GET", url: "/github/status?recheck=false" })).json().access_id;
+  assert.match(resetAccess, /^[a-f0-9]{64}$/);
+  const resetBinding = (access_id?: string) => app!.inject({
+    method: "POST", url: "/github/reset", headers: browserHeaders, payload: { access_id },
+  });
+  for (const invalid of [undefined, "0".repeat(64)]) {
+    const mismatch = await resetBinding(invalid);
+    assert.equal(mismatch.statusCode, 409);
+    assert.equal(mismatch.json().code, "BINDING_MISMATCH");
+    assert.equal(await rowStatus("SELECT status FROM mcp_connections WHERE id = $1", reset.connectionId), "active");
+  }
+  const resetResponse = await resetBinding(resetAccess);
   assert.equal(resetResponse.statusCode, 200, resetResponse.body);
   assert.equal(resetResponse.json().reset, true);
   assert.equal(await rowStatus("SELECT integration_status AS status FROM workspaces WHERE id = $1", reset.workspaceId), "not_connected");
@@ -375,8 +423,14 @@ try {
   assert.equal(disconnectedStatus.json().workspace.integration_status, "not_connected");
   assert.equal(disconnectedStatus.json().github_check.status, "unchecked");
   assert.equal(disconnectedStatus.json().ledger_snapshot.setup_status, "completed");
+  const staleRecheck = await app.inject({ method: "POST", url: "/github/recheck", headers: browserHeaders });
+  assert.equal(staleRecheck.statusCode, 409);
+  assert.equal(staleRecheck.json().code, "github_repository_unavailable");
+  assert.equal(await rowStatus("SELECT enabled_status AS status FROM github_repositories WHERE id = $1", reset.repositoryRowId), "disabled");
   assert.equal(githubCalls.length, beforeReset, "disconnected status reads must not recheck or reactivate the binding");
-  const repeatedReset = await app.inject({ method: "POST", url: "/github/reset", headers: browserHeaders });
+  assert.notEqual(disconnectedStatus.json().access_id, resetAccess);
+  assert.equal((await resetBinding(resetAccess)).statusCode, 409);
+  const repeatedReset = await resetBinding(disconnectedStatus.json().access_id);
   assert.equal(repeatedReset.statusCode, 200, repeatedReset.body);
   assert.equal(await rowStatus("SELECT integration_status AS status FROM workspaces WHERE id = $1", reset.workspaceId), "not_connected");
   const resetConnect = await app.inject({ method: "GET", url: "/github/connect", headers: { accept: "application/json" } });
@@ -397,6 +451,45 @@ try {
   const crossOwnerRecheck = await app.inject({ method: "POST", url: "/github/recheck", headers: browserHeaders });
   assert.equal(crossOwnerRecheck.statusCode, 200);
   assert.notEqual(crossOwnerRecheck.json().repository.id, statusPayload.repository?.id);
+  assert.match(crossOwnerRecheck.json().access_id, /^[0-9a-f]{64}$/);
+  assert.equal((await resetBinding(disconnectedStatus.json().access_id)).statusCode, 409);
+
+  // Reset while Core is responding. A cancelled attempt cannot be updated or
+  // recreated, and neither a stale preview nor a raw 500 reaches the browser.
+  const { setupAccess } = await import("../src/db/ledger-access.js");
+  const { getOrCreateActiveSetupAttempt } = await import("../src/db/onboarding.js");
+  for (const action of ["discover", "entry", "preview", "preview-error"]) {
+    const fixture = await createReadyFixture({ status: "setting_up" });
+    await installIdentity(fixture.userId);
+    await testPool.query("UPDATE workspace_ledger_configs SET setup_status='active' WHERE workspace_id=$1", [fixture.workspaceId]);
+    const scope = await setupAccess(fixture.userId, fixture.workspaceId, fixture.repositoryRowId);
+    assert(scope);
+    const access_id = (await app.inject({ method: "GET", url: "/onboarding/status" })).json().access_id;
+    const preview = action.startsWith("preview");
+    let disconnected = false;
+    delayedCoreResponse = async () => {
+      const interruption = await resetBinding(access_id);
+      assert.equal(interruption.statusCode, 200);
+      disconnected = true;
+      if (action === "preview-error") return Response.json({ code: "INVALID_ENTRY_PATH" }, { status: 400 });
+      if (!preview) return Response.json({ status: "ok", discovery_status: "clean_repo" });
+      return Response.json({ status: "preview", operation: "initialize_ledger", head_sha: "", digest: "a".repeat(64),
+        entry_path: "data/main.beancount", sidecar_main_path: null, sidecar_write_dir: null,
+        ledger_title: "Fixture", operating_currency: null, changes: [{ action: "create", path: "data/main.beancount" }],
+        initial_files: { "data/main.beancount": "fixture" } });
+    };
+    const response: import("fastify").LightMyRequestResponse = await app.inject({ method: "POST", headers: browserHeaders,
+      url: preview ? "/onboarding/setup/preview" : "/onboarding/" + action,
+      payload: preview ? { access_id, operation: "initialize_ledger", ledger_title: "Fixture" }
+        : action === "entry" ? { access_id, entry_path: "main.bean" } : { access_id } });
+    delayedCoreResponse = undefined;
+    assert(disconnected, action);
+    assert.equal(response.statusCode, 409, action);
+    assert.equal(response.json().code, "BINDING_MISMATCH", action);
+    assert.equal(await getOrCreateActiveSetupAttempt({ scope, repositoryId: fixture.repositoryRowId }), null);
+    assert.equal((await testPool.query("SELECT 1 FROM ledger_setup_attempts WHERE workspace_id=$1 AND status='active'",
+      [fixture.workspaceId])).rowCount, 0);
+  }
 
   // An invalidated owner can start the existing backend-owned installation flow.
   await installIdentity(uninstalled.userId);
@@ -449,22 +542,21 @@ try {
   // even if the original ready workspace and its ledger snapshot are retained.
   const github = await import("../src/db/github.js");
   const { ensureOnboardingWelcomeConversation } = await import("../src/services/onboarding-welcome.js");
-  const { listRecentRuns } = await import("../src/db/agent-runs.js");
   for (const disconnect of [false, true]) {
     const fixture = await createReadyFixture();
     const workspace = await requireOwnerWorkspace(fixture.userId);
-    if (disconnect) await github.resetGitHubBindingForWorkspace(workspace.id);
+    if (disconnect) {
+      const snapshot = await github.getGitHubWorkspaceSnapshot(workspace.id, fixture.userId);
+      assert(snapshot?.accessId);
+      assert(await github.resetGitHubBindingForWorkspace(workspace.id, fixture.userId, snapshot.accessId));
+    }
     const welcome = await ensureOnboardingWelcomeConversation({
       logger: app.log, userId: fixture.userId, workspace,
       requestId: randomUUID(), setupKind: "existing_ledger",
-      repositoryId: disconnect ? fixture.repositoryRowId : randomUUID(),
+      bindingId: randomUUID(), repositoryId: disconnect ? fixture.repositoryRowId : randomUUID(),
     });
-    assert.ok(welcome);
-    for (let attempt = 0; attempt < 100; attempt++) {
-      if ((await listRecentRuns(welcome.id))[0]?.status === "failed") break;
-      await sleep(20);
-    }
-    assert.equal((await listRecentRuns(welcome.id))[0]?.failure_code, "REPO_AUTH_FAILED");
+    assert.equal(welcome, null, "inactive or mismatched bindings cannot create a walkthrough");
+    assert.equal((await testPool.query("SELECT FROM conversations WHERE workspace_id=$1", [workspace.id])).rowCount, 0);
     assert.equal(githubCalls.length, 0);
   }
 
@@ -477,6 +569,11 @@ try {
   assert.equal(await github.getEnabledRepositoryForWorkspace(workspaceId), null);
   assert.equal(await github.getRepositoryAuthorizationRevision(workspaceId, 88001, 99001), null);
   assert.equal(githubCalls.length, 0);
+
+  const { verifyHostedConversations } = await import("./verify-hosted-conversations.js");
+  const conversations = await createReadyFixture();
+  await installIdentity(conversations.userId);
+  await verifyHostedConversations(conversations, id => { mockRepositoryId = id; mockName = `fixture/repo-${id}`; });
 
   await app.close();
   app = null;

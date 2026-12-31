@@ -1,16 +1,13 @@
 import {
   claimPendingAction,
   failActivePendingAction,
-  markClaimReconciliationRequired,
   setWorkflowTerminalStatus,
   type PendingActionRecord,
 } from "../db/workflows.js";
 import {
-  continuationFromAction,
-  requireClaimId,
   type PendingActionApplicationResult,
-  type PendingActionContinuation,
 } from "./pending-action-application.js";
+import { publicReceipt } from "./approval-inbox.js";
 import {
   appendPendingActionBatchUserReceipts,
   appendPendingActionResolutionMessage,
@@ -34,14 +31,13 @@ interface BatchConfirmationInput {
   requestId: string;
   resolutionIdempotencyKey: string;
   actions: PendingActionRecord[];
-  activeActions: PendingActionRecord[];
+  members: unknown;
   apply(action: PendingActionRecord): Promise<PendingActionApplicationResult>;
 }
 
 const defaultDependencies = {
   claimPendingAction,
   failActivePendingAction,
-  markClaimReconciliationRequired,
   setWorkflowTerminalStatus,
   appendPendingActionBatchUserReceipts,
   appendPendingActionResolutionMessage,
@@ -57,38 +53,33 @@ export async function confirmActiveBatch(
 ) {
   const { workflowId, workspaceId, userId, resolutionIdempotencyKey, requestId } = input;
   const claimScope = { workspaceId, userId, resolutionIdempotencyKey };
-  const activeIds = new Set(input.activeActions.map((action) => action.id));
+  const first = input.actions[0];
+  const initial = await deps.claimPendingAction({
+    ...claimScope, actionId: first.id, batch: { workflowId, members: input.members },
+  });
+  // A concurrent decision may have won during the preflight. A losing request
+  // must not even mark a later sibling as skipped, or append an approval.
+  if (initial.status !== "claimed" || !initial.action) return null;
   const results: BatchActionResult[] = [];
-  let continuation: PendingActionContinuation | null = null;
   let stopped = false;
   let authorizationDenied = false;
   await deps.appendPendingActionBatchUserReceipts({
-    actions: input.activeActions,
+    actions: input.actions,
     actionKind: "confirm",
     textForAction: (_action, index, total) => userReceiptText("confirm", index, total),
   });
 
   for (const action of input.actions) {
-    if (!activeIds.has(action.id)) {
-      const status = batchStatusForResolvedAction(action);
-      results.push({ pending_action_id: action.id, status, receipt: action.result_receipt });
-      if (status !== "applied" && status !== "already_resolved") stopped = true;
-      continue;
-    }
     if (authorizationDenied) {
-      // This claim was released before dispatch. Keep the rest available
-      // for a new confirmation after access is restored.
+      // No request was dispatched. A fresh review can retry an entirely
+      // untouched group. A partial publication will fail full membership.
       results.push({ pending_action_id: action.id, status: "skipped" });
       continue;
     }
     if (stopped) {
-      const skipped = action.state === "applying" || action.state === "claimed"
-        ? await deps.markClaimReconciliationRequired({
-          actionId: action.id, workspaceId, claimId: requireClaimId(action), reason: "UPSTREAM_ACTION_FAILED",
-        })
-        : await deps.failActivePendingAction({
-          ...claimScope, actionId: action.id, failureCode: "UPSTREAM_ACTION_FAILED", updateWorkflowStatus: false,
-        });
+      const skipped = await deps.failActivePendingAction({
+        ...claimScope, actionId: action.id, failureCode: "UPSTREAM_ACTION_FAILED", updateWorkflowStatus: false,
+      });
       if (skipped) {
         await deps.appendPendingActionResolutionMessage({ action: skipped, text: terminalReceiptText(skipped) });
       }
@@ -96,40 +87,21 @@ export async function confirmActiveBatch(
       continue;
     }
 
-    const claim = await deps.claimPendingAction({ ...claimScope, actionId: action.id });
-    if (!claim.action) {
-      results.push({
-        pending_action_id: action.id,
-        status: "failed",
-        error: { code: "NOT_FOUND", message: "Pending action not found", request_id: requestId },
-      });
-      stopped = true;
-      continue;
-    }
-    if (claim.status === "already_resolved") {
-      const status = batchStatusForResolvedAction(claim.action);
-      results.push({ pending_action_id: claim.action.id, status, receipt: claim.action.result_receipt });
-      stopped = status !== "applied" && status !== "already_resolved";
-      await deps.appendPendingActionResolutionMessage({ action: claim.action, text: terminalReceiptText(claim.action) });
-      continue;
-    }
-    if (claim.status !== "claimed") {
-      results.push(claim.status === "in_progress"
-        ? { pending_action_id: claim.action.id, status: "in_progress", receipt: claim.action.result_receipt }
-        : { pending_action_id: claim.action.id, status: "not_claimable" });
+    const claim = action === first ? initial : await deps.claimPendingAction({ ...claimScope, actionId: action.id });
+    if (claim.status !== "claimed" || !claim.action) {
+      results.push({ pending_action_id: action.id, status: claim.status === "in_progress" ? "in_progress" : "not_claimable" });
       stopped = true;
       continue;
     }
 
     const result = await input.apply(claim.action);
     if (result.status === "applied") {
-      results.push({ pending_action_id: action.id, status: "applied", receipt: result.receipt });
-      continuation ??= continuationFromAction(claim.action);
+      results.push({ pending_action_id: action.id, status: "applied", receipt: publicReceipt(result.action) });
     } else {
       results.push({
         pending_action_id: action.id,
         status: result.status,
-        ...(result.receipt ? { receipt: result.receipt } : {}),
+        ...(result.receipt?.status === "not_published" ? { receipt: { status: "not_published" } } : {}),
         error: { code: result.code, message: result.message, request_id: requestId },
       });
       stopped = true;
@@ -137,28 +109,19 @@ export async function confirmActiveBatch(
     }
   }
 
-  if (authorizationDenied) return { results, continuation: null, authorizationDenied };
+  if (authorizationDenied) return { results, authorizationDenied };
 
   // Ambiguous publication must stay open for reconciliation.
   if (!results.some((result) => result.status === "in_progress")) {
     const failed = results.some(({ status }) => status === "failed" || status === "not_claimable" || status === "skipped");
     await deps.setWorkflowTerminalStatus({ workflowId, status: failed ? "failed" : "completed" });
   }
-  return { results, continuation, authorizationDenied };
-}
-
-export function batchStatusForResolvedAction(action: PendingActionRecord): BatchActionStatus {
-  if (action.failure_code === "UPSTREAM_ACTION_FAILED") return "skipped";
-  if (action.state === "applied") return "applied";
-  if (action.state === "failed") return "failed";
-  if (action.state === "discarded") return "discarded";
-  return "already_resolved";
+  return { results, authorizationDenied };
 }
 
 export function batchConfirmResponse(
   results: BatchActionResult[],
   history: Record<string, unknown>,
-  continuation: PendingActionContinuation | null = null,
 ) {
   const applied = results.filter((result) => result.status === "applied").length;
   const failed = results.filter((result) => result.status === "failed" || result.status === "not_claimable" || result.status === "in_progress").length;
@@ -172,7 +135,6 @@ export function batchConfirmResponse(
       skipped,
     },
     results,
-    continuation,
     ...history,
   };
 }

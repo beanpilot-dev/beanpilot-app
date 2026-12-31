@@ -2,15 +2,14 @@
  * PostgreSQL lifecycle integration test.
  *
  * The test intentionally refuses DATABASE_URL and requires a separately
- * supplied admin URL. It creates a throw-away database, installs only the
- * minimal proposal schema, and drops that database in finally.
+ * supplied admin URL. It creates a throw-away database, applies the
+ * full migration chain, and drops that database in finally.
  *
  * Run with:
  *   MCP_PROPOSAL_TEST_ADMIN_URL=postgresql://... npm exec tsx scripts/test-mcp-proposal-lifecycle.ts
  */
 import assert from "node:assert/strict";
-import { randomBytes, randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
 import pg from "pg";
 
 const adminUrl = process.env.MCP_PROPOSAL_TEST_ADMIN_URL;
@@ -18,6 +17,7 @@ if (!adminUrl) throw new Error("MCP_PROPOSAL_TEST_ADMIN_URL is required; refusin
 
 const admin = new pg.Pool({ connectionString: adminUrl });
 const databaseName = `mcp_lifecycle_${process.pid}_${Date.now()}_${randomBytes(3).toString("hex")}`;
+let issuerId: string;
 let testPool: pg.Pool | null = null;
 let closeDatabasePool: (() => Promise<void>) | null = null;
 
@@ -26,13 +26,27 @@ try {
   const target = new URL(adminUrl);
   target.pathname = `/${databaseName}`;
   process.env.DATABASE_URL = target.toString();
+  process.env.BETTER_AUTH_URL = process.env.FRONTEND_URL = "http://localhost:3000";
+  process.env.MCP_PUBLIC_BASE_URL = "http://localhost:3000/api/mcp";
+  process.env.BETTER_AUTH_SECRET = randomBytes(32).toString("base64url");
   process.env.MCP_PROPOSAL_ENCRYPTION_KEY = randomBytes(32).toString("base64url");
   process.env.MCP_PROPOSAL_SHARED_SECRET = randomBytes(32).toString("base64url");
   testPool = new pg.Pool({ connectionString: target.toString() });
-  await installSchema(testPool);
-
   const { closePool } = await import("../src/db/pool.js");
   closeDatabasePool = closePool;
+  await (await import("../src/db/migrate.js")).migrateDatabase();
+  await testPool.query(`
+    INSERT INTO "user" (id,name,email) VALUES ('user-owner','Owner','owner@example.test'), ('user-other','Other','other@example.test');
+    INSERT INTO workspaces (id,name,integration_status) VALUES ('workspace-test','Fixture','ready');
+    INSERT INTO workspace_members (id,workspace_id,user_id,role) VALUES ('member','workspace-test','user-owner','owner');
+    INSERT INTO github_installations (id,workspace_id,installation_id,status) VALUES ('installation','workspace-test',41,'active');
+    INSERT INTO github_repositories (id,installation_id,workspace_id,repo_id,full_name,owner,enabled_status,default_branch)
+      VALUES ('repo-test','installation','workspace-test',42,'fixture/ledger','fixture','enabled','main')`);
+  const { createMcpConnection, issueMcpDeveloperToken, revokeMcpDeveloperToken } = await import("../src/db/mcp-connections.js");
+  await createMcpConnection({ id: "connection-user-owner", userId: "user-owner", workspaceId: "workspace-test", repositoryId: "repo-test",
+    branch: "main", configRevision: "config-v1", resource: "https://fixture.example.test/c/fixture", label: "Fixture" });
+  const issue = () => issueMcpDeveloperToken("connection-user-owner", ["ledger:read", "ledger:propose"], new Date(Date.now() + 3600000));
+  issuerId = (await issue()).id;
   const { approveProposal, claimQueuedOperation, getOperationForOwner, markDispatchStarted } = await import("../src/db/mcp-proposals.js");
   const { McpProposalError, ProposalLifecycleService } = await import("../src/services/mcp-proposals.js");
   const key = randomBytes(32);
@@ -101,7 +115,7 @@ try {
   assert.ok(markedApproval?.operation);
   const claimed = await claimQueuedOperation({ operationId: markedApproval.operation.id, leaseSeconds: 1 });
   assert.ok(claimed?.leaseId);
-  await markDispatchStarted(claimed.id, claimed.leaseId);
+  assert.ok(await markDispatchStarted(claimed.id, claimed.leaseId, issuerId));
   const beforeMarkedRecovery = dispatchCount;
   await sleep(1_100);
   await successful.recoverQueued();
@@ -151,9 +165,9 @@ try {
       return { outcome: "succeeded", receipt: { status: "published" } };
     },
   });
-  const firstRepeat = await repeated.prepare(proposalInput(owner, "repeat-first", undefined, "repo-repeat"));
+  const firstRepeat = await repeated.prepare(proposalInput(owner, "repeat-first"));
   await repeated.approve({ ownerUserId: owner, proposalId: firstRepeat.proposal.id, idempotencyKey: "repeat-first-key", requestId: "repeat-first-request" });
-  const secondRepeat = await repeated.prepare(proposalInput(owner, "repeat-second", undefined, "repo-repeat"));
+  const secondRepeat = await repeated.prepare(proposalInput(owner, "repeat-second"));
   await repeated.approve({ ownerUserId: owner, proposalId: secondRepeat.proposal.id, idempotencyKey: "repeat-second-key", requestId: "repeat-second-request" });
   assert.equal(repeatedDispatches, 2, "one stable connection can publish sequential proposals");
 
@@ -169,9 +183,21 @@ try {
   );
   assert.equal((await staleBinding.get(owner, stale.proposal.id)).status, "invalidated", "binding changes make the active proposal terminal");
 
+  // Revoking only the originating client after approval must stop queued recovery.
+  const second = await issue();
+  const stopped = await successful.prepare({ ...proposalInput(owner, "queued-revocation"), issuerId: second.id });
+  const queuedRevocation = await approveProposal({ proposalId: stopped.proposal.id, ownerUserId: owner,
+    idempotencyKey: "revoked-key", requestId: "revoked-request" });
+  assert.ok(queuedRevocation?.operation);
+  const calls = dispatchCount;
+  assert.ok(await revokeMcpDeveloperToken(second.id, "connection-user-owner"));
+  await successful.recoverQueued();
+  assert.equal(dispatchCount, calls);
+  assert.equal((await getOperationForOwner(queuedRevocation.operation.id, owner))?.failureCode, "PROPOSAL_REVOKED");
+
   // Expiry is enforced by the read path even before the maintenance loop runs.
-  const expiring = await successful.prepare(proposalInput(owner, "target-expiring", new Date(Date.now() + 20)));
-  await sleep(50);
+  const expiring = await successful.prepare(proposalInput(owner, "target-expiring", new Date(Date.now() + 200)));
+  await sleep(250);
   await assert.rejects(() => successful.get(owner, expiring.proposal.id), (error: unknown) => error instanceof McpProposalError && error.code === "PROPOSAL_EXPIRED");
 
   await closePool();
@@ -186,12 +212,13 @@ try {
   }
 }
 
-function proposalInput(ownerUserId: string, suffix: string, expiresAt?: Date, repositoryId = `repo-${suffix}`) {
+function proposalInput(ownerUserId: string, suffix: string, expiresAt?: Date) {
   return {
     ownerUserId,
     connectionId: `connection-${ownerUserId}`,
     workspaceId: "workspace-test",
-    repositoryId,
+    issuerId,
+    repositoryId: "repo-test",
     branch: "main",
     configRevision: "config-v1",
     baseHeadSha: "base-sha",
@@ -201,19 +228,6 @@ function proposalInput(ownerUserId: string, suffix: string, expiresAt?: Date, re
     exactReview: { title: "Lunch", exact_lines: ["2026-09-13 * Lunch"] },
     expiresAt,
   };
-}
-
-async function installSchema(pool: pg.Pool): Promise<void> {
-  await pool.query(`CREATE TABLE "user" (id text PRIMARY KEY); INSERT INTO "user" (id) VALUES ('user-owner'), ('user-other');`);
-  await pool.query(`CREATE TABLE workspace_activity (
-    id UUID PRIMARY KEY, event_key TEXT NOT NULL UNIQUE, user_id TEXT NOT NULL, workspace_id TEXT NOT NULL,
-    actor_id TEXT NOT NULL, event_type TEXT NOT NULL, outcome TEXT NOT NULL, request_id TEXT,
-    reference_id TEXT, revision TEXT, occurred_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-  )`);
-  for (const name of ["0012_mcp_proposal_lifecycle", "0021_standalone_proposal_retention"]) {
-    const migration = await readFile(new URL(`../drizzle/${name}.sql`, import.meta.url), "utf8");
-    await pool.query(migration.replaceAll("--> statement-breakpoint", ""));
-  }
 }
 
 function sleep(ms: number): Promise<void> { return new Promise((resolve) => setTimeout(resolve, ms)); }

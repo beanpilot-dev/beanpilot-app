@@ -183,6 +183,41 @@
       "when": 1798761600000,
       "tag": "0025_ledger_wide_preferences",
       "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1798848000000,
+      "tag": "0026_hosted_conversation_binding",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1798934400000,
+      "tag": "0027_read_first_ledger_access",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "7",
+      "when": 1799020800000,
+      "tag": "0028_approval_index",
+      "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1799107200000,
+      "tag": "0029_retire_history",
+      "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "7",
+      "when": 1799193600000,
+      "tag": "0030_chat_tool_details",
+      "breakpoints": true
     }
   ]
 }

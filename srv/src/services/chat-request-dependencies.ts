@@ -24,7 +24,10 @@ import { assembleConversationContext, loadContextWindow } from "./conversation-c
 import { resolveWorkspaceStorage } from "./workspace-storage.js";
 import type { ChatRequestApplicationDependencies } from "./chat-request-contracts.js";
 
+import { checkStandaloneWorkspace } from "./standalone-runtime.js";
+
 export const defaultChatRequestApplicationDependencies: ChatRequestApplicationDependencies = {
+  checkStandaloneWorkspace,
   chooseModel: chooseForChat,
   newContextId: () => uuid().replace(/-/g, ""),
   requireOwnerWorkspace,

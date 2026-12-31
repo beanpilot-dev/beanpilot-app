@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { McpConnectionSummary, McpLedger } from '../src/api/contracts/mcp'
 import { getMcpLedger } from '../src/api/mcp'
-import { canPropose, connectionMatches, loadMcpLedger } from '../src/hooks/useMcpLedger'
+import { canPropose, connectionCapabilities, connectionMatches, loadMcpLedger } from '../src/hooks/useMcpLedger'
 import { tokenScopes } from '../src/components/McpAccessContent'
 import { McpConnectionsPanel } from '../src/components/McpConnectionsPanel'
 import { McpConnectionDialog } from '../src/components/McpConnectionDialog'
@@ -64,8 +64,10 @@ describe('one MCP workspace across deployment modes', () => {
   })
 
   it('keeps hosted credentials available on a verified non-default branch of the same repository', () => {
-    const hosted = { ...row, repository_id: binding.source_id, binding: undefined, branch: 'other' }
+    const hosted = { ...row, repository_id: binding.source_id, binding: { ...binding, branch: 'other' }, branch: 'other' }
     expect(connectionMatches(ledger, hosted)).toBe(true)
+    expect(connectionMatches(ledger, { ...hosted, binding: { ...hosted.binding, config_version: 'stale' } })).toBe(false)
+    expect(connectionMatches(ledger, { ...hosted, binding: undefined })).toBe(false)
     expect(connectionMatches(ledger, { ...hosted, repository_id: 'another' })).toBe(false)
     expect(connectionMatches(ledger, { ...hosted, status: 'revoked' })).toBe(false)
   })
@@ -75,37 +77,47 @@ describe('one MCP workspace across deployment modes', () => {
     expect(canPropose({ ...write, tools: read.tools })).toBe(false)
     expect(tokenScopes(write, 'read')).toEqual(['ledger:read'])
     expect(tokenScopes(write, 'reviewed_write')).toEqual(['ledger:read', 'ledger:propose'])
-    const hosted = { ...write, oauth: true, scopes: [...write.scopes, 'ledger:execute'] }
+    const hosted = { ...write, oauth: true }
     expect(tokenScopes(hosted, 'reviewed_write')).toEqual(hosted.scopes)
   })
 
-  it('shows read-only, reviewed writes and binding failure using the same panel', () => {
+  it('keeps the client list below Add for both access modes and still shows binding failures', () => {
     function render(bindingStatus: McpLedger) {
       return renderToStaticMarkup(<McpConnectionsPanel standalone status={null} access={{
         ledger: bindingStatus, checking: false, disabled: false, refresh: vi.fn(),
       }} />)
     }
-    const readonly = render(ledger)
-    expect(readonly).toContain('only read the ledger')
-    expect(readonly).toContain(binding.branch)
-    expect(readonly).not.toMatch(/GitHub|OAuth|pinned-source/)
-    expect(render({ ...ledger, capabilities: write })).toContain('prepare changes')
+    for (const html of [render(ledger), render({ ...ledger, capabilities: write })]) {
+      expect(html).toContain('<h1 id="mcp-management-title">MCP connections</h1>')
+      expect(html).toContain('</header><div class="mcp-management__list-heading">')
+      expect(html).not.toContain(binding.branch)
+      expect(html).not.toMatch(/GitHub|OAuth|pinned-source|mcp-management__ledger/)
+    }
     const invalid = render({ ...ledger, status: 'binding_changed' })
     expect(invalid).toContain('mcp-management__dependency')
     expect(invalid).not.toMatch(/GitHub|OAuth|pinned-source/)
   })
 
-  it('offers owner memory management even with a read-only MCP tool catalogue', () => {
-    const panel = renderToStaticMarkup(<McpConnectionsPanel standalone status={null} onBackToOverview={vi.fn()}
-      access={{ ledger, checking: false, disabled: false, refresh: vi.fn() }} />)
-    expect(panel.match(/ledger-memory__paper/g)).toHaveLength(1)
-    expect(panel).not.toContain('guide-help')
+  it('leaves the ledger guide out of the MCP client list in both management modes', () => {
+    const render = (enabled: boolean) => renderToStaticMarkup(<McpConnectionsPanel standalone status={null}
+      access={{ ledger: { ...ledger, management_enabled: enabled }, checking: false, disabled: false, refresh: vi.fn() }} />)
+    for (const output of [render(true), render(false)]) {
+      expect(output).not.toMatch(/guide-title|guide-help|ledger-memory|ledger-guide/)
+    }
+  })
+
+  it('only offers read grants on an alternate hosted branch', () => {
+    const hosted = { ...row, repository_id: binding.source_id }
+    expect(connectionCapabilities({ ...ledger, capabilities: write }, hosted)).toEqual(write)
+    expect(connectionCapabilities({ ...ledger, capabilities: write }, { ...hosted, branch: 'audit', binding: { ...binding, branch: 'audit' } })).toEqual(read)
   })
 
   it('requires explicit confirmation to revoke a named connection', () => {
-    const dialog = renderToStaticMarkup(<McpConnectionDialog mode="revoke" label="Mobile"
+    const dialog = renderToStaticMarkup(<McpConnectionDialog mode="revoke" label="Mobile" repository="sample/books" branch="audit"
       busy={false} error={null} onLabel={vi.fn()} onClose={vi.fn()} restoreFocus={vi.fn()} onSubmit={vi.fn()} />)
     expect(dialog).toContain('Mobile')
+    expect(dialog).toContain('sample/books')
+    expect(dialog).toContain('audit')
     expect(dialog).toContain('workspace-button--danger')
     expect(dialog).not.toContain('<input')
   })

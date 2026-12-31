@@ -8,7 +8,8 @@ import { extractPendingActionChunk } from "../routes/chat-sse.js";
 export async function seedGuest(userId: string, workspaceId: string, zh: boolean, requestId: string) {
   const response = await fetch(`${config.agentCoreUrl}/demo/start?workspace_id=${workspaceId}`, {
     method: "POST",
-    headers: { "X-Request-Id": requestId },
+    headers: { "Content-Type": "application/json", "X-Request-Id": requestId },
+    body: JSON.stringify({ user_id: userId }),
     signal: AbortSignal.timeout(20_000),
   });
   if (!response.ok) throw new Error("Demo seed failed");
@@ -20,6 +21,7 @@ export async function seedGuest(userId: string, workspaceId: string, zh: boolean
     zh ? "旅行垫付 · 演示账本" : "Travel advances · Demo",
     "trip",
   );
+  if (!summary || !trip) throw new Error("Demo conversations unavailable");
   const append = (conversationId: string, role: "user" | "assistant", content: string) =>
     appendConversationMessage({ conversationId, role, content, blocks: [textBlock(content)] });
   await append(

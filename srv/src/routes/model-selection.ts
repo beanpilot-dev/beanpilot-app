@@ -6,6 +6,7 @@ import { browserCsrfToken, browserMutationError } from "../lib/mcp-browser.js";
 import { requireAuth } from "../middleware/auth.js";
 import { rateLimit } from "../middleware/rate-limit.js";
 import { choiceInput, modelScope, selectionState, selectModel } from "../services/model-policy.js";
+import { providerDirectory } from "../services/model-catalog.js";
 import { ModelError, modelStatus } from "../services/personal-vault.js";
 import { guidePanel, ownerDocument } from "../services/guide-context.js";
 import { decideGuide, reviewDecision, editDocument, documentEdit } from "../services/guide-reviews.js";
@@ -27,10 +28,19 @@ export default async function modelSelectionRoutes(app: FastifyInstance) {
     return reply.code(modelStatus[code]).send({ code, request_id: getOrCreateRequestId(request, reply) });
   });
   app.get("/models", { preHandler: rateLimit("authenticatedUser") }, async (request, reply) => {
-    const query = z.strictObject({ conversation_id: conversation.optional() }).parse(request.query);
+    const query = z.strictObject({
+      conversation_id: conversation.optional(), view: z.enum(["chat", "settings"]).optional(),
+    }).parse(request.query);
     const scope = await modelScope(request.user!.id);
-    const { response } = await selectionState(scope, query.conversation_id);
-    return { ...response, csrf_token: browserCsrfToken(request, reply) };
+    const { response } = await selectionState(scope, query.conversation_id, true);
+    // Keep older clients working. Chat needs only the account's own choices.
+    // Settings can send each provider once alongside its list of model IDs.
+    const directory = query.view === "chat" ? { catalog: [], custom_model_providers: undefined }
+      : query.view === "settings" && response.custom_model_providers
+        ? { catalog: [], custom_model_providers: providerDirectory } : {};
+    return { ...response, ...directory, csrf_token: browserCsrfToken(request, reply),
+      walkthrough: !config.standalone && !config.personalModels && !query.conversation_id
+        && response.selected?.source === "builtin" && response.selected.available };
   });
   app.get("/models/guide", { preHandler: rateLimit("authenticatedUser") }, async (request, reply) => {
     const query = z.strictObject({ conversation_id: conversation.optional() }).parse(request.query);

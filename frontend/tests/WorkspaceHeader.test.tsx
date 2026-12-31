@@ -23,10 +23,10 @@ afterEach(() => vi.unstubAllGlobals())
 
 describe('shared workspace shell', () => {
   it('uses one navigation, keeps the current page clear and has no generic chat page', () => {
-    const html = renderShell({ showBetaBadge: true })
+    const html = renderShell()
     expect(html).toContain('/beanpilot.svg')
     expect(html).toContain('alt="BeanPilot"')
-    expect(html).toContain('Private beta')
+    expect(html).not.toContain('Private beta')
     expect(html).toContain('aria-label="Sign out"')
     expect(html).toContain('aria-label="Collapse navigation"')
     expect(html.match(/<nav\b/g)).toHaveLength(1)
@@ -46,6 +46,18 @@ describe('shared workspace shell', () => {
     const onlyModels = renderShell({ models: true, connections: false, canReadHistory: false, canCreate: false })
     expect(onlyModels).toContain('href="/models"')
     expect(onlyModels).not.toMatch(/href="\/mcp"|New conversation|Recent conversations/)
+  })
+
+  it('opens the guide as its own workspace destination with or without connections and chat', () => {
+    for (const connections of [false, true]) {
+      const html = renderShell({ page: 'guide', guide: true, connections, canReadHistory: false, canCreate: false })
+      expect(html).toMatch(/href="\/ledger-guide"[^>]*aria-current="page"/)
+      expect(html.match(/aria-current="page"/g)).toHaveLength(1)
+      expect(html).toMatch(/class="topbar__section">Workspace.*class="topbar__title"[^>]*>Ledger guide</)
+      expect(html.indexOf('href="/ledger-guide"')).toBeGreaterThan(html.indexOf('href="/"'))
+      expect(html.includes('href="/mcp"')).toBe(connections)
+    }
+    expect(renderShell({ guide: false })).not.toContain('href="/ledger-guide"')
   })
 
   it('keeps the active conversation and inspector controls scoped to chat', () => {
@@ -102,5 +114,12 @@ describe('shared workspace shell', () => {
     const mobile = renderShell()
     expect(mobile).toMatch(/aria-label="Menu"[^>]+aria-expanded="false"/)
     expect(mobile).not.toMatch(/<nav\b|<dialog\b/)
+    const chat = renderShell({
+      page: 'playground', showContextInspector: true, conversationTitle: 'Trip',
+      contextPanel: { open: false, setOpen: vi.fn(), trigger: { current: null } },
+      infoPanePinned: true, onInfoPanePinnedChange: vi.fn(),
+    })
+    expect(chat).toMatch(/aria-label="Open Context Inspector"[^>]+aria-expanded="false"/)
+    expect(chat).not.toMatch(/Unpin context panel|New conversation/)
   })
 })

@@ -31,13 +31,14 @@ const checks = [
       && chatRun.indexOf("...(content ? [markdownBlock(content)] : [])") < chatRun.indexOf("pendingActionSummaryBlock(", chatRun.indexOf("...(content ? [markdownBlock(content)] : [])")),
   },
   {
-    name: "pending action summaries expose continuation metadata",
-    ok: workflows.includes("continue_after_approval") && workflows.includes("next_intent_summary"),
+    name: "pending action summaries never forward model-authored continuation instructions",
+    ok: !workflows.includes("continue_after_approval") && !workflows.includes("next_intent_summary"),
   },
   {
-    name: "confirm responses expose continuation only from pending action payloads",
-    ok: pendingActions.includes("continuationFromAction") && batch.includes("continuationFromAction")
-      && application.includes("pendingActionMetadata(action.opaque_payload)"),
+    name: "only a complete publication schedules a server follow-up",
+    ok: !pendingActions.includes("continuationFromAction") && !batch.includes("continuationFromAction")
+      && !application.includes("continue_after_approval") && application.includes("verifiedPublication: true")
+      && workflows.includes("await enqueueApprovalFollowup(tx, action)"),
   },
   {
     name: "chat route has no legacy preview reply guard",
@@ -54,7 +55,8 @@ const checks = [
   {
     name: "chat terminal review state is derived from persisted pending actions",
     ok: !chatApplication.includes("if (chunk.require_user_input)")
-      && chatApplication.includes("const requiresUserInput = state.pendingActionSummaries.length > 0;")
+      && chatApplication.includes("const approvals = projectedApprovals(state.pendingActionSummaries, events, terminalRun);")
+      && chatApplication.includes("const requiresUserInput = approvals.length > 0;")
       && chatApplication.includes("requiresUserAction: requiresUserInput")
       && chatApplication.includes("requireUserInput: requiresUserInput"),
   },
@@ -66,7 +68,7 @@ const checks = [
   },
   {
     name: "only a newly acquired pending-action claim may dispatch batch apply",
-    ok: batch.includes('if (claim.status !== "claimed")')
+    ok: batch.includes('if (claim.status !== "claimed" || !claim.action)')
       && !batch.includes('claim.action.state === "claimed" && claim.action.resolution_idempotency_key === resolutionIdempotencyKey'),
   },
 ];

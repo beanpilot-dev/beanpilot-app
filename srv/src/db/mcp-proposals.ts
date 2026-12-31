@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import type { PoolClient, QueryResultRow } from "pg";
 import { getPool } from "./pool.js";
 import { config } from "../config.js";
-import { liveProposalConnection, liveProposalIssuer } from "./standalone-proposals.js";
+import { liveProposalConnection, liveProposalIssuer } from "./mcp-proposal-access.js";
+import type { ReviewStats } from "../services/approval-preview.js";
 
 export type ProposalState =
   | "active"
@@ -72,6 +73,8 @@ export interface StoredOperation {
 export interface CreateProposalRow {
   id?: string;
   issuerId?: string;
+  reviewManagementId?: string | null;
+  reviewStats?: ReviewStats;
   ownerUserId: string;
   connectionId: string;
   workspaceId: string;
@@ -93,18 +96,19 @@ export async function insertProposal(input: CreateProposalRow): Promise<StoredPr
   const memory = config.standalone || input.actionType === "guide_change";
   if (memory !== (input.encryptedPayload === null)) throw new Error("Invalid proposal storage");
   // A concurrent revocation must either see this proposal or prevent its creation.
-  const guard = memory ? `
+  const guard = `
     FROM (SELECT $2::text AS owner_user_id, $3::text AS connection_id, $4::text AS workspace_id,
       $5::text AS repository_id, $6::text AS branch, $7::text AS config_revision) p
     WHERE EXISTS (${liveProposalConnection} FOR SHARE OF c,m)
-      AND ${liveProposalIssuer("$17")}` : "";
+      AND ${liveProposalIssuer("$17")}`;
   const result = await getPool().query<ProposalDbRow>(
     `INSERT INTO mcp_proposals (
        id, owner_user_id, connection_id, workspace_id, repository_id, branch,
        config_revision, base_head_sha, action_type, schema_version, state,
        payload_digest, integrity_digest, encrypted_payload, encryption_key_version,
-       expires_at, payload_storage
-     ) SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'active',$11,$12,$13,$14,$15,$16 ${guard}
+       expires_at, payload_storage, review_issuer, review_management_id, review_kind, review_counts
+     ) SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'active',$11,$12,$13,$14,$15,$16,
+       CASE WHEN $16='hosted' THEN $17 END,$18,$19,$20 ${guard}
      ON CONFLICT (id) DO NOTHING
      RETURNING *`,
     [
@@ -124,14 +128,14 @@ export async function insertProposal(input: CreateProposalRow): Promise<StoredPr
       input.encryptionKeyVersion,
       input.expiresAt,
       memory ? "memory" : "hosted",
-      ...(memory ? [input.issuerId ?? null] : []),
+      input.issuerId ?? null,
+      input.reviewManagementId ?? null,
+      memory ? null : input.reviewStats?.kind ?? null,
+      memory ? null : input.reviewStats?.counts ?? null,
     ],
   );
   if (result.rows[0]) return mapProposal(result.rows[0]);
-  if (memory) throw new Error("Proposal connection unavailable");
-  const existing = await getProposalById(id);
-  if (!existing) throw new Error("Proposal insert did not return a row");
-  return existing;
+  throw new Error("Proposal connection unavailable");
 }
 
 export async function getProposalById(id: string, client?: PoolClient): Promise<StoredProposal | null> {
@@ -307,18 +311,18 @@ export async function claimQueuedOperation(input: { operationId: string; leaseSe
 export async function markDispatchStarted(
   operationId: string, leaseId: string, issuerId?: string, sessionId?: string, memory = config.standalone,
 ): Promise<StoredOperation | null> {
-  const guard = memory ? `AND dispatch_started_at IS NULL AND lease_expires_at > clock_timestamp()
+  const guard = `AND dispatch_started_at IS NULL AND lease_expires_at > clock_timestamp()
     AND EXISTS (SELECT 1 FROM mcp_proposals p WHERE p.id=mcp_operations.proposal_id
-      AND p.payload_storage='memory' AND p.state='queued' AND p.expires_at > clock_timestamp()
+      AND p.payload_storage='${memory ? "memory" : "hosted"}' AND p.state='queued' AND p.expires_at > clock_timestamp()
       AND p.owner_user_id=mcp_operations.owner_user_id AND p.approved_by_user_id=p.owner_user_id
       AND ${liveProposalIssuer("$3")}
-      AND EXISTS (SELECT 1 FROM "session" s WHERE s.id=$4
-        AND s."userId"=p.owner_user_id AND s."expiresAt" > clock_timestamp() FOR SHARE)
-      AND EXISTS (${liveProposalConnection} FOR SHARE OF c,m))` : "";
+      ${memory ? `AND EXISTS (SELECT 1 FROM "session" s WHERE s.id=$4
+        AND s."userId"=p.owner_user_id AND s."expiresAt" > clock_timestamp() FOR SHARE)` : ""}
+      AND EXISTS (${liveProposalConnection} FOR SHARE OF c,m))`;
   const result = await getPool().query<OperationDbRow>(
     `UPDATE mcp_operations SET dispatch_started_at = NOW(), updated_at = NOW()
      WHERE id = $1 AND state = 'dispatching' AND lease_id = $2 ${guard} RETURNING *`,
-    [operationId, leaseId, ...(memory ? [issuerId ?? null, sessionId ?? null] : [])],
+    [operationId, leaseId, issuerId ?? null, ...(memory ? [sessionId ?? null] : [])],
   );
   return result.rows[0] ? mapOperation(result.rows[0]) : null;
 }
@@ -328,6 +332,7 @@ export async function completeOperation(input: {
   leaseId: string;
   state: "succeeded" | "failed" | "reconciliation_required";
   receipt?: Record<string, unknown> | null;
+  publishedManagementId?: string | null;
   failureCode?: string | null;
 }): Promise<StoredOperation | null> {
   const result = await getPool().query<OperationDbRow>(
@@ -343,10 +348,13 @@ export async function completeOperation(input: {
      ), resolved AS (
        UPDATE mcp_proposals p SET state = $3,
          terminal_at = CASE WHEN $3 IN ('succeeded','failed') THEN NOW() ELSE terminal_at END,
+         review_management_id = CASE WHEN $3='succeeded' THEN coalesce(p.review_management_id,$6)
+           ELSE p.review_management_id END,
          failure_code = $5, updated_at = NOW()
        FROM completed o WHERE p.id = o.proposal_id
      ) SELECT * FROM completed`,
-    [input.operationId, input.leaseId, input.state, input.receipt ?? null, input.failureCode ?? null],
+    [input.operationId, input.leaseId, input.state, input.receipt ?? null, input.failureCode ?? null,
+      input.publishedManagementId ?? null],
   );
   return result.rows[0] ? mapOperation(result.rows[0]) : null;
 }
@@ -373,7 +381,7 @@ export async function quarantineUnknownOperations(): Promise<number> {
     `UPDATE mcp_operations SET state = 'reconciliation_required', failure_code = COALESCE(failure_code, 'DISPATCH_OUTCOME_UNKNOWN'),
          lease_id = NULL, lease_expires_at = NULL, updated_at = NOW()
      WHERE state = 'dispatching' AND dispatch_started_at IS NOT NULL
-       AND lease_expires_at IS NOT NULL AND lease_expires_at < NOW()`,
+       AND (lease_expires_at IS NULL OR lease_expires_at <= NOW())`,
   );
   await getPool().query(
     `UPDATE mcp_proposals SET state = 'reconciliation_required', failure_code = COALESCE(failure_code, 'DISPATCH_OUTCOME_UNKNOWN'), updated_at = NOW()

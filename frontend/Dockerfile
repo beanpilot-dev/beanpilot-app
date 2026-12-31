@@ -4,7 +4,7 @@ COPY package.json package-lock.json ./
 RUN npm ci
 
 COPY index.html tsconfig.json vite.config.ts ./
-COPY public/icon.svg ./public/icon.svg
+COPY --chmod=644 public/icon.svg ./public/icon.svg
 COPY src/ ./src/
 ARG VITE_API_BASE=/api
 ENV VITE_API_BASE=$VITE_API_BASE

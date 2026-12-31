@@ -1,4 +1,5 @@
 import type { PendingActionDisplaySummary, PendingActionSummary } from '../../api/contracts/chat'
+import { isPreviewState } from '../../hooks/chat-utils'
 import { t } from '../../i18n'
 
 export type PendingActionTone = 'success' | 'warning' | 'error'
@@ -39,13 +40,8 @@ export interface ChangeSetPresentation {
   executableCount: number
 }
 
-export function isExecutablePendingAction(action: PendingActionSummary): boolean {
-  const state = action.state ?? 'pending'
-  return state === 'pending' || state === 'awaiting_approval' || state === 'active'
-}
-
 export function pendingActionStatePresentation(action: PendingActionSummary): PendingActionStatePresentation {
-  if (isExecutablePendingAction(action)) {
+  if (isPreviewState(action)) {
     return { executable: true, label: t('agent.previewReady'), tone: 'warning' }
   }
 
@@ -159,7 +155,7 @@ export function changeSetPresentation(actions: PendingActionSummary[]): ChangeSe
     return state === 'applied' || state === 'confirmed'
   }).length
   const failedCount = actions.filter((action) => action.state === 'failed').length
-  const executableCount = actions.filter(isExecutablePendingAction).length
+  const executableCount = actions.filter(isPreviewState).length
   const summary = failedCount > 0
     ? t('agent.changeSetApplied', { applied: appliedCount, total: actions.length })
     : executableCount > 0

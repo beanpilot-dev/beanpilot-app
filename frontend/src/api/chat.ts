@@ -2,6 +2,28 @@ import { GUIDE_VERSION, guideCsrf, type GuideClient } from './guide'
 import { ModelError, type ModelSelection } from './models'
 import type { ChatChunk } from './contracts/chat'
 import { apiFetch, BASE, readErrorDetail } from './http'
+import { t } from '../i18n'
+
+// Only an explicit pre-stream rejection proves the turn was never accepted.
+// A network failure or a generic proxy error cannot make that guarantee.
+export class ChatPreflightError extends Error {
+  constructor(readonly code: 'REPO_UNREACHABLE' | 'REPO_AUTH_FAILED' | 'LEDGER_UNAVAILABLE') {
+    super(code === 'REPO_UNREACHABLE' ? t('chat.repoUnreachable')
+      : code === 'REPO_AUTH_FAILED' ? t('chat.repoAuthFailed') : t('chat.ledgerUnavailable'))
+  }
+}
+
+export function isBindingConflict(code: unknown) {
+  return code === 'model_guide_conflict' || code === 'MODEL_GUIDE_CONFLICT' || code === 'model_conflict'
+}
+
+function browserTimeZone(): string | undefined {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || undefined
+  } catch {
+    return undefined
+  }
+}
 
 export function streamChat(
   message: string,
@@ -23,6 +45,7 @@ export function streamChat(
     headers: { 'Content-Type': 'application/json', ...(guide && { 'X-CSRF-Token': guideCsrf(guide.csrf) }) },
     body: JSON.stringify({
       message,
+      time_zone: browserTimeZone(),
       context_id: contextId || undefined,
       file_paths: filePaths,
       client_request_id: clientRequestId,
@@ -36,7 +59,13 @@ export function streamChat(
   })
     .then(async (res) => {
       if (!res.ok || !res.body) {
-        if (choice || guide) throw new ModelError((await res.json().catch(() => null))?.code)
+        if (choice || guide) {
+          const failure = await res.json().catch(() => null)
+          const code = typeof failure?.code === 'string' ? failure.code : undefined
+          if ((res.status === 503 && (code === 'REPO_UNREACHABLE' || code === 'LEDGER_UNAVAILABLE'))
+            || (res.status === 403 && code === 'REPO_AUTH_FAILED')) throw new ChatPreflightError(code)
+          throw new ModelError(isBindingConflict(code) && res.status !== 409 ? undefined : code)
+        }
         const detail = await readErrorDetail(res)
         throw new Error(detail)
       }

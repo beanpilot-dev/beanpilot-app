@@ -1,6 +1,8 @@
 import Fastify, { type FastifyRequest } from "fastify";
 import multipart from "@fastify/multipart";
 import { registerBrowserOrigins } from "./lib/cors-origins.js";
+import approvalRoutes from "./routes/approvals.js";
+import { createFollowupWorker } from "./services/approval-followups.js";
 import { config, validateConfig } from "./config.js";
 import { getPool, checkDatabaseConnection, closePool, verifyDatabaseSchema } from "./db/pool.js";
 import { seedDevelopmentDatabase } from "./db/seed.js";
@@ -22,6 +24,7 @@ import pendingActionRoutes from "./routes/pending-actions.js";
 import accountRoutes from "./routes/accounts.js";
 import uploadRoutes from "./routes/upload.js";
 import githubRoutes from "./routes/github.js";
+import ledgerAccessRoutes from "./routes/ledger-access.js";
 import onboardingRoutes from "./routes/onboarding.js";
 import adminRoutes from "./routes/admin.js";
 import mcpConnectionRoutes from "./routes/mcp-connections.js";
@@ -126,20 +129,23 @@ if (config.demo) {
   await app.register(githubWebhookRoutes);
 }
 
+const followups = createFollowupWorker(app.log);
 await app.register(healthRoutes);
 await app.register(appRoutes);
 if (!config.demo) {
+  await app.register(ledgerAccessRoutes);
+  await app.register(workspaceActivityRoutes);
+  await app.register(approvalRoutes);
   await app.register(modelSelectionRoutes);
   await app.register(personalModelRoutes);
 }
 if (!config.standalone || config.personalModels || config.modelHistory.present) {
   await app.register(conversationRoutes);
   if (!config.standalone || config.personalModels) await app.register(chatRoutes);
-  await app.register(pendingActionRoutes);
+  await app.register(pendingActionRoutes, { wakeFollowups: followups.wake });
 }
 if (!config.standalone) {
   await app.register(accountRoutes);
-  await app.register(workspaceActivityRoutes);
 }
 
 function startStandaloneMaintenance() {
@@ -160,7 +166,7 @@ const stopMcpMaintenance = config.standalone ? startStandaloneMaintenance() : co
   : () => undefined;
 const pruneActivity = async () => {
   try {
-    if (!config.demo && !config.standalone) await pruneExpiredWorkspaceActivity();
+    if (!config.demo) await pruneExpiredWorkspaceActivity();
   } catch {
     logOperationalEvent(app.log, "warn", "workspace.activity.prune_failed", {});
   }
@@ -174,6 +180,7 @@ const relay = config.personalModels ? createRelay() : null;
 const shutdown = async () => {
   app.log.info("Shutting down...");
   stopMcpMaintenance();
+  await followups.stop();
   clearInterval(activityMaintenance);
   await relay?.close();
   await closePool();
@@ -187,6 +194,7 @@ process.on("SIGTERM", shutdown);
 try {
   await relay?.listen({ port: 9011, host: process.env.BEANPILOT_MODEL_RELAY_HOST || "127.0.0.1" });
   await app.listen({ port: config.port, host: config.host });
+  followups.start();
   app.log.info(`SaaS backend listening at http://${config.host}:${config.port}`);
 } catch (err) {
   logOperationalEvent(app.log, "error", "srv.start.failed", safeError(err));

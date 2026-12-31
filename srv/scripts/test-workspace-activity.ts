@@ -18,6 +18,9 @@ try {
   const target = new URL(adminUrl);
   target.pathname = `/${databaseName}`;
   process.env.DATABASE_URL = target.toString();
+  process.env.FRONTEND_URL = "http://localhost:3000";
+  process.env.BETTER_AUTH_URL = "http://localhost:3000";
+  process.env.MCP_PUBLIC_BASE_URL = "http://localhost:3000/api/mcp";
   testPool = new pg.Pool({ connectionString: target.toString() });
   await testPool.query(`CREATE TABLE workspace_activity (
     id UUID PRIMARY KEY,
@@ -25,8 +28,8 @@ try {
     user_id TEXT NOT NULL,
     workspace_id TEXT NOT NULL,
     actor_id TEXT NOT NULL,
-    event_type TEXT NOT NULL CHECK (event_type IN ('github_check','mcp_connection','publication')),
-    outcome TEXT NOT NULL CHECK (outcome IN ('healthy','recovered','app_removed','suspended','access_removed','unavailable','connected','revoked','published')),
+    event_type TEXT NOT NULL CHECK (event_type IN ('github_check','mcp_connection','publication','ledger_access')),
+    outcome TEXT NOT NULL CHECK (outcome IN ('healthy','recovered','app_removed','suspended','access_removed','unavailable','connected','revoked','published','disabled','installed','adopted','read_only')),
     request_id TEXT,
     reference_id TEXT,
     revision TEXT,
@@ -56,6 +59,16 @@ try {
   assert.equal(ownerRows[0]?.revision, null, "unstructured revisions are discarded");
   assert.equal((await listWorkspaceActivity("owner-b", workspaceId)).length, 0, "other owners cannot read rows");
   assert.equal((await listWorkspaceActivity("owner-a", randomUUID())).length, 0, "other workspaces cannot read rows");
+
+  await recordWorkspaceActivity({ ...base, eventKey: "ledger.access:" + randomUUID(), type: "ledger_access", outcome: "disabled" });
+  assert((await listWorkspaceActivity("owner-a", workspaceId)).some(row => row.outcome === "disabled"));
+
+  // Old deployments recorded every probe. Filter them before the page limit.
+  for (const outcome of [...Array(24).fill("healthy"), "unavailable", "unavailable", "recovered"]) {
+    await recordWorkspaceActivity({ ...base, eventKey: `github.check:${randomUUID()}`, type: "github_check", outcome });
+  }
+  assert.deepEqual((await listWorkspaceActivity("owner-a", workspaceId, 4)).map(row => row.outcome),
+    ["recovered", "unavailable", "disabled", "published"]);
 
   for (let i = 0; i < 102; i += 1) {
     await recordWorkspaceActivity({

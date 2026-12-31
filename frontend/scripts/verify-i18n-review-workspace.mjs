@@ -19,6 +19,8 @@ const files = {
   chatInput: readFileSync(resolve(root, "src/components/ChatInput.tsx"), "utf8"),
   infoPane: readFileSync(resolve(root, "src/components/InfoPane.tsx"), "utf8"),
   setupPrimitives: readFileSync(resolve(root, "src/components/onboarding/SetupPrimitives.tsx"), "utf8"),
+  access: readFileSync(resolve(root, "src/components/LedgerAccessCard.tsx"), "utf8"),
+  onboarding: readFileSync(resolve(root, "src/components/Onboarding.tsx"), "utf8"),
   setupScreens: readFileSync(resolve(root, "src/components/onboarding/SetupScreens.tsx"), "utf8"),
 };
 
@@ -27,8 +29,8 @@ for (const key of [
   "processing.detailRepeatCount",
   "setup.activitySeverityInfo",
   "setup.ledgerName",
-  "setup.operatingCurrency",
-  "setup.starterOperatingCurrency",
+  "access.initDetail",
+  "access.confirmInit",
 ]) {
   assert(countOccurrences(files.messages, `    '${key}'`) === 2, `missing localized key pair: ${key}`);
 }
@@ -63,14 +65,18 @@ for (const [name, content] of Object.entries({
   infoPane: files.infoPane,
   setupPrimitives: files.setupPrimitives,
   setupScreens: files.setupScreens,
+  onboarding: files.onboarding,
+  access: files.access,
 })) {
   assert(content.includes("t('"), `${name} must render product-owned copy through i18n`);
 }
 
 for (const snippet of [
   "candidate.path",
-  "candidate.reason",
-  "candidate.reasons.join(' · ')",
+  "ledger.entry_path",
+  "plan.include_line",
+  "plan.sidecar_main_path",
+  "ledger.branch",
   "event.code",
   "conversation.tag",
   "conversation.account_whitelist.map",
@@ -78,7 +84,7 @@ for (const snippet of [
   "row.total",
   "content={diff}",
   "ledgerTitle",
-  "operatingCurrency",
+  "preview.initial_files",
 ]) {
   assert(
     Object.values(files).some((content) => content.includes(snippet)),
@@ -88,9 +94,9 @@ for (const snippet of [
 
 assert(
   files.setupScreens.includes("t('setup.ledgerName')") &&
-    files.setupScreens.includes("t('setup.operatingCurrency')") &&
-    files.setupScreens.includes("t('setup.starterOperatingCurrency')"),
-  "clean repository setup must render starter ledger metadata copy through i18n",
+    files.setupScreens.includes("t('access.initDetail')") &&
+    files.setupScreens.includes("t('access.confirmInit')"),
+  "clean repository setup must localize its title field and one-time approval",
 );
 
 assert(

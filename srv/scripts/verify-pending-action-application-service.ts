@@ -3,7 +3,6 @@ import type { FastifyBaseLogger } from "fastify";
 import type { PendingActionRecord } from "../src/db/workflows.js";
 import {
   PendingActionApplicationService,
-  continuationFromAction,
   type PendingActionApplicationDependencies,
   type PendingActionApplicationInput,
 } from "../src/services/pending-action-application.js";
@@ -40,6 +39,7 @@ function harness(mode: "single" | "batch", overrides: Partial<PendingActionRecor
   let activityFails = false;
   const current = { ...action, ...overrides };
   const deps: PendingActionApplicationDependencies = {
+    markHostedDispatch: async () => true,
     dispatchApplyPendingAction: async (input, context) => {
       calls.push({ name: "dispatch", input: { payload: input, context } });
       if (dispatchError) throw new Error("private upstream error");
@@ -76,8 +76,9 @@ function harness(mode: "single" | "batch", overrides: Partial<PendingActionRecor
     resolutionIdempotencyKey: "resolution-1", mode,
     storage: {
       kind: "github", repositoryId: "fixture",
+      isLedgerCurrent: async () => true,
       ledger: { entry_path: "main.bean", sidecar_main_path: "agent_inc/main.bean", sidecar_write_dir: "agent_inc" },
-      acquireRepository: async () => ({ url: "https://example.test/fixture", token: "fixture-token" }),
+      acquireRepository: async () => ({ url: "https://example.test/fixture", token: "fixture-token", branch: "main" }),
     },
   };
   return {
@@ -89,6 +90,33 @@ function harness(mode: "single" | "batch", overrides: Partial<PendingActionRecor
   };
 }
 
+const reviewed = {
+  action_type: "change_set",
+  opaque_payload: {
+    pending_action_id: "embedded-1",
+    execution_spec: { runtime_binding: { base_head_sha: "b".repeat(40), branch: "main" } },
+  },
+};
+const receipt = { status: "published", operation_id: "embedded-1", branch: "main", commit_sha: "a".repeat(40) };
+for (const data of [
+  {}, { status: "ok" }, { status: "ok", receipt: { ...receipt, operation_id: "wrong" } },
+  { status: "ok", receipt: { ...receipt, commit_sha: "b".repeat(40) } },
+  { status: "ok", receipt: { ...receipt, branch: "wrong" } },
+  { status: "ok", receipt, error: { code: "REPO_AUTH_FAILED" } },
+]) {
+  const h = harness("single", reviewed);
+  h.response({ ok: true, status: 200, data });
+  assert.equal((await h.service.apply(h.input)).status, "in_progress");
+  assert.deepEqual(h.calls.map(call => call.name), ["dispatch", "reconcile"]);
+}
+{
+  const h = harness("single", reviewed);
+  h.response({ ok: true, status: 200, data: { status: "ok", receipt: { ...receipt, other: "private" } } });
+  const result = await h.service.apply(h.input);
+  assert(result.status === "applied");
+  assert.deepEqual(result.receipt, receipt);
+}
+
 for (const mode of ["single", "batch"] as const) {
   {
     const h = harness(mode);
@@ -97,6 +125,7 @@ for (const mode of ["single", "batch"] as const) {
     assert.deepEqual(h.calls.map((call) => call.name), ["dispatch", "resolve", "history", "activity"]);
     const dispatch = (h.calls[0].input as { payload: ApplyPendingActionRequest }).payload;
     assert.equal(dispatch.pending_action_id, "embedded-1");
+    assert.equal(dispatch.repo.branch, "main");
     assert.equal(dispatch.integrity_digest, "integrity-digest");
     assert.deepEqual(dispatch.approval_proof, {
       approved_by: "user-1", approved_at: dispatch.approval_proof!.approved_at,
@@ -240,12 +269,12 @@ function batchHarness(actions: PendingActionRecord[] = [batchAction("a"), batchA
       const { actionId } = input;
       assert.deepEqual(input, {
         actionId, workspaceId: "workspace-1", userId: "user-1", resolutionIdempotencyKey: "gesture",
+        ...(actionId === actions[0].id ? { batch: { workflowId: "workflow-1", members: actions.map(a => ({
+          id: a.id, payload_digest: a.payload_digest,
+        })) } } : {}),
       });
       calls.push("claim " + actionId);
       return { status: "claimed", action: batchAction(actionId, { state: "applying", claim_id: "new-" + actionId }) };
-    },
-    async markClaimReconciliationRequired() {
-      assert.fail("unexpected reconciliation");
     },
     async failActivePendingAction(input) {
       assert.equal(input.updateWorkflowStatus, false);
@@ -261,7 +290,7 @@ function batchHarness(actions: PendingActionRecord[] = [batchAction("a"), batchA
   };
   const input: Parameters<typeof confirmActiveBatch>[0] = {
     workflowId: "workflow-1", requestId: "request-1", workspaceId: "workspace-1", userId: "user-1",
-    resolutionIdempotencyKey: "gesture", actions, activeActions: actions.filter((a) => a.state === "active"),
+    resolutionIdempotencyKey: "gesture", actions, members: actions.map(a => ({ id: a.id, payload_digest: a.payload_digest })),
     async apply(action) {
       assert.equal(action.claim_id, "new-" + action.id);
       calls.push("apply " + action.id);
@@ -272,47 +301,35 @@ function batchHarness(actions: PendingActionRecord[] = [batchAction("a"), batchA
 }
 
 {
-  const { input, calls, deps } = batchHarness([batchAction("past", { state: "applied" }), batchAction("a"), batchAction("b")]);
-  const { results, continuation } = await confirmActiveBatch(input, deps);
-  assert.deepEqual(calls, ["review a,b", "claim a", "apply a", "claim b", "apply b", "terminal completed"]);
-  assert.deepEqual(results.map((r) => r.pending_action_id), ["past", "a", "b"]);
-  assert.deepEqual(continuation, {
-    continue_after_approval: true, next_intent_summary: "next step", continuation_reason: "after approval",
-  });
-  const reply = batchConfirmResponse(results, { request_id: "request-1" }, continuation);
+  const { input, calls, deps } = batchHarness();
+  const batch = await confirmActiveBatch(input, deps);
+  assert(batch);
+  const { results } = batch;
+  assert.deepEqual(calls, ["claim a", "review a,b", "apply a", "claim b", "apply b", "terminal completed"]);
+  assert.deepEqual(results.map(r => r.pending_action_id), ["a", "b"]);
+  const reply = batchConfirmResponse(results, { request_id: "request-1" });
   assert.equal(reply.status, "ok");
-  assert.deepEqual(reply.summary, { total: 3, applied: 3, failed: 0, skipped: 0 });
+  assert.deepEqual(reply.summary, { total: 2, applied: 2, failed: 0, skipped: 0 });
+  assert(!("continuation" in reply));
 }
-{
-  const { input, calls, deps } = batchHarness([batchAction("retry")]);
-  deps.claimPendingAction = async () => ({
-    status: "already_resolved", action: batchAction("retry", { state: "applied", result_receipt: { id: "original" } }),
-  });
-  const { results, continuation } = await confirmActiveBatch(input, deps);
-  assert.deepEqual(calls, ["review retry", "receipt retry", "terminal completed"]);
-  assert.deepEqual(results[0].receipt, { id: "original" });
-  assert.equal(continuation, null);
-}
-for (const status of ["in_progress", "not_claimable"] as const) {
+for (const status of ["in_progress", "not_claimable", "already_resolved"] as const) {
   const { input, calls, deps } = batchHarness();
   deps.claimPendingAction = async () => ({
     status, action: batchAction("a", { state: "claimed", resolution_idempotency_key: "gesture" }),
   });
-  const { results, continuation } = await confirmActiveBatch(input, deps);
-  assert.deepEqual(calls, ["review a,b", "skip b", "receipt b", ...(status === "in_progress" ? [] : ["terminal failed"])]);
-  assert.deepEqual(results.map((r) => r.status), [status, "skipped"]);
-  assert.equal(continuation, null);
+  assert.equal(await confirmActiveBatch(input, deps), null);
+  assert.deepEqual(calls, [], "losing a first claim must not alter any sibling");
 }
 for (const status of ["failed", "in_progress"] as const) {
   const { input, calls, deps } = batchHarness();
   input.apply = async () => ({ status, statusCode: 409, code: "REJECTED", message: "Rejected" });
-  const { results, continuation } = await confirmActiveBatch(input, deps);
-  assert.deepEqual(calls, ["review a,b", "claim a", "skip b", "receipt b", ...(status === "failed" ? ["terminal failed"] : [])]);
+  const { results } = (await confirmActiveBatch(input, deps))!;
+  assert.deepEqual(calls, ["claim a", "review a,b", "skip b", "receipt b", ...(status === "failed" ? ["terminal failed"] : [])]);
   assert.deepEqual(results[0].error, { code: "REJECTED", message: "Rejected", request_id: "request-1" });
-  const reply = batchConfirmResponse(results, {}, continuation);
+  const reply = batchConfirmResponse(results, {});
   assert.equal(reply.status, "partial");
   assert.deepEqual(reply.summary, { total: 2, applied: 0, failed: 1, skipped: 1 });
-  assert.equal(reply.continuation, null);
+  assert(!("continuation" in reply));
 }
 for (const loseClaim of [false, true]) {
   const { input, deps, calls } = batchHarness([batchAction("a"), batchAction("b"), batchAction("c")]);
@@ -327,21 +344,30 @@ for (const loseClaim of [false, true]) {
     return result;
   };
   const batch = await confirmActiveBatch(input, deps);
+  assert(batch);
   assert.deepEqual(batch.results.map((item) => item.status), ["applied", loseClaim ? "in_progress" : "failed", "skipped"]);
   assert.equal(batch.authorizationDenied, true);
   assert.equal(batch.results[1].error?.code, loseClaim ? "PENDING_ACTION_RECONCILIATION_REQUIRED" : "REPO_AUTH_FAILED");
-  assert.equal(batch.continuation, null);
-  assert.deepEqual(calls, ["review a,b,c", "claim a", "claim b"]);
+  assert(!("continuation" in batch));
+  assert.deepEqual(calls, ["claim a", "review a,b,c", "claim b"]);
   assert.deepEqual(h.calls.map((call) => call.name), ["dispatch", "resolve", "history", "activity", "release"]);
   assert.deepEqual(h.calls.at(-1)?.input, {
     actionId: "b", workspaceId: "workspace-1", claimId: "new-b", reason: "REPO_AUTH_FAILED",
   });
 }
-{
-  const continuation = (opaque_payload: Record<string, unknown>) => continuationFromAction(batchAction("a", { opaque_payload }));
-  assert.equal(continuation({ ...continuePayload, continue_after_approval: "true" }), null);
-  assert.equal(continuation({ ...continuePayload, next_intent_summary: " " }), null);
-  assert.deepEqual(continuation({ ...continuePayload, continuation_reason: " ", next_intent_summary: "x".repeat(300) }),
-    { continue_after_approval: true, next_intent_summary: "x".repeat(240) });
+// The service must not interpret a legacy proposal as a chat instruction.
+// Only a single, verified publication can look up the original run's decision.
+for (const mode of ["single", "batch"] as const) {
+  for (const flag of [true, false, "true", undefined]) {
+    const h = harness(mode, { ...reviewed, opaque_payload: {
+      ...reviewed.opaque_payload, next_intent_summary: "ignored", continue_after_approval: flag,
+    } });
+    h.response({ ok: true, status: 200, data: { status: "ok", receipt } });
+    assert.equal((await h.service.apply(h.input)).status, "applied");
+    const resolution = h.calls.find(call => call.name === "resolve")?.input as Record<string, unknown>;
+    assert.equal(resolution.verifiedPublication, mode === "single" ? true : undefined);
+    assert.equal(resolution.followup, undefined);
+    assert(!JSON.stringify(resolution).includes("ignored"));
+  }
 }
-console.log("[pending-action-batch] Ordered claims, retry, stop, partial summaries and continuation checks passed.");
+console.log("[pending-action-batch] Ordered claims, duplicate decisions, partial summaries and follow-up checks passed.");

@@ -1,14 +1,16 @@
-import { LedgerMemory, type GuideChat } from './LedgerMemory'
 import { isGuest } from '../runtime'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ArrowRight, Check, ExternalLink, Github, RotateCw } from 'lucide-react'
+import { ArrowRight, Cable, CircleAlert, CircleCheck, ExternalLink, Eye, GitCommitHorizontal, Github } from 'lucide-react'
 import { ApiResponseError } from '../api/http'
-import { getGitHubStatus, getWorkspaceActivity, recheckGitHubStatus, resetGitHubIntegration, startGitHubConnect } from '../api/workspace'
+import { getGitHubStatus, getWorkspaceActivity, recheckGitHubStatus, startGitHubConnect } from '../api/workspace'
 import type { WorkspaceActivityEvent, WorkspaceGitHubStatus } from '../api/contracts/workspace'
-import { McpConnectionsPanel } from './McpConnectionsPanel'
+import { LedgerAccessCard, type WorkspaceActions } from './LedgerAccessCard'
+import { LedgerFooter, LedgerIdentity, LedgerTime, RecheckButton } from './LedgerSummary'
+import { disableAccess, getAccess, type LedgerStatus } from '../api/ledger-access'
 import type { LedgerAccess } from '../hooks/useMcpLedger'
 import { OwnerBinding } from './OwnerSetup'
 import { Dialog } from './Dialog'
+import { GitHubDisconnect } from './GitHubDisconnect'
 import { t } from '../i18n'
 
 interface HostedBinding {
@@ -16,9 +18,9 @@ interface HostedBinding {
   onStatusChange: (status: WorkspaceGitHubStatus) => void
 }
 
-type Props = ({ standalone: true } | (HostedBinding & { standalone?: false })) & {
-  guideChat?: GuideChat
+type Props = ({ standalone: true } | (HostedBinding & { standalone?: false })) & WorkspaceActions & {
   access: LedgerAccess
+  onAccessChange?: () => void
 }
 
 type CheckState = 'checking' | 'complete' | 'failed'
@@ -35,11 +37,21 @@ export function getRecheckFailure(error: unknown): RecheckFailure {
   return 'generic'
 }
 
+function lostGitHubAccess(status: string) {
+  return status === 'app_removed' || status === 'repository_access_removed' || status === 'suspended'
+}
+
 export function canResetGitHubIntegration(checkStatus: string, checkState: CheckState | 'idle'): boolean {
-  return checkStatus === 'unavailable' || checkStatus === 'app_removed' || checkState === 'failed'
+  return checkStatus === 'unavailable' || lostGitHubAccess(checkStatus) || checkState === 'failed'
 }
 
 function activityLabel(event: WorkspaceActivityEvent): string {
+  if (event.type === 'ledger_access') {
+    if (event.outcome === 'installed') return t('access.installEvent')
+    if (event.outcome === 'adopted') return t('access.adoptEvent')
+    if (event.outcome === 'disabled') return t('access.disableEvent')
+    return t('access.readEvent')
+  }
   if (event.type === 'publication') return t('overview.activity.publication')
   if (event.type === 'mcp_connection') return event.outcome === 'revoked' ? t('overview.activity.mcpRevoked') : t('overview.activity.mcpConnected')
   if (event.outcome === 'recovered') return t('overview.activity.githubRecovered')
@@ -50,39 +62,126 @@ function activityLabel(event: WorkspaceActivityEvent): string {
   return t('overview.activity.githubChecked')
 }
 
+export function canInspectLedger(status: WorkspaceGitHubStatus) {
+  return status.workspace.integration_status === 'ready'
+    && status.repository?.reserved !== false
+    && status.ledger_snapshot?.setup_status === 'completed'
+    && (!status.github_check || ['healthy', 'unchecked', 'unavailable'].includes(status.github_check.status))
+}
+
 export function WorkspaceOverview(props: Props) {
   const status = props.standalone ? null : props.status
   const { access } = props
+  const [ledger, setLedger] = useState<LedgerStatus | null>()
+  const [recovery, setRecovery] = useState<Pick<LedgerStatus, 'access_id' | 'csrf_token'>>()
+  const [disabling, setDisabling] = useState(false)
+  const [disableFailed, setDisableFailed] = useState(false)
+  const [confirming, setConfirming] = useState(false)
+  const [disabledAccess, setDisabledAccess] = useState<string>()
+  const [revision, setRevision] = useState(0)
+  const [attempt, setAttempt] = useState(0)
+  const connected = !isGuest() && (props.standalone || canInspectLedger(props.status))
+  const outage = status?.github_check?.status === 'unavailable'
+  useEffect(() => {
+    if (!connected) return
+    const controller = new AbortController()
+    setLedger(undefined)
+    setRecovery(undefined)
+    setConfirming(false)
+    void getAccess(controller.signal).then(result => {
+      if (!controller.signal.aborted) setLedger(result)
+    }).catch(error => {
+      if (controller.signal.aborted) return
+      setLedger(null)
+      const data = error instanceof ApiResponseError ? error.data : null
+      if (data?.management_enabled && data.access_id && data.csrf_token) setRecovery(data)
+    })
+    return () => controller.abort()
+  }, [connected, status?.repository?.id, outage, attempt])
+
+  async function disableDuringOutage() {
+    if (disabling || !recovery) return
+    setDisabling(true)
+    setDisableFailed(false)
+    try {
+      await disableAccess(recovery.csrf_token, recovery.access_id)
+      setConfirming(false)
+      refresh()
+    } catch { setDisableFailed(true) }
+    finally { setDisabling(false) }
+  }
+
+  async function refreshGitHubBinding() {
+    if (props.standalone) return
+    const latest = await getGitHubStatus({ recheck: false })
+    setLedger(undefined)
+    setRecovery(undefined)
+    setAttempt(value => value + 1)
+    props.onStatusChange(latest)
+    access.refresh()
+    props.onAccessChange?.()
+  }
+
+  function refresh(next?: LedgerStatus, disabled = false) {
+    if (disabled) setDisabledAccess(next?.access_id)
+    if (!next) setAttempt(value => value + 1)
+    else setLedger(next)
+    setRevision(value => value + 1)
+    access.refresh()
+    props.onAccessChange?.()
+    if (!props.standalone) {
+      void getGitHubStatus({ recheck: false }).then(props.onStatusChange).catch(() => {})
+    }
+  }
+
+  const mcpLedger = !access.checking && access.ledger?.binding && ledger?.branch === access.ledger.binding.branch &&
+    (props.standalone || access.ledger.binding.source_id === status?.repository?.id) ? access.ledger : undefined
+  const loading = connected && !outage && ledger === undefined
   return (
-    <div className="workspace-home">
+    <div className="workspace-home ledger-access">
       <main className="workspace-overview">
-        <div className="workspace-overview__heading">
-          <p className="workspace-overview__eyebrow">{status?.workspace.name ?? t('owner.workspace')}</p>
-          <h1>{t('overview.title')}</h1>
-          <p>{t('overview.description')}</p>
-        </div>
-
-        {props.standalone
-          ? <OwnerBinding check={access.check ?? null} checking={access.checking} onRecheck={access.refresh} />
-          : <GitHubBinding status={props.status} onStatusChange={props.onStatusChange} />}
-
-        {access.disabled && !isGuest() && access.check?.status !== 'denied' &&
-          (props.standalone ? access.check?.status === 'ready' : status?.workspace.integration_status === 'ready') &&
-          <LedgerMemory chat={props.guideChat} key={status?.repository?.id ?? (access.check?.status === 'ready' ? access.check.branch : null)} />}
-        {!access.disabled && <McpConnectionsPanel standalone={props.standalone} access={access} status={status} />}
-        {!props.standalone && <WorkspaceActivity />}
+        {connected && ledger ?
+          <LedgerAccessCard key={ledger.access_id} workspaceName={status?.workspace.name} ledger={ledger}
+            mcpLedger={mcpLedger} manageUrl={status?.access_id === ledger.access_id ? status.manage_url : undefined}
+            onGitHubRefresh={props.standalone ? undefined : refreshGitHubBinding}
+            justDisabled={disabledAccess === ledger.access_id} onRefresh={refresh}
+            canChat={props.canChat} canConfigure={props.canConfigure} onNavigate={props.onNavigate} connections={!access.disabled}/>
+          : <>
+            <div className="workspace-overview__heading ledger-title">
+              <h1>{status?.workspace.name || t('owner.ledger')}</h1>
+              {props.standalone && <RecheckButton checking={loading || access.checking} disabled={access.check?.status === 'denied' || disabling}
+                onClick={() => refresh()}/>}
+            </div>
+            {loading ? <p role="status">{t('app.loading')}</p> : props.standalone
+              ? <OwnerBinding check={access.check ?? null} checking={access.checking} />
+              : <GitHubBinding onNavigate={props.onNavigate} status={props.status} onStatusChange={props.onStatusChange}
+                  onGitHubRefresh={refreshGitHubBinding} onRetry={connected ? () => setAttempt(value => value + 1) : undefined} />}
+            {connected && recovery && <>
+              <button type="button" className="link" onClick={() => { setDisableFailed(false); setConfirming(true) }}>{t('access.disable')}</button>
+              {confirming && <Dialog labelledBy="disable-offline" busy={disabling} onClose={() => setConfirming(false)}>
+                <h2 id="disable-offline">{t('access.disableTitle')}</h2>
+                {status?.repository && <p><code>{status.repository.full_name}</code></p>}
+                <p>{t('access.disableEffect')}</p><p>{t('access.disableKeep')}</p>
+                {disableFailed && <p role="alert">{t('access.unavailable')}</p>}
+                <div className="ui-dialog__actions">
+                  <button autoFocus className="link quiet" disabled={disabling} onClick={() => setConfirming(false)}>{t('conversation.cancel')}</button>
+                  <button className="workspace-button workspace-button--danger" disabled={disabling} onClick={() => void disableDuringOutage()}>{t('access.disableConfirm')}</button>
+                </div>
+              </Dialog>}
+            </>}
+          </>}
+        {!isGuest() && <WorkspaceActivity key={status?.workspace.id} revision={revision} />}
       </main>
     </div>
   )
 }
 
-function GitHubBinding({ status, onStatusChange }: HostedBinding) {
+function GitHubBinding({ status, onStatusChange, onNavigate, onGitHubRefresh, onRetry }: HostedBinding & Pick<WorkspaceActions, 'onNavigate'> & {
+  onGitHubRefresh: () => Promise<void>
+  onRetry?: () => void
+}) {
   const [checkState, setCheckState] = useState<CheckState | 'idle'>('idle')
   const [connecting, setConnecting] = useState(false)
-  const [resetting, setResetting] = useState(false)
-  const [resetDialogOpen, setResetDialogOpen] = useState(false)
-  const [resetFailed, setResetFailed] = useState(false)
-  const [resetSucceeded, setResetSucceeded] = useState(false)
   const [recheckFailure, setRecheckFailure] = useState<RecheckFailure | null>(null)
   const [reconnectFailed, setReconnectFailed] = useState(false)
   const statusChange = useRef(onStatusChange)
@@ -91,7 +190,13 @@ function GitHubBinding({ status, onStatusChange }: HostedBinding) {
   const checkInFlight = useRef(false)
   const csrfToken = status.csrf_token
 
-  const recheck = useCallback(async () => {
+  const integration = status.workspace.integration_status
+  const disconnected = integration === 'not_connected' || status.repository?.reserved === false
+  // Closing GitHub leaves an installation in progress. The saved ledger may
+  // still route here, so all retryable onboarding states need both entry points.
+  const canConnect = integration !== 'ready' && integration !== 'setting_up'
+  const canRecheck = !disconnected && ['ready', 'setting_up', 'revoked', 'suspended'].includes(integration)
+  const recheck = useCallback(async (retry?: () => void) => {
     if (checkInFlight.current) return
     if (!csrfToken) {
       setCheckState('failed')
@@ -107,6 +212,7 @@ function GitHubBinding({ status, onStatusChange }: HostedBinding) {
       if (generation !== checkGeneration.current) return
       statusChange.current(result)
       setCheckState('complete')
+      if (canInspectLedger(result)) retry?.()
     } catch (error) {
       if (generation !== checkGeneration.current) return
       setCheckState('failed')
@@ -120,7 +226,7 @@ function GitHubBinding({ status, onStatusChange }: HostedBinding) {
     let active = true
     setCheckState('idle')
     setRecheckFailure(null)
-    if (status.repository?.id && csrfToken) {
+    if (canRecheck && status.repository?.id && csrfToken) {
       // StrictMode replays mount effects; only the surviving entry starts a check.
       void Promise.resolve().then(() => { if (active) void recheck() })
     }
@@ -130,35 +236,42 @@ function GitHubBinding({ status, onStatusChange }: HostedBinding) {
       ++checkGeneration.current
       checkInFlight.current = false
     }
-  }, [status.workspace.id, status.repository?.id, csrfToken, recheck])
+  }, [status.workspace.id, status.repository?.id, csrfToken, recheck, canRecheck])
 
   const ledger = status.ledger_snapshot
   const setupReady = ledger?.setup_status === 'completed'
-  const checkStatus = status.workspace.integration_status === 'not_connected'
-      ? 'unchecked'
-      : status.github_check?.status ?? 'unchecked'
-  const disconnected = status.workspace.integration_status === 'not_connected'
-  const healthLabel = disconnected
-    ? t('overview.github.disconnected')
-    : checkStatus === 'unchecked' && checkState === 'checking'
-    ? t('overview.github.checking')
-    : checkStatus === 'healthy' && status.workspace.integration_status === 'ready' && setupReady
-      ? t('overview.github.healthy')
-      : checkStatus === 'app_removed'
-        ? t('overview.github.appRemoved')
-        : checkStatus === 'repository_access_removed'
-          ? t('overview.github.accessRemoved')
-          : checkStatus === 'suspended'
-            ? t('overview.github.suspended')
-            : checkStatus === 'unavailable'
-              ? t('overview.github.unavailable')
-              : !setupReady
-                ? t('overview.github.setupNeeded')
-                : t('overview.github.unchecked')
-  const isHealthy = checkStatus === 'healthy' && status.workspace.integration_status === 'ready' && setupReady
-  const hasManageUrl = Boolean(status.manage_url)
+  const checkStatus = disconnected ? 'unchecked' : status.github_check?.status ?? 'unchecked'
+  const needsReconnect = status.github_check?.reason_code === 'github_reconnect_required'
+  const isHealthy = checkStatus === 'healthy' && integration === 'ready' && setupReady
+  const needsSetup = !setupReady && !disconnected && checkStatus === 'healthy'
+  const canManage = !needsReconnect && ['repository_access_removed', 'suspended', 'unavailable'].includes(checkStatus)
 
-  async function reconnect(mode: "install" | "reconnect" = checkStatus === 'app_removed' ? 'install' : 'reconnect') {
+  function healthLabel() {
+    if (disconnected || checkStatus === 'app_removed') return t('overview.github.disconnected')
+    if (checkStatus === 'unchecked' && checkState === 'checking') return t('overview.github.checking')
+    if (isHealthy) return t('overview.github.healthy')
+    if (checkStatus === 'repository_access_removed') return t('overview.github.accessRemoved')
+    if (checkStatus === 'suspended') return t('overview.github.suspended')
+    if (checkStatus === 'unavailable') return t('overview.github.unavailable')
+    return setupReady ? t('overview.github.unchecked') : t('overview.github.setupNeeded')
+  }
+
+  function recoveryMessage() {
+    if (checkState === 'failed') {
+      if (recheckFailure === 'origin') return t('overview.github.recheckOriginError')
+      if (recheckFailure === 'csrf') return t('overview.github.recheckCsrfError')
+      if (recheckFailure === 'rateLimit') return t('overview.github.recheckRateLimitError')
+      return t('overview.github.recheckRequestError')
+    }
+    if (needsReconnect) return t('access.reconnectRequired')
+    if (checkStatus === 'app_removed') return t('overview.activity.githubAppRemoved')
+    if (checkStatus === 'repository_access_removed') return t('overview.github.accessRemovedBody')
+    if (checkStatus === 'suspended') return t('overview.github.suspendedBody')
+    if (checkStatus === 'unavailable') return t('overview.github.unavailableBody')
+    return onRetry ? t('access.refreshFailure') : null
+  }
+
+  async function reconnect(mode: 'install' | 'reconnect') {
     setConnecting(true)
     setReconnectFailed(false)
     try {
@@ -169,29 +282,6 @@ function GitHubBinding({ status, onStatusChange }: HostedBinding) {
     }
   }
 
-  async function resetIntegration() {
-    if (!status.csrf_token || resetting) return
-    ++checkGeneration.current
-    checkInFlight.current = false
-    setCheckState('idle')
-    setResetting(true)
-    setResetFailed(false)
-    setResetSucceeded(false)
-    setRecheckFailure(null)
-    try {
-      await resetGitHubIntegration(status.csrf_token)
-      const refreshed = await getGitHubStatus()
-      onStatusChange(refreshed)
-      setCheckState('idle')
-      setResetSucceeded(true)
-      setResetDialogOpen(false)
-    } catch {
-      setResetFailed(true)
-    } finally {
-      setResetting(false)
-    }
-  }
-
   const validationLabel = ledger?.validation_status
     ? ledger.validation_status === 'passed' || ledger.validation_status === 'valid'
       ? t('overview.github.validationPassed')
@@ -199,162 +289,107 @@ function GitHubBinding({ status, onStatusChange }: HostedBinding) {
         ? t('overview.github.validationFailed')
         : ledger.validation_status
     : null
-  const validationDate = ledger?.validated_at
-    ? new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(ledger.validated_at))
-    : null
-  const lastChecked = status.github_check?.checked_at
-    ? new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(status.github_check.checked_at))
-    : null
+  const validatedAt = ledger?.validated_at ? new Date(ledger.validated_at) : null
+  const validationDate = validatedAt && !Number.isNaN(validatedAt.getTime())
+    ? validatedAt.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : null
+  const problem = recoveryMessage()
+  const lastChecked = disconnected ? null : status.github_check?.checked_at
+  const CheckIcon = isHealthy ? CircleCheck : CircleAlert
 
   return (
-    <>
-      <section className="workspace-overview__section" aria-labelledby="overview-github-title">
-        <div className="workspace-overview__section-heading">
-          <div>
-            <h2 id="overview-github-title">{t('overview.github.title')}</h2>
-            <p>{t('overview.github.description')}</p>
-          </div>
+    <article className={`workspace-github ledger-card ledger-recovery workspace-github--${checkStatus}`}
+      aria-label={t('overview.github.title')}>
+      <LedgerIdentity hosted name={status.repository?.full_name ?? t('overview.github.repositoryUnavailable')}
+        branch={status.repository?.default_branch} entry={ledger?.entry_path}>
+        <div className="ledger-result">
+          <span className={`ledger-status ${isHealthy ? 'is-valid' : 'is-error'}`} role="status">
+            <CheckIcon size={15} aria-hidden="true" />{healthLabel()}
+          </span>
+          {canRecheck && <RecheckButton label={t('overview.github.recheck')} checking={checkState === 'checking'}
+            disabled={connecting || !csrfToken} onClick={() => void recheck(onRetry)}/>}
         </div>
-        <article className={`workspace-github workspace-github--${isHealthy ? 'healthy' : checkStatus}`}>
-          <div className="workspace-github__header">
-            <div className="workspace-github__identity">
-              <span className="workspace-github__icon"><Github size={22} aria-hidden="true" /></span>
-              <div>
-                <h3>{status.repository?.full_name ?? t('overview.github.repositoryUnavailable')}</h3>
-                <p>{isHealthy ? t('overview.github.connectedDescription') : t('overview.github.disconnectedDescription')}</p>
-              </div>
-            </div>
-            <span className={`workspace-github__status workspace-github__status--${isHealthy ? 'healthy' : checkStatus}`} role="status">
-              {checkState === 'complete' && isHealthy && <Check size={14} aria-hidden="true" />}
-              {healthLabel}
-            </span>
-          </div>
+      </LedgerIdentity>
+      <div className="ledger-recovery__body">
+        {problem && <p role="alert">{problem}</p>}
+        {needsSetup && <p className="workspace-github__notice workspace-github__notice--warning">{t('overview.github.setupNeededBody')}</p>}
+        {reconnectFailed && <p className="workspace-github__notice workspace-github__notice--warning" role="alert">{t('overview.github.reconnectError')}</p>}
 
-          {(checkState === 'failed' || checkStatus === 'app_removed' || checkStatus === 'repository_access_removed' || checkStatus === 'suspended' || checkStatus === 'unavailable') && (
-            <p className={`workspace-github__notice ${checkStatus === 'unavailable' || checkState === 'failed' ? 'workspace-github__notice--warning' : ''}`} role="alert">
-              {checkState === 'failed' && recheckFailure
-                ? recheckFailure === 'origin'
-                  ? t('overview.github.recheckOriginError')
-                  : recheckFailure === 'csrf'
-                    ? t('overview.github.recheckCsrfError')
-                    : recheckFailure === 'rateLimit'
-                      ? t('overview.github.recheckRateLimitError')
-                      : t('overview.github.recheckRequestError')
-                : checkStatus === 'app_removed'
-                ? t('overview.github.appRemovedBody')
-                : checkStatus === 'repository_access_removed'
-                  ? t('overview.github.accessRemovedBody')
-                  : checkStatus === 'suspended'
-                    ? t('overview.github.suspendedBody')
-                    : t('overview.github.unavailableBody')}
-            </p>
+        <div className="workspace-github__actions">
+          {(canConnect || lostGitHubAccess(checkStatus) || needsReconnect) && <>
+            <button className="workspace-button workspace-button--primary" type="button" onClick={() => void reconnect('reconnect')} disabled={connecting}>
+              <Github size={16} aria-hidden="true"/>
+              {connecting ? t('overview.github.reconnecting') : t('access.reconnect')}
+            </button>
+            <button className="workspace-button" type="button" onClick={() => void reconnect('install')} disabled={connecting}>
+              <ExternalLink size={16} aria-hidden="true"/>{t('setup.installGithubApp')}
+            </button>
+          </>}
+          {needsSetup && <button className="workspace-button workspace-button--primary"
+            type="button" onClick={() => onNavigate('/onboarding')}>{t('overview.github.finishSetup')}<ArrowRight size={14} aria-hidden="true" /></button>}
+          {canManage && status.manage_url && (
+            <a className="link" href={status.manage_url} target="_blank" rel="noreferrer">
+              {checkStatus === 'repository_access_removed' ? t('overview.github.manageAccess') : t('overview.github.manageInstallation')}
+              <ExternalLink size={14} aria-hidden="true" />
+            </a>
           )}
-
-          {!setupReady && (
-            <p className="workspace-github__notice workspace-github__notice--warning">{t('overview.github.setupNeededBody')}</p>
-          )}
-          {reconnectFailed && <p className="workspace-github__notice workspace-github__notice--warning" role="alert">{t('overview.github.reconnectError')}</p>}
-          {resetFailed && <p className="workspace-github__notice workspace-github__notice--warning" role="alert">{t('overview.github.resetError')}</p>}
-          {resetSucceeded && <p className="workspace-github__notice" role="status">{t('overview.github.resetSucceeded')}</p>}
-
-          <dl className="workspace-github__details">
-            <div><dt>{t('overview.github.repository')}</dt><dd>{status.repository?.full_name ?? t('overview.github.notAvailable')}</dd></div>
-            <div><dt>{t('overview.github.branch')}</dt><dd>{status.repository?.default_branch ?? t('overview.github.notAvailable')}</dd></div>
-            <div><dt>{t('overview.github.ledgerEntry')}</dt><dd>{ledger?.entry_path ?? t('overview.github.notAvailable')}</dd></div>
-            <div><dt>{t('overview.github.writeArea')}</dt><dd>{ledger?.sidecar_write_dir ?? t('overview.github.notAvailable')}</dd></div>
-            <div><dt>{t('overview.github.lastValidation')}</dt><dd>{validationLabel ?? t('overview.github.notValidated')}</dd></div>
-            <div><dt>{t('overview.github.validatedRevision')}</dt><dd>{ledger?.validated_revision ?? t('overview.github.notAvailable')}</dd></div>
-          </dl>
-          {validationDate && <p className="workspace-github__snapshot-note">{t('overview.github.validatedAt', { date: validationDate })}</p>}
-          {lastChecked && <p className="workspace-github__checked-at">{t('overview.github.checkedAt', { date: lastChecked })}</p>}
-
-          <div className="workspace-github__actions">
-            {!disconnected && <button className="workspace-button workspace-button--primary" type="button" onClick={() => void recheck()} disabled={checkState === 'checking' || !status.csrf_token || resetting}>
-              <RotateCw size={15} aria-hidden="true" />
-              {checkState === 'checking' ? t('overview.github.rechecking') : t('overview.github.recheck')}
-            </button>}
-            {disconnected && <button className="workspace-button workspace-button--primary" type="button" onClick={() => void reconnect()} disabled={connecting}>
-              {connecting ? t('overview.github.reconnecting') : t('overview.github.connect')}
-            </button>}
-            {disconnected && <button className="workspace-button" type="button" onClick={() => void reconnect('install')} disabled={connecting}>
-              {t('setup.installGithubApp')}
-            </button>}
-            {checkStatus === 'app_removed' && (
-              <button className="workspace-button" type="button" onClick={() => void reconnect()} disabled={connecting}>
-                {connecting ? t('overview.github.reconnecting') : t('overview.github.reconnect')}
-              </button>
-            )}
-            {(checkStatus === 'repository_access_removed' || checkStatus === 'suspended') && hasManageUrl && (
-              <a className="workspace-button" href={status.manage_url!} target="_blank" rel="noreferrer">
-                {checkStatus === 'suspended' ? t('overview.github.manageInstallation') : t('overview.github.manageAccess')}
-                <ExternalLink size={14} aria-hidden="true" />
-              </a>
-            )}
-            {checkStatus === 'unavailable' && hasManageUrl && (
-              <a className="workspace-button" href={status.manage_url!} target="_blank" rel="noreferrer">{t('overview.github.manageInstallation')}<ExternalLink size={14} aria-hidden="true" /></a>
-            )}
-            {canResetGitHubIntegration(checkStatus, checkState) && <button className="workspace-button" type="button" onClick={() => { setResetFailed(false); setResetDialogOpen(true) }} disabled={resetting || !status.csrf_token}>
-              {resetting ? t('overview.github.resetting') : t('overview.github.reset')}
-            </button>}
-            {!setupReady && <a className="workspace-button" href="/onboarding">{t('overview.github.finishSetup')}<ArrowRight size={14} aria-hidden="true" /></a>}
-          </div>
-        </article>
-      </section>
-      {resetDialogOpen && <Dialog labelledBy="github-reset-title" busy={resetting} onClose={() => setResetDialogOpen(false)}>
-        <h2 id="github-reset-title">{t('overview.github.reset')}</h2>
-        <p>{t('overview.github.confirmReset')}</p>
-        {resetFailed && <p className="mcp-review__error" role="alert">{t('overview.github.resetError')}</p>}
-        <div className="ui-dialog__actions">
-          <button autoFocus className="workspace-button" type="button" disabled={resetting} onClick={() => setResetDialogOpen(false)}>{t('conversation.cancel')}</button>
-          <button className="workspace-button workspace-button--danger" type="button" disabled={resetting || !status.csrf_token} onClick={() => void resetIntegration()}>
-            {resetting ? t('overview.github.resetting') : t('overview.github.reset')}
-          </button>
+          {!disconnected && status.repository && (canConnect || canResetGitHubIntegration(checkStatus, checkState)) &&
+            <GitHubDisconnect accessId={status.access_id} csrfToken={csrfToken} repository={status.repository?.full_name}
+              disabled={connecting || checkState === 'checking'} onRefresh={onGitHubRefresh} />}
         </div>
-      </Dialog>}
-    </>
+      </div>
+      {ledger && <details className="ledger-recovery__snapshot">
+        <summary>{t('overview.github.savedSnapshot')}</summary>
+        <dl className="workspace-github__details">
+          {ledger.sidecar_write_dir && <div><dt>{t('overview.github.writeArea')}</dt><dd>{ledger.sidecar_write_dir}</dd></div>}
+          <div><dt>{t('overview.github.lastValidation')}</dt><dd>{validationLabel ?? t('overview.github.notValidated')}</dd></div>
+          {ledger.validated_revision && <div><dt>{t('overview.github.validatedRevision')}</dt><dd>{ledger.validated_revision}</dd></div>}
+        </dl>
+        {validationDate && <p className="workspace-github__snapshot-note">{t('overview.github.validatedAt', { date: validationDate })}</p>}
+      </details>}
+      <LedgerFooter revision={ledger?.validated_revision} checkedAt={lastChecked}/>
+    </article>
   )
 }
 
-function WorkspaceActivity() {
+function WorkspaceActivity({ revision }: { revision: number }) {
   const [activity, setActivity] = useState<WorkspaceActivityEvent[] | null>(null)
   const [activityFailed, setActivityFailed] = useState(false)
 
   useEffect(() => {
-    void getWorkspaceActivity().then((events) => {
-      setActivity(events)
+    const controller = new AbortController()
+    void getWorkspaceActivity(controller.signal).then(events => {
+      if (controller.signal.aborted) return
+      setActivity(events.filter(event => event.type !== 'github_check' || event.outcome !== 'healthy'))
       setActivityFailed(false)
     }).catch(() => {
-      setActivityFailed(true)
-      setActivity(null)
+      if (!controller.signal.aborted) setActivityFailed(true)
     })
-  }, [])
+    return () => controller.abort()
+  }, [revision])
 
   return (
-    <section className="workspace-overview__section" aria-labelledby="overview-activity-title">
-      <div className="workspace-overview__section-heading">
-        <div>
-          <h2 id="overview-activity-title">{t('overview.activity.title')}</h2>
-          <p>{t('overview.activity.description')}</p>
-        </div>
-      </div>
+    <section className="activity-section" aria-labelledby="overview-activity-title">
+      <h2 id="overview-activity-title">{t('overview.activity.title')}</h2>
       {activity === null && !activityFailed && <p className="workspace-activity__state" role="status">{t('overview.activity.loading')}</p>}
       {activityFailed && <p className="workspace-activity__state" role="alert">{t('overview.activity.error')}</p>}
       {activity && activity.length === 0 && <p className="workspace-activity__state">{t('overview.activity.empty')}</p>}
-      {activity && activity.length > 0 && (
-        <ol className="workspace-activity">
-          {activity.map((event) => (
-            <li className="workspace-activity__item" key={event.id}>
-              <div className="workspace-activity__copy">
-                <strong>{activityLabel(event)}</strong>
-                {event.reference_id && <span>{t('overview.activity.reference', { id: event.reference_id })}</span>}
-                {event.request_id && <span>{t('overview.activity.request', { id: event.request_id })}</span>}
-                {event.revision && <span>{t('overview.activity.revision', { revision: event.revision.slice(0, 12) })}</span>}
-              </div>
-              <time dateTime={event.occurred_at}>{new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(event.occurred_at))}</time>
-            </li>
-          ))}
-        </ol>
-      )}
+      {activity && activity.length > 0 && <ActivityList events={activity} />}
     </section>
   )
+}
+
+export function ActivityList({ events }: { events: WorkspaceActivityEvent[] }) {
+  return <ol className="workspace-activity">
+    {events.map(event => {
+      const Icon = event.outcome === 'disabled' ? Eye : event.type === 'publication' ? GitCommitHorizontal
+        : event.type === 'mcp_connection' ? Cable
+        : event.type === 'github_check' && event.outcome !== 'recovered' ? CircleAlert : CircleCheck
+      return <li className="workspace-activity__item" key={event.id}>
+        <div><Icon size={16} aria-hidden="true"/>{activityLabel(event)}
+          {event.revision && <code>{event.revision.slice(0, 7)}</code>}
+        </div>
+        <LedgerTime value={event.occurred_at}/>
+      </li>
+    })}
+  </ol>
 }

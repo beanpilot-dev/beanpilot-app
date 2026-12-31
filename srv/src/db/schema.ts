@@ -5,6 +5,7 @@ import {
   foreignKey,
   index,
   integer,
+  json,
   jsonb,
   pgTable,
   text,
@@ -121,6 +122,10 @@ export const workspaces = pgTable(
     storageKind: text("storage_kind", { enum: ["github", "ephemeral", "standalone"] }).notNull().default("github"),
     integrationStatus: text("integration_status").notNull().default("not_connected"),
     integrationStatusReason: text("integration_status_reason"),
+    managementVersion: text("management_version").notNull().default(sql`replace(gen_random_uuid()::text, '-', '')`),
+    managementEnabled: boolean("management_enabled").notNull().default(false),
+    managementPreviewHash: text("management_preview_hash"),
+    managementPreviewExpiresAt: timestamp("management_preview_expires_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(now),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().default(now),
   },
@@ -212,11 +217,18 @@ export const conversations = pgTable(
     name: text("name").notNull(),
     tag: text("tag"),
     standaloneBindingId: text("standalone_binding_id"),
+    hostedBindingId: text("hosted_binding_id"),
     accountWhitelist: jsonb("account_whitelist").$type<string[] | null>(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(now),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().default(now),
   },
-  (table) => [index("idx_conversations_workspace_id").on(table.workspaceId)],
+  (table) => [
+    index("idx_conversations_workspace_id").on(table.workspaceId),
+    check("conversations_hosted_binding_check", sql`${table.hostedBindingId} IS NULL OR (
+      ${table.workspaceId} IS NOT NULL AND ${table.standaloneBindingId} IS NULL
+      AND ${table.hostedBindingId} ~ '^[0-9a-f]{64}$'
+    )`),
+  ],
 );
 
 export const conversationMessages = pgTable(
@@ -295,6 +307,7 @@ export const agentRuns = pgTable(
     workflowId: text("workflow_id").references(() => workflows.id, { onDelete: "set null" }),
     triggeringMessageId: text("triggering_message_id"),
     triggeringActionId: text("triggering_action_id"),
+    afterPublication: text("after_publication").$type<"finished_on_publication" | "remaining_work">(),
     finalAssistantMessageId: text("final_assistant_message_id"),
     status: text("status").notNull(),
     phase: text("phase"),
@@ -313,6 +326,7 @@ export const agentRuns = pgTable(
   },
   (table) => [
     check("agent_runs_status_check", sql`${table.status} IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')`),
+    check("agent_runs_after_publication_check", sql`${table.afterPublication} IN ('finished_on_publication','remaining_work')`),
     foreignKey({
       name: "agent_runs_triggering_message_conversation_fkey",
       columns: [table.conversationId, table.triggeringMessageId],
@@ -324,11 +338,19 @@ export const agentRuns = pgTable(
       foreignColumns: [conversationMessages.conversationId, conversationMessages.id],
     }),
     index("idx_agent_runs_conversation").on(table.conversationId),
+    index("idx_agent_runs_final_message").on(table.conversationId, table.finalAssistantMessageId)
+      .where(sql`${table.finalAssistantMessageId} IS NOT NULL`),
     index("idx_agent_runs_workflow").on(table.workflowId),
     index("idx_agent_runs_request_id").on(table.requestId),
     uniqueIndex("idx_agent_runs_client_request")
       .on(table.conversationId, table.clientRequestId)
       .where(sql`${table.clientRequestId} IS NOT NULL`),
+    uniqueIndex("idx_agent_runs_post_publication")
+      .on(table.triggeringActionId)
+      .where(sql`${table.agentVersion}='srv-post-publication'`),
+    index("idx_agent_runs_post_queue")
+      .on(table.createdAt)
+      .where(sql`${table.agentVersion}='srv-post-publication' AND ${table.status} IN ('queued','running')`),
   ],
 );
 
@@ -361,6 +383,9 @@ export const pendingActions = pgTable(
     payloadDigest: text("payload_digest").notNull(),
     integrityDigest: text("integrity_digest"),
     displaySummary: jsonb("display_summary").$type<Record<string, unknown>>().notNull().default(sql`'{}'::jsonb`),
+    reviewManagementId: text("review_management_id"),
+    reviewKind: text("review_kind"),
+    reviewCounts: integer("review_counts").array(),
     baseHeadSha: text("base_head_sha"),
     resultReceipt: jsonb("result_receipt").$type<Record<string, unknown>>(),
     failureCode: text("failure_code"),
@@ -368,6 +393,8 @@ export const pendingActions = pgTable(
     claimedAt: timestamp("claimed_at", { withTimezone: true }),
     leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
     standaloneDispatchedAt: timestamp("standalone_dispatched_at", { withTimezone: true }),
+    hostedDispatchState: text("hosted_dispatch_state"),
+    receiptPending: boolean("receipt_pending").notNull().default(false),
     reconciliationRequiredAt: timestamp("reconciliation_required_at", { withTimezone: true }),
     resolvedAt: timestamp("resolved_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().default(now),
@@ -383,6 +410,7 @@ export const pendingActions = pgTable(
     index("idx_pending_actions_conversation").on(table.conversationId),
     index("idx_pending_actions_workspace").on(table.workspaceId),
     index("idx_pending_actions_state_expires").on(table.state, table.expiresAt),
+    index("idx_pending_actions_receipt").on(table.resolvedAt, table.id).where(sql`${table.receiptPending}`),
   ],
 );
 
@@ -407,6 +435,19 @@ export const workflowEvents = pgTable(
     uniqueIndex("idx_workflow_events_sequence").on(table.workflowId, table.sequence),
     index("idx_workflow_events_workflow").on(table.workflowId),
     index("idx_workflow_events_pending_action").on(table.pendingActionId),
+  ],
+);
+
+export const agentRunToolDetails = pgTable(
+  "agent_run_tool_details",
+  {
+    runId: text("run_id").primaryKey().references(() => agentRuns.id, { onDelete: "cascade" }),
+    details: json("details").$type<unknown[]>().notNull(),
+  },
+  (table) => [
+    check("agent_run_tool_details_bounds", sql`json_typeof(${table.details}) = 'array'
+      AND json_array_length(${table.details}) BETWEEN 1 AND 32
+      AND octet_length(${table.details}::text) <= 131072`),
   ],
 );
 
@@ -476,6 +517,8 @@ export const githubInstallations = pgTable(
     installationId: bigint("installation_id", { mode: "number" }),
     githubAccountId: bigint("github_account_id", { mode: "number" }),
     githubAccountLogin: text("github_account_login"),
+    authorizedGithubUserId: bigint("authorized_github_user_id", { mode: "number" }),
+    userPermission: text("user_permission", { enum: ["read", "write"] }),
     targetType: text("target_type"),
     repositorySelection: text("repository_selection"),
     permissions: jsonb("permissions").$type<Record<string, unknown>>(),
@@ -505,6 +548,7 @@ export const githubIdentities = pgTable(
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
     githubUserId: bigint("github_user_id", { mode: "number" }).notNull(),
+    verificationId: text("verification_id").default(sql`replace(gen_random_uuid()::text, '-', '')`),
     login: text("login").notNull(),
     avatarUrl: text("avatar_url"),
     accessToken: text("access_token"),
@@ -580,6 +624,7 @@ export const workspaceLedgerConfigs = pgTable(
     repositoryId: text("repository_id")
       .notNull()
       .references(() => githubRepositories.id, { onDelete: "cascade" }),
+    readRevision: text("read_revision"),
     beancountEntryPath: text("beancount_entry_path"),
     sidecarMainPath: text("sidecar_main_path"),
     sidecarWriteDir: text("sidecar_write_dir"),
@@ -705,6 +750,10 @@ export const mcpProposals = pgTable(
     payloadDigest: text("payload_digest").notNull(),
     integrityDigest: text("integrity_digest").notNull(),
     payloadStorage: text("payload_storage", { enum: ["hosted", "memory"] }).notNull().default("hosted"),
+    reviewManagementId: text("review_management_id"),
+    reviewKind: text("review_kind"),
+    reviewCounts: integer("review_counts").array(),
+    reviewIssuer: text("review_issuer"),
     encryptedPayload: text("encrypted_payload"),
     encryptionKeyVersion: text("encryption_key_version").notNull(),
     approvalIdempotencyKey: text("approval_idempotency_key"),
@@ -766,8 +815,8 @@ export const workspaceActivity = pgTable("workspace_activity", {
   revision: text("revision"),
   occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull().default(now),
 }, (table) => [
-  check("workspace_activity_type_check", sql`${table.eventType} IN ('github_check','mcp_connection','publication')`),
-  check("workspace_activity_outcome_check", sql`${table.outcome} IN ('healthy','recovered','app_removed','suspended','access_removed','unavailable','connected','revoked','published')`),
+  check("workspace_activity_type_check", sql`${table.eventType} IN ('github_check','mcp_connection','publication','ledger_access')`),
+  check("workspace_activity_outcome_check", sql`${table.outcome} IN ('healthy','recovered','app_removed','suspended','access_removed','unavailable','connected','revoked','published','read_only','installed','adopted','disabled')`),
   check("workspace_activity_revision_check", sql`${table.revision} IS NULL OR ${table.revision} ~ '^[a-fA-F0-9]{40}$'`),
   index("workspace_activity_owner_recent_idx").on(table.userId, table.occurredAt.desc(), table.id.desc()),
   index("workspace_activity_workspace_recent_idx").on(table.workspaceId, table.occurredAt.desc(), table.id.desc()),

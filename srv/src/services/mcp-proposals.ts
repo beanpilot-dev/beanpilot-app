@@ -25,14 +25,19 @@ import {
   type StoredOperation,
   type StoredProposal,
 } from "../db/mcp-proposals.js";
-import { resolveMcpConnectionForUser, inspectStandaloneMcpConnection } from "./mcp-connections.js";
-import { publishStandaloneLedger, standaloneFailure } from "./standalone-publication.js";
+import { approvedVersion, runtimeLedger } from "./ledger-access.js";
+import { reviewStats } from "./approval-preview.js";
+import { resolveMcpConnectionForUser, inspectStandaloneMcpConnection, hostedConnectionAccess, resolveHostedMcpTarget } from "./mcp-connections.js";
+import { publishLedger, publicationFailure } from "./ledger-publication.js";
 import { getStandaloneOwner } from "../db/standalone.js";
 import { invalidateExecutionToken } from "./github.js";
 import { config } from "../config.js";
-import { prepareGuide, publishGuide, guideChangeSchema, guideReviewSchema } from "./ledger-guide.js";
+import { prepareGuide, guideChangeSchema, guideReviewSchema } from "./ledger-guide.js";
 import { ProposalMemory, pendingBodies, STANDALONE_TTL_MS } from "../lib/standalone-proposal-memory.js";
-import { hasLiveStandaloneBinding, retireStandaloneProposal, sweepStandaloneProposals } from "../db/standalone-proposals.js";
+import { hasLiveProposalAccess, sharesReviewGrant } from "../db/mcp-proposal-access.js";
+import { replacedMcpBase } from "../db/approval-inbox.js";
+import { currentScope } from "./approval-scope.js";
+import { retireStandaloneProposal, sweepStandaloneProposals } from "../db/standalone-proposals.js";
 import { recordWorkspaceActivity } from "../db/workspace-activity.js";
 
 // Only a short-lived sealed copy can support reversal. Never rebuild a
@@ -72,6 +77,9 @@ export class McpProposalError extends Error {
 }
 
 export interface ProposalEnvelope {
+  // A non-secret developer-token ID or an OAuth client generation. Never
+  // exposed through the review DTO, a receipt or the private Git request.
+  issuer_id?: string;
   envelope_version: number;
   proposal_id: string;
   owner_user_id: string;
@@ -96,6 +104,7 @@ export interface ProposalReviewDto {
   action_type: string;
   schema_version: string;
   digest: string;
+  review_revision?: string | null;
   review: Record<string, unknown> | null;
   target: {
     repository_id: string;
@@ -137,6 +146,7 @@ export interface ProposalLifecycleOptions {
   prepareReview?: (envelope: ProposalEnvelope) => Promise<void>;
   dispatch?: (input: RuntimeDispatchInput) => Promise<RuntimeDispatchResult>;
   verifyBinding?: BindingVerifier;
+  verifyReceipt?: (row: StoredProposal) => Promise<void>;
   now?: () => Date;
   encryptionKey?: Buffer;
   encryptionKeyVersion?: string;
@@ -168,12 +178,14 @@ export class ProposalLifecycleService {
   private readonly prepareReview?: ProposalLifecycleOptions["prepareReview"];
   private readonly dispatch?: ProposalLifecycleOptions["dispatch"];
   private readonly verifyBinding?: BindingVerifier;
+  private readonly verifyReceipt?: ProposalLifecycleOptions["verifyReceipt"];
   private readonly now: () => Date;
   private readonly encryptionKey: Buffer;
   private readonly encryptionKeyVersion: string;
 
   constructor(options: ProposalLifecycleOptions = {}) {
     this.prepareReview = options.prepareReview;
+    this.verifyReceipt = options.verifyReceipt;
     this.dispatch = options.dispatch;
     this.verifyBinding = options.verifyBinding;
     this.now = options.now ?? (() => new Date());
@@ -198,10 +210,12 @@ export class ProposalLifecycleService {
       || input.schemaVersion !== "ledger.v1" || !/^[a-f0-9]{40}$/.test(input.baseHeadSha))) {
       throw new McpProposalError("INVALID_PROPOSAL", "Invalid standalone proposal metadata", 400);
     }
+    if (!input.issuerId) throw new McpProposalError("PROPOSAL_REVOKED", "Missing proposal credential");
     const proposalId = input.id ?? `mcpp_${randomBytes(16).toString("hex")}`;
-    const payloadDigest = sha256(canonicalJson(input.canonicalAction, memory));
+    const payloadDigest = sha256(canonicalJson(input.canonicalAction, true));
     const envelopeWithoutIntegrity: Omit<ProposalEnvelope, "proposal_id"> = {
       envelope_version: ENVELOPE_VERSION,
+      issuer_id: input.issuerId,
       owner_user_id: input.ownerUserId,
       connection_id: input.connectionId,
       workspace_id: input.workspaceId,
@@ -220,15 +234,17 @@ export class ProposalLifecycleService {
     const envelope: ProposalEnvelope = { ...envelopeWithoutIntegrity, proposal_id: proposalId };
     const integrityDigest = sha256(canonicalJson(envelope));
     const encryptedPayload = sealEnvelope(envelope, memory ? pendingBodies.key : this.encryptionKey);
+    const stats = reviewStats(input.actionType, input.exactReview.operations);
     if (memory) {
-      if (!input.issuerId) throw new McpProposalError("PROPOSAL_REVOKED", "Missing proposal credential");
-      if (!pendingBodies.reserve(proposalId, encryptedPayload, expiresAt.getTime(), input.issuerId)) {
+      if (!pendingBodies.reserve(proposalId, encryptedPayload, expiresAt.getTime(), input.issuerId, stats)) {
         throw new McpProposalError("PROPOSAL_CAPACITY", "Pending review capacity exhausted", 503);
       }
     }
     const row = await insertProposal({
       id: proposalId,
       issuerId: input.issuerId,
+      reviewManagementId: approvedVersion(input.canonicalAction),
+      reviewStats: stats,
       ownerUserId: input.ownerUserId,
       connectionId: input.connectionId,
       workspaceId: input.workspaceId,
@@ -243,9 +259,8 @@ export class ProposalLifecycleService {
       encryptedPayload: memory ? null : encryptedPayload,
       encryptionKeyVersion: memory ? "process" : this.encryptionKeyVersion,
       expiresAt,
-    }).catch((error: unknown) => {
-      if (!memory) throw error;
-      pendingBodies.drop(proposalId);
+    }).catch(() => {
+      if (memory) pendingBodies.drop(proposalId);
       throw new McpProposalError("PROPOSAL_REVOKED", "Proposal could not be bound");
     });
     // Only return the review paired with the sealed action. The caller may
@@ -265,31 +280,50 @@ export class ProposalLifecycleService {
     // last so no decrypted body waits on further database calls.
     const snapshot = await getProposalSnapshot(proposalId, ownerUserId, connectionId);
     if (!snapshot) throw new McpProposalError("PROPOSAL_NOT_FOUND", "Proposal not found", 404);
+    const result = (row: StoredProposal, operation: StoredOperation | null) => {
+      // The inbox and the direct browser link must agree even between
+      // maintenance ticks. Reading status never claims or requeues a write.
+      if (browser && operation?.dispatchStartedAt
+        && (operation.state === "dispatching" || operation.state === "queued")
+        && (!operation.leaseExpiresAt || operation.leaseExpiresAt <= this.now())) {
+        const unknown = { state: "reconciliation_required" as const, failureCode: "DISPATCH_OUTCOME_UNKNOWN" };
+        return this.toDto({ ...row, ...unknown }, null, { ...operation, ...unknown, receipt: null });
+      }
+      return this.toDto(row, null, operation);
+    };
     const { proposal: row, operation } = snapshot;
     if (row.state === "active" && row.expiresAt <= this.now()) {
       if (row.payloadStorage === "memory") await retireStandaloneProposal(row.id, "PROPOSAL_EXPIRED");
       throw new McpProposalError("PROPOSAL_EXPIRED", "Proposal has expired", 410);
     }
-    if (!config.standalone && browser && row.actionType === "guide_change" && row.state === "active") {
-      const current = await resolveMcpConnectionForUser(row.connectionId, ownerUserId, { accessMode: "read" });
-      if (!current || current.workspaceId !== row.workspaceId || current.repositoryId !== row.repositoryId
-        || current.configRevision !== row.configRevision || current.branch !== row.branch) {
-        throw new McpProposalError("PROPOSAL_REVOKED", "Ledger configuration has changed");
-      }
+    // A terminal receipt belongs to the original read identity. Never return
+    // an old encrypted diff after dismissal, publication or authorization loss.
+    if (row.state !== "active") {
+      await this.verifyReceipt?.(row);
+      return result(row, operation);
     }
-    if (config.standalone && browser && row.state === "active") {
-      // Reuse the read-only warm-up as the live source check. Do not fetch
-      // decrypted details until the runtime and browser session agree.
-      await verifyStandaloneTarget(row.connectionId, ownerUserId, row.workspaceId, row.repositoryId,
-        row.branch, row.configRevision, browser.requestId);
-      await verifyOwnerSession(ownerUserId, browser.sessionId);
+    let review = await this.loadReview(row);
+    if (review && this.verifyBinding) {
+      await this.verifyBinding(review, browser?.requestId ?? proposalId);
+      if (config.standalone && browser) await verifyOwnerSession(ownerUserId, browser.sessionId);
+      // The selected-item preflight may overlap expiry, revocation or a
+      // concurrent decision in another browser. Never return the old body.
+      if (!await hasLiveProposalAccess(row.id, ownerUserId, "active", review.issuer_id)) review = null;
+      if (row.payloadStorage === "memory" && !pendingBodies.issuer(row.id)) review = null;
     }
-    const review = await this.loadReview(row);
-    if (row.payloadStorage === "memory" && row.state === "active" && !review) {
+    if (!review) {
       const current = await getProposalSnapshot(proposalId, ownerUserId, connectionId);
-      if (current) return this.toDto(current.proposal, null, current.operation);
+      if (current && current.proposal.state !== "active") {
+        await this.verifyReceipt?.(current.proposal);
+        return result(current.proposal, current.operation);
+      }
+      throw new McpProposalError("PREVIEW_REQUIRED", "Prepare a new preview", 410);
     }
-    return this.toDto(row, review?.exact_review ?? null, operation);
+    const dto = this.toDto(row, review.exact_review, operation);
+    // The verified envelope supplies the original grant. Do not delay the
+    // return of an authorized preview for a second, independent lookup.
+    if (browser) dto.review_revision = reviewRevision(row.id, approvedVersion(review.canonical_action));
+    return dto;
   }
 
   /** Read-only best effort: loading a review cannot claim or execute its action. */
@@ -317,7 +351,8 @@ export class ProposalLifecycleService {
     if (!existing) throw new McpProposalError("PROPOSAL_NOT_FOUND", "Proposal not found", 404);
     const memory = existing.payloadStorage === "memory";
     if (memory && !input.sessionId) throw new McpProposalError("PROPOSAL_REVOKED", "Owner session required", 403);
-    const preview = await this.loadReview(existing);
+    if (existing.state !== "active") await this.verifyReceipt?.(existing);
+    const preview = existing.state === "active" ? await this.loadReview(existing) : null;
     if (preview) {
       const verifyBinding = input.verifyBinding ?? this.verifyBinding;
       if (verifyBinding) {
@@ -365,8 +400,9 @@ export class ProposalLifecycleService {
     const current = await getProposalSnapshot(input.proposalId, input.ownerUserId);
     if (!current?.operation) throw new McpProposalError("OPERATION_NOT_FOUND", "Operation not found", 500);
     const { operation } = current;
+    await this.verifyReceipt?.(current.proposal);
     return {
-      proposal: this.toDto(current.proposal, memory ? null : preview?.exact_review ?? null, operation),
+      proposal: this.toDto(current.proposal, null, operation),
       operation: toOperationDto(operation),
     };
   }
@@ -395,9 +431,15 @@ export class ProposalLifecycleService {
       || hosted.branch !== row.branch || hosted.configRevision !== row.configRevision))) {
       throw new McpProposalError("PROPOSAL_REVOKED", "Connection is no longer available");
     }
+    const managementId = approvedVersion(original.canonical_action);
+    if (!managementId || (hosted && hosted.managementId !== managementId)) {
+      throw new McpProposalError("PROPOSAL_REVOKED", "Write authorization changed");
+    }
+    if (config.standalone) await verifyStandaloneTarget(row.connectionId, ownerUserId, row.workspaceId,
+      row.repositoryId, row.branch, row.configRevision, requestId, managementId);
     const preview = await prepareGuide(ownerUserId, requestId, {
       workspaceId: row.workspaceId, repositoryId: row.repositoryId, branch: row.branch,
-      configRevision: row.configRevision, hosted,
+      configRevision: row.configRevision, managementId, hosted,
     }, inverse).catch(() => null);
     if (!preview || !reversible.read(proposalId)) throw new McpProposalError("PREVIEW_REQUIRED", "Refresh the ledger and prepare a new change");
     if (config.standalone) await verifyOwnerSession(ownerUserId, sessionId);
@@ -410,15 +452,24 @@ export class ProposalLifecycleService {
   }
 
   async reject(ownerUserId: string, proposalId: string): Promise<ProposalReviewDto> {
+    if (this.verifyBinding) await this.get(ownerUserId, proposalId);
     const row = await rejectProposal({ proposalId, ownerUserId, reason: "USER_REJECTED" });
     if (!row) throw new McpProposalError("PROPOSAL_NOT_FOUND", "Proposal not found", 404);
-    if (row.payloadStorage === "memory" && row.state === "rejected") pendingBodies.drop(row.id);
+    if (row.payloadStorage === "memory" && row.state === "rejected") {
+      pendingBodies.rememberDecision(row.id);
+      pendingBodies.drop(row.id);
+    }
     return this.get(ownerUserId, proposalId);
   }
 
   async operation(ownerUserId: string, operationId: string, connectionId?: string): Promise<OperationDto> {
     const row = await getOperationForOwner(operationId, ownerUserId, connectionId);
     if (!row) throw new McpProposalError("OPERATION_NOT_FOUND", "Operation not found", 404);
+    if (this.verifyReceipt) {
+      const proposal = await getProposalForOwner(row.proposalId, ownerUserId, connectionId);
+      if (!proposal) throw new McpProposalError("OPERATION_NOT_FOUND", "Operation not found", 404);
+      await this.verifyReceipt(proposal);
+    }
     return toOperationDto(row);
   }
 
@@ -473,9 +524,13 @@ export class ProposalLifecycleService {
       throw new McpProposalError("PREVIEW_REQUIRED", "Prepare a new preview");
     }
     const started = await markDispatchStarted(claimed.id, claimed.leaseId!,
-      pendingBodies.issuer(proposal.id), approval.sessionId, memory);
-    if (!started && memory) await retireStandaloneProposal(proposal.id, "PROPOSAL_REVOKED");
-    if (!started) throw new McpProposalError("OPERATION_RECONCILIATION_REQUIRED", "Operation requires reconciliation");
+      envelope.issuer_id, approval.sessionId, memory);
+    if (!started) {
+      if (memory) await retireStandaloneProposal(proposal.id, "PROPOSAL_REVOKED");
+      else await completeOperation({ operationId: claimed.id, leaseId: claimed.leaseId!,
+        state: "failed", failureCode: "PROPOSAL_REVOKED" });
+      throw new McpProposalError("PROPOSAL_REVOKED", "Proposal access is no longer available");
+    }
     // Marking can wait on another transaction. Re-check synchronously at the
     // handoff, even when the proposal was live at the start of the SQL call.
     if (memory && (!pendingBodies.read(proposal.id) || proposal.expiresAt <= this.now())) {
@@ -492,8 +547,14 @@ export class ProposalLifecycleService {
       });
       if (result.outcome === "succeeded") {
         const receipt = memory ? standaloneReceipt(result.receipt) : safeReceipt(result.receipt);
-        const completed = await completeOperation({ operationId: claimed.id, leaseId: claimed.leaseId!, state: "succeeded", receipt });
+        const completed = await completeOperation({
+          operationId: claimed.id, leaseId: claimed.leaseId!, state: "succeeded", receipt,
+          // Legacy previews did not project the original grant until the
+          // sealed envelope was opened and verified for this publication.
+          publishedManagementId: approvedVersion(envelope.canonical_action),
+        });
         if (!completed) return;
+        if (memory) pendingBodies.rememberDecision(proposal.id);
         if (proposal.actionType === "guide_change") {
           const body = pendingBodies.read(proposal.id);
           const issuer = pendingBodies.issuer(proposal.id);
@@ -521,7 +582,7 @@ export class ProposalLifecycleService {
         }
       } else if (result.outcome === "failed") {
         await completeOperation({ operationId: claimed.id, leaseId: claimed.leaseId!, state: "failed",
-          failureCode: memory ? standaloneFailure(result.code) ?? "RUNTIME_FAILED" : safeCode(result.code) });
+          failureCode: memory ? publicationFailure(result.code) ?? "RUNTIME_FAILED" : safeCode(result.code) });
       } else {
         await completeOperation({ operationId: claimed.id, leaseId: claimed.leaseId!, state: "reconciliation_required", failureCode: memory ? "DISPATCH_OUTCOME_UNKNOWN" : safeCode(result.code ?? "DISPATCH_OUTCOME_UNKNOWN") });
       }
@@ -532,7 +593,19 @@ export class ProposalLifecycleService {
   }
 
   private async loadReview(row: StoredProposal, dispatch = false): Promise<ProposalEnvelope | null> {
-    if (!config.standalone && row.actionType !== "guide_change") return row.encryptedPayload ? this.decryptAndVerify(row) : null;
+    if (!config.standalone && row.actionType !== "guide_change") {
+      if (row.payloadStorage !== "hosted" || !row.encryptedPayload) return null;
+      const envelope = this.decryptAndVerify(row);
+      // A dispatch checks the issuer under lock when acquiring the handoff
+      // marker. An older encrypted envelope without an issuer fails closed.
+      if (!dispatch && !await hasLiveProposalAccess(row.id, row.ownerUserId, "active", envelope.issuer_id)) {
+        const current = await getProposalById(row.id);
+        if (current?.state !== row.state) return null;
+        await invalidateProposal({ proposalId: row.id, ownerUserId: row.ownerUserId, reason: "PROPOSAL_REVOKED" });
+        throw new McpProposalError("PROPOSAL_REVOKED", "Proposal credential is no longer available");
+      }
+      return envelope;
+    }
     if (row.payloadStorage !== "memory" || row.encryptedPayload !== null) {
       throw new McpProposalError("PROPOSAL_INTEGRITY_FAILED", "Unexpected proposal storage");
     }
@@ -541,7 +614,7 @@ export class ProposalLifecycleService {
       await retireStandaloneProposal(row.id, "PROPOSAL_EXPIRED");
       throw new McpProposalError("PROPOSAL_EXPIRED", "Proposal has expired", 410);
     }
-    if (!await hasLiveStandaloneBinding(row.id, row.ownerUserId, dispatch ? "queued" : "active")) {
+    if (!await hasLiveProposalAccess(row.id, row.ownerUserId, dispatch ? "queued" : "active", pendingBodies.issuer(row.id))) {
       // Another request may already have queued or resolved the operation.
       const current = await getProposalById(row.id);
       if (current?.state !== row.state) return null;
@@ -607,6 +680,18 @@ export class ProposalLifecycleService {
   }
 }
 
+// A browser may compare this with its own in-memory preview. It grants no
+// access and never participates in the external protocol or signed payload.
+function reviewRevision(id: string, managementId: string | null) {
+  return managementId ? createHash("sha256").update(JSON.stringify([id, managementId])).digest("hex") : null;
+}
+
+export async function receiptReviewRevision(userId: string, sessionId: string, id: string) {
+  const scope = await currentScope(userId, { id: sessionId, userId });
+  if (!scope || !await sharesReviewGrant(id, scope)) return null;
+  return reviewRevision(id, scope.managementId);
+}
+
 async function verifyOwnerSession(userId: string, id?: string): Promise<void> {
   if (!id || !await getStandaloneOwner({ session: { id, userId } })) {
     throw new McpProposalError("PROPOSAL_REVOKED", "Owner session is no longer available", 403);
@@ -615,10 +700,11 @@ async function verifyOwnerSession(userId: string, id?: string): Promise<void> {
 
 async function verifyStandaloneTarget(
   connectionId: string, ownerId: string, workspaceId: string, sourceId: string, branch: string,
-  configVersion: string, requestId: string,
+  configVersion: string, requestId: string, expectedGrant?: string | null,
 ): Promise<void> {
   const resolved = await inspectStandaloneMcpConnection(connectionId, ownerId, requestId);
-  if (!resolved || resolved.status === "binding_changed") {
+  if (!resolved || resolved.status === "binding_changed" || (resolved.status === "ready" && expectedGrant !== undefined
+    && (!resolved.managementId || resolved.managementId !== expectedGrant))) {
     throw new McpProposalError("PROPOSAL_REVOKED", "The bound ledger is no longer available");
   }
   // An unavailable runtime cannot authorize publication. Keep the existing
@@ -632,22 +718,63 @@ async function verifyStandaloneTarget(
   }
 }
 
+async function verifyReceipt(row: StoredProposal) {
+  if (config.standalone) {
+    const owner = await getStandaloneOwner();
+    if (owner?.userId === row.ownerUserId && owner.workspace.id === row.workspaceId
+      && owner.binding.source_id === row.repositoryId && owner.binding.config_version === row.configRevision
+      && owner.binding.branch === row.branch) return;
+  } else {
+    const current = await resolveHostedMcpTarget(row.ownerUserId, {
+      workspaceId: row.workspaceId, repositoryId: row.repositoryId,
+    });
+    if (current && current.revision === row.configRevision) {
+      if (current.defaultBranch === row.branch) return;
+      const pinned = await hostedConnectionAccess(row.connectionId, row.ownerUserId);
+      if (pinned?.connection.branch === row.branch && pinned.workspace.id === row.workspaceId
+        && pinned.revision === row.configRevision && pinned.linked.repository.id === row.repositoryId) return;
+    }
+  }
+  throw new McpProposalError("PROPOSAL_REVOKED", "Ledger configuration has changed");
+}
+
+// Keep the legacy approval URL independent of the inbox and its pagination.
+// Only a confirmed publication that replaced this exact base is a conflict.
+async function verifyCurrentBase(envelope: ProposalEnvelope) {
+  const scope = await currentScope(envelope.owner_user_id);
+  if (!scope?.managementId || scope.managementId !== approvedVersion(envelope.canonical_action)
+    || scope.workspaceId !== envelope.workspace_id || scope.repositoryId !== envelope.repository_id
+    || scope.branch !== envelope.branch || scope.revision !== envelope.config_revision) {
+    throw new McpProposalError("PROPOSAL_REVOKED", "Ledger configuration has changed");
+  }
+  if (await replacedMcpBase(scope, envelope.proposal_id)) {
+    throw new McpProposalError("PREVIEW_REQUIRED", "The base revision changed. Prepare a new preview");
+  }
+}
+
 /** Production wiring for the browser/MCP lifecycle. Tests may inject a fake
  * dispatcher, but hosted approval always resolves the live connection again
  * and talks to the private runtime over its dedicated shared secret. */
 export function createMcpProposalLifecycleService(): ProposalLifecycleService {
   if (config.standalone) return new ProposalLifecycleService({
-    verifyBinding: (env, requestId) => verifyStandaloneTarget(env.connection_id, env.owner_user_id, env.workspace_id,
-      env.repository_id, env.branch, env.config_revision, requestId),
-    dispatch: publishStandaloneLedger,
+    verifyReceipt,
+    verifyBinding: async (env, requestId) => {
+      await verifyStandaloneTarget(env.connection_id, env.owner_user_id, env.workspace_id,
+        env.repository_id, env.branch, env.config_revision, requestId, approvedVersion(env.canonical_action));
+      await verifyCurrentBase(env);
+    },
+    dispatch: publishLedger,
   });
   return new ProposalLifecycleService({
+    verifyReceipt,
     verifyBinding: async (envelope) => {
-      const resolved = await resolveMcpConnectionForUser(envelope.connection_id, envelope.owner_user_id, { accessMode: "write" });
-      if (!resolved || resolved.workspaceId !== envelope.workspace_id || resolved.repositoryId !== envelope.repository_id
-        || resolved.branch !== envelope.branch || resolved.configRevision !== envelope.config_revision) {
+      const current = await hostedConnectionAccess(envelope.connection_id, envelope.owner_user_id);
+      if (!current?.ledger.management_id || current.ledger.management_id !== approvedVersion(envelope.canonical_action)
+        || current.workspace.id !== envelope.workspace_id || current.linked.repository.id !== envelope.repository_id
+        || current.connection.branch !== envelope.branch || current.revision !== envelope.config_revision) {
         throw new McpProposalError("PROPOSAL_REVOKED", "Repository configuration no longer matches this proposal", 409);
       }
+      await verifyCurrentBase(envelope);
     },
     prepareReview: prepareProposalReview,
     dispatch: dispatchToPrivateRuntime,
@@ -666,15 +793,16 @@ async function prepareProposalReview(envelope: ProposalEnvelope): Promise<void> 
   const state = { started: Date.now(), running: true };
   reviewPreparations.set(envelope.proposal_id, state);
   try {
-    const resolved = await resolveMcpConnectionForUser(envelope.connection_id, envelope.owner_user_id, { accessMode: "write" });
-    if (!resolved || resolved.workspaceId !== envelope.workspace_id || resolved.repositoryId !== envelope.repository_id
+    const resolved = await resolveMcpConnectionForUser(envelope.connection_id, envelope.owner_user_id, { accessMode: "read" });
+    if (!resolved || !resolved.managementId || resolved.managementId !== approvedVersion(envelope.canonical_action)
+      || resolved.workspaceId !== envelope.workspace_id || resolved.repositoryId !== envelope.repository_id
       || resolved.branch !== envelope.branch || resolved.configRevision !== envelope.config_revision) return;
     const response = await fetch(`${config.agentCoreUrl.replace(/\/$/, "")}/ledger/v1/execute`, {
-      method: "POST", signal: AbortSignal.timeout(30_000),
+      method: "POST", redirect: "error", signal: AbortSignal.timeout(30_000),
       headers: { "Content-Type": "application/json", "X-Agent-Core-Secret": config.ledgerRuntimeSecret },
       body: JSON.stringify({ protocol_version: "ledger.v1", execution_id: `review:${envelope.proposal_id}`,
         operation: "preflight", repo: resolved.repo, user_id: resolved.userId, branch: resolved.branch,
-        ledger: resolved.ledger, arguments: {} }),
+        ledger: runtimeLedger(resolved.ledger), arguments: {} }),
     });
     // Inspect only the boundary code; never persist or log ledger context.
     const body = await response.json().catch(() => null) as { error?: { code?: string } } | null;
@@ -684,60 +812,20 @@ async function prepareProposalReview(envelope: ProposalEnvelope): Promise<void> 
 
 async function dispatchToPrivateRuntime(input: RuntimeDispatchInput): Promise<RuntimeDispatchResult> {
   if (!config.ledgerRuntimeSecret) return { outcome: "failed", code: "RUNTIME_UNAVAILABLE" };
-  const resolved = await resolveMcpConnectionForUser(input.envelope.connection_id, input.envelope.owner_user_id, { accessMode: "write" });
+  // No Core request has started. A GitHub error here has a known outcome.
+  const resolved = await resolveMcpConnectionForUser(input.envelope.connection_id, input.envelope.owner_user_id, {
+    accessMode: "write", approvedVersion: approvedVersion(input.envelope.canonical_action),
+  }).catch(() => null);
   if (!resolved || resolved.workspaceId !== input.envelope.workspace_id || resolved.repositoryId !== input.envelope.repository_id
     || resolved.branch !== input.envelope.branch || resolved.configRevision !== input.envelope.config_revision) {
     return { outcome: "failed", code: "PROPOSAL_REVOKED" };
   }
-  if (input.envelope.action_type === "guide_change") {
-    return publishGuide(resolved.userId, input.approval.requestId, input.operationId, { ...resolved, hosted: resolved },
-      input.envelope.base_head_sha, input.envelope.canonical_action);
-  }
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 120_000);
-  try {
-    const response = await fetch(`${config.agentCoreUrl.replace(/\/$/, "")}/ledger/v1/execute`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-        "X-Agent-Core-Secret": config.ledgerRuntimeSecret,
-        "X-Request-Id": input.approval.requestId,
-      },
-      signal: controller.signal,
-      body: JSON.stringify({
-        protocol_version: "ledger.v1",
-        execution_id: input.operationId,
-        operation: "apply_sealed_plan",
-        repo: resolved.repo,
-        user_id: resolved.userId,
-        request_id: input.approval.requestId,
-        branch: resolved.branch,
-        ledger: {
-          entry_path: resolved.ledger.entry_path,
-          sidecar_main_path: resolved.ledger.sidecar_main_path,
-          sidecar_write_dir: resolved.ledger.sidecar_write_dir,
-        },
-        arguments: {},
-        sealed_action: input.envelope,
-        expected_head_sha: input.envelope.base_head_sha,
-      }),
-    });
-    const body = await response.json().catch(() => null) as Record<string, unknown> | null;
-    const runtimeError = body?.error as Record<string, unknown> | undefined;
-    if (runtimeError?.code === "REPO_AUTH_FAILED" || body?.code === "REPO_AUTH_FAILED") invalidateExecutionToken(resolved.repo.token);
-    if (!response.ok) return { outcome: "failed", code: safeCode(typeof body?.code === "string" ? body.code : "RUNTIME_HTTP_FAILED") };
-    if (body?.status === "ok" || body?.status === "APPLIED" || body?.status === "SUCCESS") {
-      return { outcome: "succeeded", receipt: safeReceipt((body.receipt as Record<string, unknown> | undefined) ?? (body.result as Record<string, unknown> | undefined) ?? {}) };
-    }
-    const error = body?.error as Record<string, unknown> | undefined;
-    if (error?.code === "REPO_AUTH_FAILED" || body?.code === "REPO_AUTH_FAILED") invalidateExecutionToken(resolved.repo.token);
-    return { outcome: "failed", code: safeCode(typeof error?.code === "string" ? error.code : "RUNTIME_FAILED") };
-  } catch {
-    return { outcome: "unknown", code: "RUNTIME_OUTCOME_UNKNOWN" };
-  } finally {
-    clearTimeout(timeout);
-  }
+  // A rotation can land during GitHub health checks and token provisioning.
+  const envelope = input.envelope;
+  const live = await hasLiveProposalAccess(envelope.proposal_id, envelope.owner_user_id, "queued", envelope.issuer_id)
+    .catch(() => false);
+  if (!live) return { outcome: "failed", code: "PROPOSAL_REVOKED" };
+  return publishLedger(input, resolved);
 }
 
 export function startMcpProposalMaintenance(service: ProposalLifecycleService, intervalMs = 60_000): () => void {

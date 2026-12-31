@@ -7,7 +7,7 @@ import { getPool } from "../db/pool.js";
 import { getMcpConnection } from "../db/mcp-connections.js";
 import { resolveMcpConnectionForUser } from "./mcp-connections.js";
 
-export const MCP_OAUTH_SCOPES = ["openid", "profile", "email", "offline_access", "ledger:read", "ledger:propose", "ledger:execute"];
+export const MCP_OAUTH_SCOPES = ["openid", "profile", "email", "offline_access", "ledger:read", "ledger:propose"];
 // Lock holders never borrow provider-query capacity, and contenders fail fast.
 const connectionLocks = new pg.Pool({ connectionString: config.databaseUrl, max: 4, connectionTimeoutMillis: 3000, idleTimeoutMillis: 1000 });
 const credentialLocks = new pg.Pool({ connectionString: config.databaseUrl, max: 4, connectionTimeoutMillis: 3000, idleTimeoutMillis: 1000 });
@@ -88,10 +88,13 @@ export async function withOAuthClientLock<T>(clientId: string, action: () => Pro
 }
 
 export async function createOAuthClient(connectionId: string, userId: string, headers: Headers, body: unknown,
-  verifyBinding: (id: string, owner: string) => Promise<boolean> = async (id, owner) => Boolean(await resolveMcpConnectionForUser(id, owner, { accessMode: "read" }))) {
+  verifyBinding: (id: string, owner: string, proposals: boolean) => Promise<boolean> = async (id, owner, proposals) => {
+    const access = await resolveMcpConnectionForUser(id, owner, { accessMode: "read" });
+    return Boolean(access && (!proposals || access.managementId));
+  }) {
   const input = validateOAuthSetup(body);
   if (!config.mcpOAuthEnabled) throw new McpSetupError(409, "OAUTH_UNAVAILABLE");
-  if (!await verifyBinding(connectionId, userId)) throw new McpSetupError(409, "CONNECTION_UNAVAILABLE");
+  if (!await verifyBinding(connectionId, userId, input.scopes.includes("ledger:propose"))) throw new McpSetupError(409, "CONNECTION_UNAVAILABLE");
   return lockedConnection(connectionId, userId, async resource => {
     const count = await getPool().query('SELECT count(*)::int AS count FROM "oauthClient" c JOIN "oauthClientResource" r ON r."clientId"=c."clientId" WHERE r."resourceId"=$1 AND c."userId"=$2 AND c.disabled IS NOT TRUE', [resource, userId]);
     if (count.rows[0].count >= 10) throw new McpSetupError(409, "CLIENT_LIMIT_REACHED");

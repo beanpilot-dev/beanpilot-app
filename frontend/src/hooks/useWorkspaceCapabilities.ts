@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { ApiResponseError } from '../api/http'
 import { getWorkspaceCapabilities } from '../api/app'
 import type { WorkspaceCapabilities } from '../api/contracts/app'
@@ -32,14 +32,15 @@ export function useWorkspaceCapabilities(sessionUserId: string, standalone: bool
     return () => controller.abort()
   }, [sessionUserId, standalone, attempt])
   const current = loaded?.userId === sessionUserId && loaded.standalone === standalone ? loaded : null
+  const retry = useCallback(() => {
+    setLoaded(null)
+    setAttempt(value => value + 1)
+  }, [])
   return {
     capabilities: current?.capabilities ?? null,
     error: current?.capabilities === null,
     // Keep the mounted workspace and its unsent drafts while refreshing.
     refresh() { setAttempt(value => value + 1) },
-    retry() {
-      setLoaded(null)
-      setAttempt(value => value + 1)
-    },
+    retry,
   }
 }

@@ -1,16 +1,14 @@
-import { Check, CheckCircle2, ChevronDown, Loader2, LockKeyhole, ShieldCheck } from 'lucide-react'
+import { Check, ChevronDown, CircleAlert, CircleCheck, FileText } from 'lucide-react'
 import { useMemo, useState } from 'react'
-import type { GitHubIntegrationStatus } from '../../api/contracts/workspace'
-import type { OnboardingCandidate, OnboardingConfirmResult, OnboardingDiscoveryResult, OnboardingPreviewResult, SetupAttempt } from '../../api/contracts/onboarding'
+import type { OnboardingCandidate } from '../../api/contracts/onboarding'
 import { t } from '../../i18n'
 
-export type StepKey = 'connect' | 'entry' | 'check' | 'setup'
+export type StepKey = 'connect' | 'entry' | 'check'
 
 const STEPS: Array<{ key: StepKey; label: string }> = [
-  { key: 'connect', label: t('setup.connectRepository') },
-  { key: 'entry', label: t('setup.chooseEntryFile') },
-  { key: 'check', label: t('setup.runLedgerCheck') },
-  { key: 'setup', label: t('setup.finishSetup') },
+  { key: 'connect', label: t('access.stepConnect') },
+  { key: 'entry', label: t('access.stepEntry') },
+  { key: 'check', label: t('access.stepResult') },
 ]
 
 export function Stepper({ active }: { active: StepKey }) {
@@ -21,8 +19,8 @@ export function Stepper({ active }: { active: StepKey }) {
         const completed = index < activeIndex
         const current = step.key === active
         return (
-          <li key={step.key} className={`setup-stepper__item ${completed ? 'setup-stepper__item--done' : ''} ${current ? 'setup-stepper__item--active' : ''}`}>
-            <span className="setup-stepper__dot">{completed ? <Check size={14} /> : index + 1}</span>
+          <li key={step.key} aria-current={current ? 'step' : undefined} className={`setup-stepper__item ${completed ? 'setup-stepper__item--done' : ''} ${current ? 'setup-stepper__item--active' : ''}`}>
+            <span className="setup-stepper__dot" aria-hidden="true">{completed ? <Check size={14} /> : index + 1}</span>
             <span>{step.label}</span>
           </li>
         )
@@ -40,88 +38,19 @@ export function FileOption({ candidate, selected, recommended, onSelect }: {
   return (
     <label className={`setup-radio-card ${selected ? 'setup-radio-card--selected' : ''}`}>
       <input type="radio" name="entryFile" checked={selected} onChange={onSelect} readOnly={!onSelect} />
-      <span className="setup-radio-card__body">
-        <span className="setup-radio-card__title">
-          <strong>{candidate.path}</strong>
-          {recommended && <em>{t('setup.recommended')}</em>}
-        </span>
-        <small>{candidateReason(candidate)}</small>
-      </span>
+      <FileText size={17} aria-hidden="true"/>
+      <code>{candidate.path}</code>
+      {recommended && <span className="visually-hidden">{t('setup.recommended')}</span>}
+      {candidate.validation?.status === 'valid'
+        ? <span className="is-valid" title={candidateReason(candidate)}><CircleCheck size={16} aria-hidden="true"/>
+            <span className="visually-hidden">{candidateReason(candidate)}</span></span>
+        : <small className="is-warning"><CircleAlert size={16} aria-hidden="true"/>{candidateReason(candidate)}</small>}
     </label>
   )
 }
 
-export function PreviewBlock({ title, rows, code }: { title: string; rows: Array<[string, string]>; code?: string }) {
-  return (
-    <div className="setup-preview">
-      <div className="setup-preview__head">
-        <strong>{title}</strong>
-        <span>{t('diff.noChangesYet')}</span>
-      </div>
-      <div className="setup-preview__rows">
-        {rows.map(([label, value]) => <SummaryRow key={label} label={label} value={value} />)}
-      </div>
-      {code && <pre className="setup-code">{code}</pre>}
-    </div>
-  )
-}
-
-export function SummaryRow({ label, value }: { label: string; value?: string | null }) {
-  return (
-    <div className="setup-summary__row">
-      <span>{label}</span>
-      <strong>{value || t('setup.notSelected')}</strong>
-    </div>
-  )
-}
-
-export function StatusEyebrow({ icon, text }: { icon: React.ReactNode; text: string }) {
-  return <div className="setup-eyebrow">{icon}<span>{text}</span></div>
-}
-
 export function Notice({ children, tone }: { children: React.ReactNode; tone: 'neutral' | 'warn' | 'success' }) {
   return <div className={`setup-notice setup-notice--${tone}`}>{children}</div>
-}
-
-export function ReadOnlyNote({ text = t('setup.readonlyDefault') }: { text?: string }) {
-  return <div className="setup-readonly"><ShieldCheck size={17} /><span>{text}</span></div>
-}
-
-export function MutationNote() {
-  return <div className="setup-readonly setup-readonly--mutation"><LockKeyhole size={17} /><span>{t('setup.mutationNote')}</span></div>
-}
-
-export function Checklist({ items }: { items: Array<[string, boolean]> }) {
-  return (
-    <div className="setup-checklist">
-      {items.map(([label, active]) => (
-        <div key={label} className="setup-checklist__item">
-          {active ? <Loader2 className="spin" size={16} /> : <CheckCircle2 size={16} />}
-          <span>{label}</span>
-        </div>
-      ))}
-    </div>
-  )
-}
-
-export function TechnicalDetails({ open, onToggle, rows }: {
-  open: boolean
-  onToggle: () => void
-  rows: Array<[string, string]>
-}) {
-  return (
-    <div className="setup-details">
-      <button type="button" onClick={onToggle}>
-        {t('setup.technicalDetails')}
-        <ChevronDown size={16} />
-      </button>
-      {open && (
-        <div className="setup-details__body">
-          {rows.map(([label, value]) => <SummaryRow key={label} label={label} value={value} />)}
-        </div>
-      )}
-    </div>
-  )
 }
 
 export function ActivityPanel({ events }: { events: Array<{ code: string; severity?: string }> }) {
@@ -129,7 +58,7 @@ export function ActivityPanel({ events }: { events: Array<{ code: string; severi
   if (events.length === 0) return null
   return (
     <div className="setup-activity">
-      <button type="button" onClick={() => setOpen((value) => !value)}>
+      <button type="button" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
         {t('setup.activity')}
         <ChevronDown size={16} />
       </button>
@@ -147,36 +76,10 @@ export function ActivityPanel({ events }: { events: Array<{ code: string; severi
   )
 }
 
-export function CodeLine({ children }: { children: string }) {
-  return <code className="setup-code-line">{children}</code>
-}
-
 export function candidateReason(candidate?: OnboardingCandidate): string {
-  if (!candidate) return t('setup.entryHint')
-  if (candidate.validation?.status === 'valid') return t('setup.beanCheckPassed')
-  if (candidate.reason) return candidate.reason
-  if (candidate.reasons?.length) return candidate.reasons.join(' · ')
+  if (candidate?.validation?.status === 'balance_errors') return t('access.balance')
+  if (candidate?.validation?.status === 'valid') return t('setup.beanCheckPassed')
   return t('setup.ledgerSignals')
-}
-
-export function canConnect(status: GitHubIntegrationStatus): boolean {
-  return status === 'not_connected' || status === 'failed' || status === 'revoked' || status === 'suspended'
-}
-
-export function currentStep(
-  gitStatus: GitHubIntegrationStatus | null,
-  discovery: OnboardingDiscoveryResult | null,
-  preview: OnboardingPreviewResult | null,
-  confirmResult: OnboardingConfirmResult | null,
-  attempt: SetupAttempt | null | undefined,
-): StepKey {
-  if (!gitStatus || canConnect(gitStatus) || gitStatus !== 'setting_up' && gitStatus !== 'ready') return 'connect'
-  if (gitStatus === 'ready' || confirmResult?.status === 'success') return 'setup'
-  if (confirmResult?.status === 'stale' || discovery?.stale) return attempt?.stage?.includes('sidecar') ? 'setup' : 'check'
-  if (preview || discovery?.discovery_status === 'clean_repo' || attempt?.stage?.includes('sidecar')) return 'setup'
-  if (discovery?.discovery_status === 'one_candidate' && discovery.sidecar?.status === 'configured') return 'check'
-  if (discovery?.discovery_status === 'one_candidate' || discovery?.discovery_status === 'multiple_candidates' || discovery?.discovery_status === 'no_candidate') return 'entry'
-  return 'entry'
 }
 
 export function useCallbackNotice(callbackParams?: URLSearchParams): { tone: 'neutral' | 'warn' | 'success'; text: string } | null {
@@ -220,12 +123,14 @@ export function githubOnboardingReasonText(reason: string | null): string {
       return t('setup.githubErrorOauth')
     case 'no_existing_installation':
       return t('setup.githubErrorNoInstallation')
+    case 'github_repository_in_use':
+      return t('setup.githubErrorRepoInUse')
     case 'multiple_existing_installations':
       return t('setup.githubErrorMultipleInstallations')
     case 'installation_suspended':
       return t('setup.githubErrorSuspended')
-    case 'missing_contents_write_permission':
-      return t('setup.githubErrorPermission')
+    case 'missing_contents_read_permission':
+      return t('access.missingContents')
     case 'no_authorized_repositories':
       return t('setup.githubErrorNoRepos')
     case 'select_exactly_one_repository':

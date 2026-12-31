@@ -28,7 +28,7 @@ export async function recordGitHubHealthActivity(input: {
     : randomUUID();
   try {
     await recordWorkspaceActivity({
-      eventKey: `github.check:${requestId}`,
+      eventKey: `github.check:${requestId.slice(0, 64)}:${input.workspaceId}`,
       userId: input.userId,
       workspaceId: input.workspaceId,
       type: "github_check",
