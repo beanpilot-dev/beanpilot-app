@@ -4,6 +4,8 @@ Connect an MCP assistant to a Beancount ledger in Git. Review proposed
 changes in your browser before publishing them. The same application
 supports a single owner and hosted workspaces.
 
+[Documentation](docs/README.md) · [English](docs/en/index.md) · [简体中文](docs/zh-CN/index.md)
+
 ## Self-host
 
 Run one owner and one Git ledger on a Linux host with Docker Engine and

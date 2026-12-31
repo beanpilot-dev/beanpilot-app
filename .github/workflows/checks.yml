@@ -20,6 +20,8 @@ jobs:
         with:
           node-version: '22.21.1'
           package-manager-cache: false
+      - name: Check bilingual documentation
+        run: python3 docs/check.py
       - name: Check frontend
         working-directory: frontend
         run: |

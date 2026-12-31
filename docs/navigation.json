@@ -1,0 +1,55 @@
+{
+  "version": "v0.1.0",
+  "groups": [
+    {
+      "en": "Getting started",
+      "zh-CN": "入门",
+      "pages": [
+        "index",
+        "quickstart"
+      ]
+    },
+    {
+      "en": "Deployment",
+      "zh-CN": "部署",
+      "pages": [
+        "git",
+        "remote"
+      ]
+    },
+    {
+      "en": "Usage",
+      "zh-CN": "使用",
+      "pages": [
+        "mcp",
+        "query",
+        "approval",
+        "guide",
+        "models"
+      ]
+    },
+    {
+      "en": "Examples",
+      "zh-CN": "示例",
+      "pages": [
+        "example"
+      ]
+    },
+    {
+      "en": "Reference",
+      "zh-CN": "参考",
+      "pages": [
+        "tools",
+        "config"
+      ]
+    },
+    {
+      "en": "Maintenance",
+      "zh-CN": "维护",
+      "pages": [
+        "backup",
+        "troubleshooting"
+      ]
+    }
+  ]
+}
