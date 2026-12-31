@@ -11,20 +11,18 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import pg from "pg";
+import { postgresFixture } from "./postgres-fixture.js";
 
 const adminUrl = process.env.MCP_PROPOSAL_TEST_ADMIN_URL;
 if (!adminUrl) throw new Error("MCP_PROPOSAL_TEST_ADMIN_URL is required; refusing to use the application database");
 
-const admin = new pg.Pool({ connectionString: adminUrl });
-const databaseName = `mcp_lifecycle_${process.pid}_${Date.now()}_${randomBytes(3).toString("hex")}`;
+const testDatabase = postgresFixture(adminUrl, "mcp_lifecycle");
 let issuerId: string;
 let testPool: pg.Pool | null = null;
 let closeDatabasePool: (() => Promise<void>) | null = null;
 
 try {
-  await admin.query(`CREATE DATABASE "${databaseName}"`);
-  const target = new URL(adminUrl);
-  target.pathname = `/${databaseName}`;
+  const target = await testDatabase.create();
   process.env.DATABASE_URL = target.toString();
   process.env.BETTER_AUTH_URL = process.env.FRONTEND_URL = "http://localhost:3000";
   process.env.MCP_PUBLIC_BASE_URL = "http://localhost:3000/api/mcp";
@@ -200,16 +198,9 @@ try {
   await sleep(250);
   await assert.rejects(() => successful.get(owner, expiring.proposal.id), (error: unknown) => error instanceof McpProposalError && error.code === "PROPOSAL_EXPIRED");
 
-  await closePool();
   console.log("[mcp-proposal-lifecycle] PostgreSQL integration checks passed.");
 } finally {
-  await closeDatabasePool?.().catch(() => undefined);
-  await testPool?.end().catch(() => undefined);
-  try {
-    await admin.query(`DROP DATABASE IF EXISTS "${databaseName}"`);
-  } finally {
-    await admin.end();
-  }
+  await testDatabase.close({ closePool: closeDatabasePool, testPool });
 }
 
 function proposalInput(ownerUserId: string, suffix: string, expiresAt?: Date) {

@@ -1,14 +1,15 @@
 /** Disposable database, real provider and gateway; no tenant/ledger writes. */
 import assert from 'node:assert/strict';
 import { randomBytes, createHash } from 'node:crypto';
-import pg from 'pg';
+import { once } from 'node:events';
 import { createServer, type Server } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import Fastify, { type FastifyRequest, type FastifyReply } from 'fastify';
+import { postgresFixture } from './postgres-fixture.js';
+
 const adminUrl = process.env.MCP_SCHEMA_TEST_ADMIN_URL;
 assert.ok(adminUrl, 'Disposable database URL required');
-const admin = new pg.Pool({ connectionString: adminUrl });
-const database = `cloud_setup_${process.pid}_${randomBytes(5).toString('hex')}`;
+const testDatabase = postgresFixture(adminUrl, 'cloud_setup');
 const origin = process.env.MCP_FIXTURE_ORIGIN ?? 'https://cloud-setup.example.test';
 let browserServer: Server | undefined;
 let closePool: (() => Promise<void>) | undefined;
@@ -16,8 +17,7 @@ let app: ReturnType<typeof Fastify> | undefined;
 let step = 'setup';
 const originalFetch = globalThis.fetch;
 try {
-  await admin.query(`CREATE DATABASE "${database}"`);
-  const dbUrl = new URL(adminUrl); dbUrl.pathname = `/${database}`;
+  const dbUrl = await testDatabase.create();
   Object.assign(process.env, { DATABASE_URL: dbUrl.toString(), BETTER_AUTH_URL: origin, FRONTEND_URL: origin,
     LEDGER_RUNTIME_SECRET: randomBytes(32).toString('hex'), MCP_PROPOSAL_ENCRYPTION_KEY: randomBytes(32).toString('hex'),
     BETTER_AUTH_SECRET: randomBytes(32).toString('hex'), ALLOW_OPEN_REGISTRATION: 'true', MCP_ENABLED: 'true', MCP_PUBLIC_BASE_URL: `${origin}/api/mcp` });
@@ -289,12 +289,21 @@ try {
   const saturationClient = await pendingRegistration; assert.ok(saturationClient.client_id);
   step = 'connection_revoke_race';
   const blocker = await pool.connect();
-  await blocker.query('BEGIN');
-  await blocker.query("SELECT id FROM mcp_connections WHERE id='fixture' FOR UPDATE");
-  const pendingCreate = management.createOAuthClient('fixture', owner.userId, headers, { ...input, name: 'Race fixture' }, async () => true);
-  const expectedRejection = assert.rejects(pendingCreate);
-  await blocker.query("UPDATE mcp_connections SET status='revoked' WHERE id='fixture'");
-  await blocker.query('COMMIT'); blocker.release(); await expectedRejection;
+  try {
+    await blocker.query('BEGIN');
+    await blocker.query("SELECT id FROM mcp_connections WHERE id='fixture' FOR UPDATE");
+    const pendingCreate = management.createOAuthClient('fixture', owner.userId, headers, { ...input, name: 'Race fixture' }, async () => true);
+    await Promise.all([
+      assert.rejects(pendingCreate),
+      (async () => {
+        await blocker.query("UPDATE mcp_connections SET status='revoked' WHERE id='fixture'");
+        await blocker.query('COMMIT');
+      })(),
+    ]);
+  } finally {
+    // Drop this client even if COMMIT failed and the transaction is still open.
+    blocker.release(true);
+  }
   const raceRows = await pool.query('SELECT count(*)::int AS count FROM "oauthClient" WHERE name=$1', ['Race fixture']);
   assert.equal(raceRows.rows[0].count, 0);
   console.log(JSON.stringify({ scenario: 'cloud-setup', status: 'passed', checks: 'owner/CSRF, callbacks, backfill, one-time secret, signed login, public loopback PKCE, accept/deny, form code exchange, refresh rotation, MCP tools/list, secret rotation serialization, old-JWT rejection, revocation, partial cleanup and connection race' }));
@@ -319,7 +328,8 @@ try {
         response.setHeader('Content-Type', 'text/html'); response.end(await readFile('../frontend/dist/index.html'));
       } catch { response.statusCode = 500; response.end('Fixture error'); }
     });
-    await new Promise<void>(resolve => browserServer!.listen(Number(new URL(origin).port), '127.0.0.1', resolve));
+    browserServer.listen(Number(new URL(origin).port), '127.0.0.1');
+    await once(browserServer, 'listening');
     console.log(JSON.stringify({ browser_fixture: 'ready', port: new URL(origin).port, pid: process.pid }));
     await new Promise<void>(resolve => { process.once('SIGTERM', () => resolve()); process.once('SIGINT', () => resolve()); });
   }
@@ -329,11 +339,9 @@ try {
   process.exitCode = 1;
 } finally {
   globalThis.fetch = originalFetch;
-  if (browserServer) await new Promise<void>(resolve => browserServer!.close(() => resolve()));
-  await app?.close(); await closePool?.();
   try {
-    await admin.query(`DROP DATABASE IF EXISTS "${database}"`);
+    if (browserServer?.listening) await browserServer[Symbol.asyncDispose]();
   } finally {
-    await admin.end();
+    await testDatabase.close({ app, closePool });
   }
 }

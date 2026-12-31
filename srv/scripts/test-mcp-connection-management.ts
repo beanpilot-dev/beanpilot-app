@@ -3,16 +3,16 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import pg from 'pg';
 import Fastify from 'fastify';
+import { postgresFixture } from './postgres-fixture.js';
+
 const adminUrl = process.env.MCP_CONNECTION_TEST_ADMIN_URL;
 if (!adminUrl) throw new Error('MCP_CONNECTION_TEST_ADMIN_URL required; refusing application database');
-const admin = new pg.Pool({ connectionString: adminUrl });
-const name = `mcp_connection_test_${process.pid}_${randomBytes(5).toString('hex')}`;
+const testDatabase = postgresFixture(adminUrl, 'mcp_connection_test');
 let pool: pg.Pool | undefined;
 let closePool: (() => Promise<void>) | undefined;
 let app: ReturnType<typeof Fastify> | undefined;
 try {
-  await admin.query(`CREATE DATABASE "${name}"`);
-  const target = new URL(adminUrl); target.pathname = `/${name}`;
+  const target = await testDatabase.create();
   process.env.DATABASE_URL = target.toString();
   process.env.MCP_ENABLED = 'true';
   process.env.FRONTEND_URL = 'http://localhost:3000';
@@ -42,7 +42,8 @@ try {
   } });
   const { default: routes } = await import('../src/routes/mcp-connections.js');
   app = Fastify({ logger: false }); await app.register(routes);
-  const row = await db.createMcpConnection({ id: 'fixture', userId: 'owner', workspaceId: 'workspace', repositoryId: 'repo', branch: 'main', configRevision: 'revision', resource: 'https://example.test/c/fixture', label: 'Original' });
+  const connection = { id: 'fixture', userId: 'owner', workspaceId: 'workspace', repositoryId: 'repo', branch: 'main', configRevision: 'revision', resource: 'https://example.test/c/fixture', label: 'Original' };
+  const row = await db.createMcpConnection(connection);
   const token = await db.issueMcpDeveloperToken(row.id, ['ledger:read'], new Date(Date.now() + 60_000));
   await pool.query(`INSERT INTO "oauthResource" (identifier) VALUES ($1);`, [row.resource]);
   for (const table of ['oauthRefreshToken', 'oauthAccessToken']) await pool.query(`INSERT INTO "${table}" (id, resources) VALUES ('credential', $1::jsonb)`, [JSON.stringify([row.resource])]);
@@ -71,16 +72,11 @@ try {
   assert.equal((await pool.query('SELECT count(*) FROM mcp_proposals')).rows[0].count, '1');
   assert.equal((await app.inject({ method: 'DELETE', url: '/mcp/connections/fixture', headers })).statusCode, 404);
   // Force failure in credential invalidation and verify the transaction restores the connection.
-  await db.createMcpConnection({ ...row, id: 'rollback', resource: 'https://example.test/c/rollback' });
+  await db.createMcpConnection({ ...connection, id: 'rollback', resource: 'https://example.test/c/rollback' });
   await pool.query('DROP TABLE "oauthAccessToken"');
   await assert.rejects(() => db.revokeMcpConnection('rollback', 'owner', true));
   assert.equal((await db.getMcpConnection('rollback', 'owner'))?.status, 'active');
   console.log('PASS: owner/CSRF/origin/name validation, rename identity, deletion credentials/history and transaction rollback');
 } finally {
-  await app?.close(); await closePool?.(); await pool?.end();
-  try {
-    await admin.query(`DROP DATABASE IF EXISTS "${name}"`);
-  } finally {
-    await admin.end();
-  }
+  await testDatabase.close({ app, closePool, testPool: pool });
 }
